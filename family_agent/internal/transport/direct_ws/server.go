@@ -91,12 +91,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 
 	conn := newNodeConn(s, ws, profile)
 	s.registerConn(conn)
+	mtlsAuth := r.TLS != nil && len(r.TLS.VerifiedChains) > 0
+	slog.InfoContext(r.Context(), "direct_ws node connected", "node_id", nodeID, "mtls", mtlsAuth, "remote", r.RemoteAddr)
 	defer func() {
 		conn.shutdown()
 		s.unregisterConn(conn)
 		_ = ws.Close()
+		slog.InfoContext(r.Context(), "direct_ws node disconnected", "node_id", nodeID)
 	}()
-
 	conn.readLoop(r.Context())
 }
 
