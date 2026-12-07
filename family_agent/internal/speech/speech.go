@@ -9,6 +9,12 @@ import (
 	"sync"
 )
 
+// StreamingSynthesizer is optionally implemented by speech providers that can
+// emit incremental 16 kHz mono PCM16 WAV chunks before full synthesis finishes.
+type StreamingSynthesizer interface {
+	SynthesizeStream(ctx context.Context, text string, pace string, onChunk func(wav16k []byte) error) error
+}
+
 // Provider transcribes 16 kHz mono PCM16 and synthesizes WAV audio. Callers
 // must treat returned WAV bytes as read-only because they may be shared.
 type Provider interface {

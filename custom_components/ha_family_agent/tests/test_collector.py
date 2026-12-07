@@ -600,7 +600,14 @@ def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
 def test_collector_ui_translations(language):
     translations = json.loads((INTEGRATION / "translations" / f"{language}.json").read_bytes())
     steps = translations["options"]["step"]
-    assert set(steps["init"]["data"]) == {"collector_enabled", "collector_backend"}
+    assert set(steps["init"]["menu_options"]) == {"mcp_servers", "collector"}
+    assert set(steps["mcp_servers"]["data"]) == {
+        "mcp_action", "mcp_name", "mcp_url", "mcp_bearer_token", "mcp_optional", "mcp_delete_name",
+    }
+    assert {key for _, key, _, _ in Formatter().parse(steps["mcp_servers"]["description"]) if key} == {
+        "servers_summary",
+    }
+    assert set(steps["collector"]["data"]) == {"collector_enabled", "collector_backend"}
     assert set(steps["storage"]["data"]) == {
         "collector_storage_path", "collector_webdav_url", "collector_smb_host", "collector_smb_port",
         "collector_smb_share", "collector_smb_encrypt", "collector_storage_username", "collector_storage_password",
@@ -608,8 +615,11 @@ def test_collector_ui_translations(language):
     assert {key for _, key, _, _ in Formatter().parse(steps["storage"]["description"]) if key} == {
         "upload_path", "ingest_token",
     }
-    assert set(translations["options"]["error"]) == {"cannot_write_storage", "missing_smb_dependency"}
+    assert {"cannot_write_storage", "missing_smb_dependency", "mcp_request_failed", "mcp_name_required"} <= set(
+        translations["options"]["error"]
+    )
     assert set(translations["selector"]["collector_backend"]["options"]) == {"local", "webdav", "smb"}
+    assert set(translations["selector"]["mcp_action"]["options"]) == {"upsert", "delete"}
     assert set(translations["entity"]["sensor"]) == {
         "collector_wake_uploads", "collector_near_miss_uploads", "collector_interactions",
         "collector_command_recordings", "collector_last_storage_error",

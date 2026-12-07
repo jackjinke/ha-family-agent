@@ -126,11 +126,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if err := nodeMgr.SeedFromConfig(ctx); err != nil {
 		return fmt.Errorf("seed node topology: %w", err)
 	}
-	mcpClients, err := discoverMCP(ctx, hub.MCP.Servers)
-	if err != nil {
-		return err
-	}
-
+	var initialMCP []*tools.MCPClient
 	llmKey := optionSecret(opts.LLMApiKey, hub.LLM.APIKeyEnv)
 	llmTimeout := time.Duration(hub.LLM.TimeoutSeconds) * time.Second
 	llmClient := llm.NewResponsesClient(hub.LLM.BaseURL, llmKey, hub.LLM.Model, llmTimeout, nil)
@@ -148,7 +144,11 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		}
 	}()
 	schedEngine := scheduler.NewSQLiteEngine(db, nodeMgr, bus, sp, tz)
-	reg := tools.NewDefaultRegistry(db, guard, bus, memStore, schedEngine, tz, mcpClients)
+	reg := tools.NewDefaultRegistry(db, guard, bus, memStore, schedEngine, tz, initialMCP)
+	mcpMgr := tools.NewMCPManager(db, reg, hub.MCP.Servers, nil)
+	if _, err := mcpMgr.Reload(ctx, true); err != nil {
+		return err
+	}
 	turnEngine := brain.NewTurnEngine(db, memStore, reg, llmClient, sp, hub, tz)
 	apiToken := optionSecret(opts.APIToken, "FAMILY_AGENT_API_TOKEN")
 	if apiToken == "" {
@@ -163,6 +163,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		Brain:         turnEngine,
 		Speech:        sp,
 		Bus:           bus,
+		MCP:           mcpMgr,
 		DeniedDomains: deniedDomains,
 		APIToken:      apiToken,
 		IngressUI:     web.NewHandler(),
@@ -309,25 +310,6 @@ func optionSecret(option, envName string) string {
 		return option
 	}
 	return config.ResolveEnvSecret(envName, "")
-}
-
-func discoverMCP(ctx context.Context, servers []config.MCPServerConfig) ([]*tools.MCPClient, error) {
-	var clients []*tools.MCPClient
-	for _, srv := range servers {
-		optional := srv.Optional
-		// Handle optionality here so discovery returns the cause for the startup log.
-		srv.Optional = false
-		client := tools.NewMCPClient(srv, nil)
-		if _, err := client.ListTools(ctx); err != nil {
-			if !optional {
-				return nil, fmt.Errorf("discover required MCP server %q: %w", srv.Name, err)
-			}
-			slog.WarnContext(ctx, "optional MCP server unavailable", "server", srv.Name, "error", err)
-			continue
-		}
-		clients = append(clients, client)
-	}
-	return clients, nil
 }
 
 func checkPipelineSafety(ctx context.Context, bus homebus.Bus, deniedDomains []string) {

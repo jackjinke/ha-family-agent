@@ -13,6 +13,90 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 )
 
+// runWakeAckTurn replies immediately with the cached wake_ack phrase ("我在。")
+// when a satellite detects a wake word followed by a pause without immediate speech,
+// then arms FOLLOW_UP_ARMED so the user can speak their command naturally.
+func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc, turnID, leaseID string, gen uint64) {
+	defer cancel()
+	defer func() {
+		c.mu.Lock()
+		if c.activeTurnID == turnID {
+			c.stopHeartbeatLocked()
+		}
+		c.mu.Unlock()
+	}()
+	if !c.isLeaseValidForGeneration(leaseID, gen) {
+		c.failActiveTurn(turnID, gen, leaseID, "lease_lost", "wake lease expired before wake ack", false)
+		return
+	}
+	ttl, ok := c.server.deps.Nodes.RenewLeaseWithTTL(leaseID)
+	if !ok {
+		c.failActiveTurn(turnID, gen, leaseID, "lease_lost", "wake lease expired before wake ack", false)
+		return
+	}
+	c.mu.Lock()
+	if !c.isCurrentTurnLocked(turnID, gen) {
+		c.mu.Unlock()
+		return
+	}
+	c.startTurnHeartbeatLocked(ctx, turnID, leaseID, gen, ttl)
+	c.mu.Unlock()
+
+	wav, text, ok := c.server.deps.Speech.CachedPlaceholder("wake_ack")
+	if !ok || len(wav) == 0 {
+		if phrase, hasPhrase := c.server.deps.Speech.PlaceholderText("wake_ack"); hasPhrase && phrase != "" {
+			text = phrase
+		} else if strings.HasPrefix(strings.ToLower(c.server.deps.Language), "zh") {
+			text = "我在。"
+		} else {
+			text = "Yes?"
+		}
+		var err error
+		wav, err = c.server.deps.Speech.Synthesize(ctx, text, c.profile.DefaultSpeechPace)
+		if err != nil {
+			c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), false)
+			return
+		}
+	}
+	if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", "wake_ack", text, wav); err != nil {
+		c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
+		return
+	}
+
+	convID := domain.NewID("conv")
+	c.mu.Lock()
+	if !c.isCurrentTurnLocked(turnID, gen) {
+		c.mu.Unlock()
+		return
+	}
+	c.stopHeartbeatLocked()
+	c.activeTurnID = ""
+	c.turnCancel = nil
+	c.pendingAckTurnID = turnID
+	c.pendingAckLeaseID = leaseID
+	c.pendingAckGen = gen
+	c.pendingAckConvID = convID
+	c.pendingContinue = true
+	c.pendingAckWakeOnly = true
+	c.armedTurnID = ""
+	c.armedConvID = ""
+	c.armedLeaseID = ""
+	c.armedGen = 0
+	c.startLeaseExpiryWatchLocked(turnID, leaseID, gen, ttl)
+	c.mu.Unlock()
+
+	if err := c.writeJSON(map[string]any{
+		"type":                  "turn_done",
+		"turn_id":               turnID,
+		"hub_conversation_id":   convID,
+		"generation":            gen,
+		"continue_conversation": true,
+		"response_text":         text,
+	}); err != nil {
+		c.failPendingAckOnWriteError(turnID, leaseID)
+	}
+}
+
 func (c *nodeConn) runTurn(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -99,40 +183,134 @@ func (c *nodeConn) runTurn(
 		responseText strings.Builder
 	)
 
+	type audioJob struct {
+		kind           string
+		placeholderKey string
+		text           string
+		chunks         chan []byte
+		errCh          chan error
+	}
+	jobsCh := make(chan *audioJob, 16)
+	synthSem := make(chan struct{}, 2)
+	type sendFailure struct {
+		code    string
+		message string
+		cancel  bool
+	}
+	sendDone := make(chan *sendFailure, 1)
+	go func() {
+		for job := range jobsCh {
+			first := true
+			for wav := range job.chunks {
+				if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
+					cancel()
+					sendDone <- &sendFailure{cancel: true}
+					return
+				}
+				txt := ""
+				pk := ""
+				if first {
+					txt = job.text
+					pk = job.placeholderKey
+					first = false
+				}
+				if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, job.kind, pk, txt, wav); err != nil {
+					cancel()
+					sendDone <- &sendFailure{code: "audio_delivery_failed", message: err.Error()}
+					return
+				}
+			}
+			if err := <-job.errCh; err != nil {
+				cancel()
+				if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
+					sendDone <- &sendFailure{cancel: true}
+					return
+				}
+				slog.WarnContext(ctx, "direct_ws clause TTS failed", "turn_id", turnID, "error", err)
+				sendDone <- &sendFailure{code: "tts_failed", message: err.Error()}
+				return
+			}
+		}
+		sendDone <- nil
+	}()
+
+	enqueuePlaceholder := func(key, text string, wav []byte) bool {
+		job := &audioJob{
+			kind: "placeholder", placeholderKey: key, text: text,
+			chunks: make(chan []byte, 1), errCh: make(chan error, 1),
+		}
+		job.chunks <- wav
+		close(job.chunks)
+		job.errCh <- nil
+		select {
+		case jobsCh <- job:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	enqueueTTS := func(clauseText string) bool {
+		job := &audioJob{
+			kind: "tts", text: clauseText,
+			chunks: make(chan []byte, 16), errCh: make(chan error, 1),
+		}
+		select {
+		case jobsCh <- job:
+		case <-ctx.Done():
+			return false
+		}
+		go func() {
+			defer close(job.chunks)
+			select {
+			case synthSem <- struct{}{}:
+				defer func() { <-synthSem }()
+			case <-ctx.Done():
+				job.errCh <- ctx.Err()
+				return
+			}
+			if streamer, ok := c.server.deps.Speech.(speech.StreamingSynthesizer); ok {
+				err := streamer.SynthesizeStream(ctx, clauseText, speaker.Policy.SpeechPace, func(wav []byte) error {
+					select {
+					case job.chunks <- wav:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				job.errCh <- err
+				return
+			}
+			wav, err := c.server.deps.Speech.Synthesize(ctx, clauseText, speaker.Policy.SpeechPace)
+			if err == nil && len(wav) > 0 {
+				select {
+				case job.chunks <- wav:
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
+			}
+			job.errCh <- err
+		}()
+		return true
+	}
+
+	var brainErr string
 	for ev := range events {
 		if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
 			cancel()
+			close(jobsCh)
+			<-sendDone
 			c.cancelActiveTurnIfOwned(turnID, gen)
 			return
 		}
 		switch ev.Kind {
 		case brain.EventPlaceholder:
 			if wav, text, ok := c.server.deps.Speech.CachedPlaceholder(ev.PlaceholderKey); ok && len(wav) > 0 {
-				if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", ev.PlaceholderKey, text, wav); err != nil {
-					cancel()
-					c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), true)
-					return
-				}
+				enqueuePlaceholder(ev.PlaceholderKey, text, wav)
 			}
 		case brain.EventTextClause:
 			responseText.WriteString(ev.Text)
-			wav, err := c.server.deps.Speech.Synthesize(ctx, ev.Text, speaker.Policy.SpeechPace)
-			if err != nil {
-				cancel()
-				slog.WarnContext(ctx, "direct_ws clause TTS failed", "turn_id", turnID, "error", err)
-				c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), true)
-				return
-			}
-			if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
-				cancel()
-				c.cancelActiveTurnIfOwned(turnID, gen)
-				return
-			}
-			if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "tts", "", ev.Text, wav); err != nil {
-				cancel()
-				c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), true)
-				return
-			}
+			enqueueTTS(ev.Text)
 		case brain.EventContinueConversation:
 			wantContinue = ev.Continue
 		case brain.EventGenerationDone:
@@ -140,16 +318,27 @@ func (c *nodeConn) runTurn(
 				finalConvID = ev.Audit.HubConversationID
 			}
 		case brain.EventError:
-			msg := "turn execution failed"
+			brainErr = "turn execution failed"
 			if ev.Err != nil {
-				msg = ev.Err.Error()
+				brainErr = ev.Err.Error()
 			}
 			cancel()
-			c.failActiveTurn(turnID, gen, leaseID, "turn_failed", msg, true)
-			return
 		}
 	}
-
+	close(jobsCh)
+	sendFail := <-sendDone
+	if sendFail != nil && !sendFail.cancel {
+		c.failActiveTurn(turnID, gen, leaseID, sendFail.code, sendFail.message, true)
+		return
+	}
+	if brainErr != "" {
+		c.failActiveTurn(turnID, gen, leaseID, "turn_failed", brainErr, true)
+		return
+	}
+	if sendFail != nil {
+		c.cancelActiveTurnIfOwned(turnID, gen)
+		return
+	}
 	if !c.isLeaseValidForGeneration(leaseID, gen) {
 		c.cancelActiveTurnIfOwned(turnID, gen)
 		return
@@ -169,6 +358,7 @@ func (c *nodeConn) runTurn(
 	c.pendingAckGen = gen
 	c.pendingAckConvID = finalConvID
 	c.pendingContinue = wantContinue && finalConvID != ""
+	c.pendingAckWakeOnly = false
 	// Follow-up is NEVER armed until playback_ack confirms confirmed_completed.
 	c.armedTurnID = ""
 	c.armedConvID = ""
@@ -176,7 +366,6 @@ func (c *nodeConn) runTurn(
 	c.armedGen = 0
 	c.startLeaseExpiryWatchLocked(turnID, leaseID, gen, ttl)
 	c.mu.Unlock()
-
 	if err := c.writeJSON(map[string]any{
 		"type":                  "turn_done",
 		"turn_id":               turnID,

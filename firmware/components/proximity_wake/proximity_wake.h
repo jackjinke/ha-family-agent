@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <string>
 
 #include "esphome/core/automation.h"
@@ -58,11 +59,15 @@ class ProximityWake : public Component {
   bool is_active() const { return this->phase_ != Phase::IDLE; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
   bool permits_rearm() const { return !this->is_active() || this->follow_up_armed(); }
+  bool has_recent_voice() const {
+    const float rms = this->published_rms_.load(std::memory_order_relaxed);
+    const float floor = this->published_noise_.load(std::memory_order_relaxed);
+    return rms >= std::max(floor + 4.0f, -56.0f);
+  }
 
  private:
   enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED };
-  enum class Vad : uint8_t { QUIET, SPEECH, END, NO_SPEECH, OVERFLOW };
-
+  enum class Vad : uint8_t { QUIET, SPEECH, END, WAKE_ONLY, NO_SPEECH, OVERFLOW };
   struct PlaybackChunk {
     AudioBytes wav;
     size_t offset;
@@ -72,10 +77,10 @@ class ProximityWake : public Component {
   };
 
   void handle_message_(JsonObject root);
-  void start_capture_(const char *turn_id);
-  void arm_capture_();
+  void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms);
+  void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms);
   uint32_t stop_capture_();
-  void finish_capture_();
+  void finish_capture_(bool wake_only);
   void observe_audio_(const uint8_t *data, size_t size, uint32_t capture);
   void queue_playback_(JsonObject root, uint32_t generation);
   void pump_playback_();
@@ -124,9 +129,12 @@ class ProximityWake : public Component {
   uint32_t heartbeat_seq_{0};
   std::atomic<uint32_t> capture_{0};
   std::atomic<Vad> vad_{Vad::QUIET};
+  std::atomic<bool> capture_is_follow_up_{false};
+  std::atomic<unsigned> end_silence_windows_{55};
   uint32_t next_capture_{0};
   uint32_t observed_capture_{0};
   unsigned capture_windows_{0};
+  unsigned onset_windows_{0};
   unsigned quiet_windows_{0};
   bool heard_speech_{false};
   uint64_t sample_squares_{0};
@@ -138,6 +146,7 @@ class ProximityWake : public Component {
 
   std::deque<PlaybackChunk> playback_;
   size_t playback_bytes_{0};
+  uint32_t playback_queued_at_{0};
   uint32_t playback_started_at_{0};
   bool playback_open_{false};
   bool draining_{false};
@@ -152,10 +161,9 @@ class ProximityWake : public Component {
   void on_playback_done(const char *) {}
   bool ws_connected() const { return false; }
   bool is_configured() const { return false; }
-  bool is_active() const { return false; }
   bool follow_up_armed() const { return false; }
   bool permits_rearm() const { return true; }
-
+  bool has_recent_voice() const { return true; }
  private:
 #endif
   Trigger<> wake_grant_;

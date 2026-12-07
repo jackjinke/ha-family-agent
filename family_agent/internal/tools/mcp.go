@@ -40,6 +40,24 @@ func NewMCPClient(cfg config.MCPServerConfig, httpClient *http.Client) *MCPClien
 	return &MCPClient{cfg: cfg, http: httpClient}
 }
 
+// Config returns this client's configured MCP server metadata (without exposing secrets).
+func (c *MCPClient) Config() config.MCPServerConfig {
+	cfg := c.cfg
+	cfg.BearerToken = ""
+	return cfg
+}
+
+// ToolNames returns the currently discovered tool names on this MCP server.
+func (c *MCPClient) ToolNames() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	names := make([]string, len(c.catalog))
+	for i, d := range c.catalog {
+		names[i] = d.Name
+	}
+	return names
+}
+
 // ListTools refreshes the catalog. An unavailable optional server publishes no tools.
 func (c *MCPClient) ListTools(ctx context.Context) ([]ToolDef, error) {
 	if c.cfg.Transport != "" && c.cfg.Transport != "http" {
@@ -232,6 +250,13 @@ func (c *MCPClient) exchange(ctx context.Context, method string, params, result 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if tok := strings.TrimSpace(c.cfg.BearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	} else if c.cfg.BearerTokenEnv != "" {
+		if envTok := strings.TrimSpace(config.ResolveEnvSecret(c.cfg.BearerTokenEnv, "")); envTok != "" {
+			req.Header.Set("Authorization", "Bearer "+envTok)
+		}
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

@@ -23,6 +23,25 @@
   "options": {
     "step": {
       "init": {
+        "title": "Configure HA Family Agent",
+        "menu_options": {
+          "mcp_servers": "External MCP tool servers",
+          "collector": "Satellite audio collector"
+        }
+      },
+      "mcp_servers": {
+        "title": "External MCP tool servers",
+        "description": "Connect HTTP JSON-RPC MCP servers to extend the assistant with extra tools. Changes reload live on the hub.\n\nConfigured servers:\n{servers_summary}",
+        "data": {
+          "mcp_action": "Action",
+          "mcp_name": "Server name (letters, digits, _ or -)",
+          "mcp_url": "MCP HTTP endpoint URL",
+          "mcp_bearer_token": "Bearer token (optional)",
+          "mcp_optional": "Allow hub startup if this server is unreachable",
+          "mcp_delete_name": "Server to remove"
+        }
+      },
+      "collector": {
         "title": "Satellite audio collector",
         "description": "Off by default. If enabled, the collector stores pre-wake uploads and records Assist satellite command audio and interaction details, including transcripts and replies. It does not record phone or browser Assist runs. Choose storage with restricted access.",
         "data": {
@@ -46,6 +65,11 @@
       }
     },
     "error": {
+      "cannot_connect": "Could not connect to the hub. Check that the hub add-on is running.",
+      "invalid_auth": "Hub rejected the API token.",
+      "invalid_url": "Enter a valid HTTP or HTTPS MCP endpoint URL.",
+      "mcp_name_required": "Enter a valid MCP server name.",
+      "mcp_request_failed": "The hub could not save or connect to that MCP server.",
       "cannot_write_storage": "Could not write to storage. Check the address, credentials, and write permissions.",
       "missing_smb_dependency": "SMB requires the optional smbprotocol package. Install it in Home Assistant Core or choose another backend."
     }
@@ -56,6 +80,12 @@
         "local": "Local directory",
         "webdav": "WebDAV",
         "smb": "SMB"
+      }
+    },
+    "mcp_action": {
+      "options": {
+        "upsert": "Add or update MCP server",
+        "delete": "Remove MCP server"
       }
     }
   },

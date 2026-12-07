@@ -28,9 +28,11 @@ type HubConfig struct {
 }
 
 type HouseholdConfig struct {
-	Name     string `yaml:"name"`
-	Timezone string `yaml:"timezone"`
-	Language string `yaml:"language"`
+	Name               string `yaml:"name"`
+	Timezone           string `yaml:"timezone"`
+	Language           string `yaml:"language"`
+	PromptTemplateFile string `yaml:"prompt_template_file"`
+	StateTemplateFile  string `yaml:"state_template_file"`
 }
 
 type StorageConfig struct {
@@ -38,13 +40,14 @@ type StorageConfig struct {
 	PlaceholderCacheDir string `yaml:"placeholder_cache_dir"`
 }
 type LLMConfig struct {
-	Adapter        string `yaml:"adapter"`
-	BaseURL        string `yaml:"base_url"`
-	APIKeyEnv      string `yaml:"api_key_env"`
-	Model          string `yaml:"model"`
-	Store          bool   `yaml:"store"`
-	MaxToolRounds  int    `yaml:"max_tool_rounds"`
-	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	Adapter         string `yaml:"adapter"`
+	BaseURL         string `yaml:"base_url"`
+	APIKeyEnv       string `yaml:"api_key_env"`
+	Model           string `yaml:"model"`
+	ReasoningEffort string `yaml:"reasoning_effort"`
+	Store           bool   `yaml:"store"`
+	MaxToolRounds   int    `yaml:"max_tool_rounds"`
+	TimeoutSeconds  int    `yaml:"timeout_seconds"`
 }
 
 type SpeechConfig struct {
@@ -58,8 +61,9 @@ type SpeechConfig struct {
 }
 
 type PlaceholderConfig struct {
-	GraceMS int               `yaml:"grace_ms"`
-	Phrases map[string]string `yaml:"phrases"`
+	GraceMS         int               `yaml:"grace_ms"`
+	ThinkingGraceMS int               `yaml:"thinking_grace_ms"`
+	Phrases         map[string]string `yaml:"phrases"`
 }
 
 type MemoryConfig struct {
@@ -86,10 +90,12 @@ type MCPConfig struct {
 }
 
 type MCPServerConfig struct {
-	Name      string `yaml:"name"`
-	Transport string `yaml:"transport"`
-	URL       string `yaml:"url"`
-	Optional  bool   `yaml:"optional"`
+	Name           string `yaml:"name"`
+	Transport      string `yaml:"transport"`
+	URL            string `yaml:"url"`
+	Optional       bool   `yaml:"optional"`
+	BearerTokenEnv string `yaml:"bearer_token_env"`
+	BearerToken    string `yaml:"-"`
 }
 
 type LANServerConfig struct {

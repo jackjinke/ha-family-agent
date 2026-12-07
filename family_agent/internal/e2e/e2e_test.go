@@ -525,13 +525,13 @@ func TestResponsesReplayParallelCallsReasoningAndPlaceholderGate(t *testing.T) {
 	const slowDuration = 90 * time.Millisecond
 	const slowTurnID = "parallel-replay"
 	state := callItem("call-state", "ha_get_state", `{"entity_id":"light.living_main"}`)
-	clock := callItem("call-time", "get_current_time", `{}`)
+	clock := callItem("call-time", "schedule_list", `{}`)
 	results := acceptanceArtifact(t, map[string]any{"reasoning_item": opaque, "calls": []llm.ResponseItem{state, clock}, "grace_ms": grace.Milliseconds(), "slow_tool_ms": slowDuration.Milliseconds()})
 	var reasoning llm.ResponseItem
 	must(t, json.Unmarshal([]byte(opaque), &reasoning))
 	h := newTestHub(t, hubOptions{rounds: []llm.ScriptedRound{
 		toolRound(reasoning, state, clock), textRound("The light is off."),
-		toolRound(callItem("call-fast", "get_current_time", `{}`)), textRound("I checked the time."),
+		toolRound(callItem("call-fast", "schedule_list", `{}`)), textRound("I checked the schedules."),
 	}})
 	h.brain.SetPlaceholderGrace(grace)
 	started, release := make(chan struct{}, 1), make(chan struct{})
@@ -613,13 +613,8 @@ func TestResponsesReplayParallelCallsReasoningAndPlaceholderGate(t *testing.T) {
 	if stateResult.EntityID != "light.living_main" || stateResult.State != "off" {
 		t.Fatalf("unexpected HA tool replay output: %+v", stateResult)
 	}
-	var timeResult map[string]string
-	must(t, json.Unmarshal([]byte(items[5].Output), &timeResult))
-	_, err = time.Parse(time.RFC3339, timeResult["timestamp"])
-	must(t, err)
-	if timeResult["timezone"] != "Asia/Shanghai" {
-		t.Fatalf("incorrect clock tool replay output: %+v", timeResult)
-	}
+	var schedResult []any
+	must(t, json.Unmarshal([]byte(items[5].Output), &schedResult))
 }
 
 func TestSynchronousToolAuditOnMidTurnCancel(t *testing.T) {

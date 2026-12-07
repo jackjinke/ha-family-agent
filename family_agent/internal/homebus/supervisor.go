@@ -5,14 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/gorilla/websocket"
 	"io"
 	"maps"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 const (
@@ -29,6 +28,7 @@ type SupervisorBus struct {
 	token      string
 	httpClient *http.Client
 	wsDialer   websocket.Dialer
+	snapCache  snapshotCache
 }
 
 func NewSupervisorBus(baseURL, token string, httpClient *http.Client) *SupervisorBus {

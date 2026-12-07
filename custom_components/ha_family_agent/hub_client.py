@@ -168,3 +168,39 @@ class HubClient:
             if response.content_type != "audio/wav":
                 raise HubError("Hub TTS response is not WAV audio")
             return await response.read(), response.headers.get("X-Placeholder-Cache") == "hit"
+
+    async def list_mcp_servers(self, refresh: bool = False) -> list[dict[str, Any]]:
+        """List configured MCP tool servers and their discovered tools on the hub."""
+        params = {"refresh": "1"} if refresh else None
+        async with self._request("GET", "/api/v1/mcp/servers", params=params) as response:
+            data = await _json_object(response)
+        servers = data.get("servers")
+        if not isinstance(servers, list):
+            raise HubError("Hub MCP servers response is missing servers list")
+        return [item for item in servers if isinstance(item, dict)]
+
+    async def upsert_mcp_server(
+        self, name: str, url: str, bearer_token: str = "", optional: bool = True
+    ) -> dict[str, Any]:
+        """Add or update an external HTTP MCP tool server on the hub."""
+        payload: dict[str, Any] = {
+            "name": name.strip(),
+            "transport": "http",
+            "url": url.strip(),
+            "optional": optional,
+        }
+        if bearer_token.strip():
+            payload["bearer_token"] = bearer_token.strip()
+        async with self._request("POST", "/api/v1/mcp/servers", json=payload) as response:
+            data = await _json_object(response)
+        server = data.get("server")
+        if not isinstance(server, dict):
+            raise HubError("Hub MCP upsert response is missing server object")
+        return server
+
+    async def delete_mcp_server(self, name: str) -> None:
+        """Delete a dynamically configured MCP tool server from the hub."""
+        from urllib.parse import quote
+
+        async with self._request("DELETE", f"/api/v1/mcp/servers/{quote(name.strip(), safe='')}"):
+            return

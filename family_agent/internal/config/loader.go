@@ -64,6 +64,13 @@ func LoadFromFiles(hubPath, nodesPath, membersPath, policyPath string) (*Bundle,
 	if bundle.Hub.Speech.TTSModel == "" {
 		bundle.Hub.Speech.TTSModel = "mimo-v2.5-tts"
 	}
+	hubDir := filepath.Dir(hubPath)
+	if p := strings.TrimSpace(bundle.Hub.Household.PromptTemplateFile); p != "" && !filepath.IsAbs(p) {
+		bundle.Hub.Household.PromptTemplateFile = filepath.Join(hubDir, p)
+	}
+	if p := strings.TrimSpace(bundle.Hub.Household.StateTemplateFile); p != "" && !filepath.IsAbs(p) {
+		bundle.Hub.Household.StateTemplateFile = filepath.Join(hubDir, p)
+	}
 	if err := bundle.Hub.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", hubPath, err)
 	}
@@ -183,6 +190,7 @@ func (c HubConfig) validate() error {
 		numericField{"llm.max_tool_rounds", c.LLM.MaxToolRounds},
 		numericField{"llm.timeout_seconds", c.LLM.TimeoutSeconds},
 		numericField{"speech.placeholder.grace_ms", c.Speech.Placeholder.GraceMS},
+		numericField{"speech.placeholder.thinking_grace_ms", c.Speech.Placeholder.ThinkingGraceMS},
 		numericField{"memory.session_window_minutes", c.Memory.SessionWindowMinutes},
 		numericField{"memory.curation_queue_size", c.Memory.CurationQueueSize},
 		numericField{"memory.token_budgets.room", c.Memory.TokenBudgets.Room},

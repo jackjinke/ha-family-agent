@@ -19,7 +19,7 @@ import (
 const (
 	maxTurnAudioBytes     = 10 << 20
 	maxWSFrameBytes       = 256 << 10
-	maxAudioChunkPCMBytes = 24000 // 0.75 s at 16 kHz mono PCM16 (~32 KiB base64 WAV, safely below ArduinoJson 65,535 char cap).
+	maxAudioChunkPCMBytes = 8000 // 0.25 s at 16 kHz mono PCM16 (~10.7 KiB base64 WAV) for low-jitter ESP32 decoding.
 	wsWriteWait           = 10 * time.Second
 	defaultWSReadTimeout  = 60 * time.Second
 )

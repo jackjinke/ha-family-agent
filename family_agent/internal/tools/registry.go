@@ -6,15 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/scheduler"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 )
 
 type privateTurnFloorKey struct{}
@@ -39,14 +39,13 @@ const (
 	toolScheduleCreate = "schedule_create"
 	toolScheduleList   = "schedule_list"
 	toolScheduleCancel = "schedule_cancel"
-	toolCurrentTime    = "get_current_time"
 )
 
 var builtinDefs = [...]ToolDef{
 	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity, list exposed entities in an area (by area_id or area name such as a room name), or list all exposed household entities with empty arguments.", "checking_device", `[]`, `{
 		"entity_id":{"type":"string"}, "area_id":{"type":"string"}
 	}`),
-	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Resolve a room request to entity IDs with ha_get_state first.", "checking_device", `["domain","service","entity_ids"]`, `{
+	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Put entity IDs in top-level entity_ids (never inside data). Pick entity IDs directly from Exposed Home Entities when listed; call ha_get_state only if missing or checking live state.", "checking_device", `["domain","service","entity_ids"]`, `{
 		"domain":{"type":"string"}, "service":{"type":"string"}, "entity_ids":{"type":"array","items":{"type":"string"},"minItems":1}, "data":{"type":"object"}
 	}`),
 	builtinDef(toolRunScript, "Run an approved Home Assistant script after validating its arguments.", "checking_device", `["script_name","arguments"]`, `{
@@ -70,7 +69,6 @@ var builtinDefs = [...]ToolDef{
 	builtinDef(toolScheduleCancel, "Cancel the speaker's active schedules by ID or a literal title fragment.", "thinking", `[]`, `{
 		"id":{"type":"integer","minimum":1}, "title_contains":{"type":"string","minLength":1}
 	}`),
-	builtinDef(toolCurrentTime, "Read the present time and weekday in the household's timezone.", "checking_info", `[]`, `{}`),
 }
 
 func builtinDef(name, description, placeholder, required, properties string) ToolDef {
@@ -87,6 +85,7 @@ type DefaultRegistry struct {
 	mem   memory.Store
 	sched scheduler.Engine
 	tz    *time.Location
+	mcpMu sync.RWMutex
 	mcp   []*MCPClient
 }
 
@@ -99,6 +98,71 @@ func NewDefaultRegistry(db *store.DB, guard *HAGuard, bus homebus.Bus, mem memor
 	return &DefaultRegistry{db: db, guard: guard, bus: bus, mem: mem, sched: sched, tz: tz, mcp: slices.Clone(mcpClients)}
 }
 
+// SetMCPClients atomically replaces the active MCP clients (used for runtime reloads).
+func (r *DefaultRegistry) SetMCPClients(clients []*MCPClient) {
+	r.mcpMu.Lock()
+	r.mcp = slices.Clone(clients)
+	r.mcpMu.Unlock()
+}
+
+// MCPClients returns a snapshot slice of currently active MCP clients.
+func (r *DefaultRegistry) MCPClients() []*MCPClient {
+	r.mcpMu.RLock()
+	defer r.mcpMu.RUnlock()
+	return slices.Clone(r.mcp)
+}
+
+// PreloadHomeSnapshot asynchronously warms the Home Assistant context snapshot
+// (typically called on wake_grant while the user is still speaking).
+func (r *DefaultRegistry) PreloadHomeSnapshot(ctx context.Context) {
+	if r.bus == nil {
+		return
+	}
+	type preloader interface {
+		PreloadHomeSnapshot(context.Context, time.Duration)
+	}
+	if p, ok := r.bus.(preloader); ok {
+		p.PreloadHomeSnapshot(ctx, 3*time.Second)
+	}
+}
+
+// HomeSnapshot returns a HAGuard-filtered view of the Home Assistant context
+// snapshot for prompt assembly and Turn 2+ state delta tracking.
+func (r *DefaultRegistry) HomeSnapshot(ctx context.Context, maxAge time.Duration) *homebus.HomeSnapshot {
+	if r.bus == nil || r.guard == nil {
+		return nil
+	}
+	type snapshotBus interface {
+		HomeSnapshot(context.Context, time.Duration) (*homebus.HomeSnapshot, error)
+	}
+	sb, ok := r.bus.(snapshotBus)
+	if !ok {
+		return nil
+	}
+	raw, err := sb.HomeSnapshot(ctx, maxAge)
+	if err != nil || raw == nil {
+		return nil
+	}
+	filtered := &homebus.HomeSnapshot{
+		CapturedAt:     raw.CapturedAt,
+		Areas:          raw.Areas,
+		SatelliteAreas: raw.SatelliteAreas,
+		RawStates:      raw.RawStates,
+		Controllable:   make([]homebus.EntitySnapshot, 0, len(raw.Controllable)),
+		Sensors:        make([]homebus.SensorSnapshot, 0, len(raw.Sensors)),
+	}
+	for _, e := range raw.Controllable {
+		if !r.guard.deniesEntity(e.EntityID) {
+			filtered.Controllable = append(filtered.Controllable, e)
+		}
+	}
+	for _, s := range raw.Sensors {
+		if !r.guard.deniesEntity(s.EntityID) {
+			filtered.Sensors = append(filtered.Sensors, s)
+		}
+	}
+	return filtered
+}
 func (r *DefaultRegistry) Definitions(policy domain.Policy) []ToolDef {
 	defs := make([]ToolDef, 0, len(builtinDefs))
 	for _, def := range builtinDefs {
@@ -138,7 +202,8 @@ func (r *DefaultRegistry) Definitions(policy domain.Policy) []ToolDef {
 		def.Parameters = bytes.Clone(def.Parameters)
 		defs = append(defs, def)
 	}
-	if len(r.mcp) == 0 || !unrestrictedRole(policy.ToolRole) {
+	mcpClients := r.MCPClients()
+	if len(mcpClients) == 0 || !unrestrictedRole(policy.ToolRole) {
 		return defs
 	}
 	// All built-in names are reserved, even when hidden from this speaker.
@@ -146,7 +211,7 @@ func (r *DefaultRegistry) Definitions(policy domain.Policy) []ToolDef {
 	for _, def := range builtinDefs {
 		seen[def.Name] = struct{}{}
 	}
-	for _, client := range r.mcp {
+	for _, client := range mcpClients {
 		for _, def := range client.definitions() {
 			if _, exists := seen[def.Name]; !exists {
 				defs = append(defs, def)
@@ -299,14 +364,6 @@ func (r *DefaultRegistry) executeBuiltin(ctx context.Context, node domain.NodePr
 		default:
 			return r.cancelSchedules(ctx, node, speaker, call.Arguments)
 		}
-	case toolCurrentTime:
-		if err := optionalObject(call.Arguments, &struct{}{}); err != nil {
-			return invalidArgs(err)
-		}
-		now := time.Now().In(r.tz)
-		return jsonResult("allow.current_time", map[string]string{
-			"timestamp": now.Format(time.RFC3339), "weekday": now.Weekday().String(), "timezone": r.tz.String(),
-		})
 	default:
 		return r.executeMCP(ctx, speaker.Policy.ToolRole, call)
 	}
@@ -321,7 +378,7 @@ func optionalObject(raw json.RawMessage, dst any) error {
 
 func (r *DefaultRegistry) executeMCP(ctx context.Context, role domain.Role, call ToolCall) ToolResult {
 	if unrestrictedRole(role) {
-		for _, client := range r.mcp {
+		for _, client := range r.MCPClients() {
 			if !client.findTool(call.Name) {
 				continue
 			}

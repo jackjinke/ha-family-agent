@@ -15,15 +15,17 @@
 namespace esphome::proximity_wake {
 
 static constexpr char TAG[] = "proximity_wake";
-static constexpr unsigned WINDOW_SAMPLES = 320;  // 20 ms at 16 kHz.
-static constexpr unsigned START_SILENCE_WINDOWS = 200;
-static constexpr unsigned END_SILENCE_WINDOWS = 43;
-static constexpr unsigned MAX_CAPTURE_WINDOWS = 600;
+static constexpr unsigned WINDOW_SAMPLES = 320;                   // 20 ms at 16 kHz.
+static constexpr unsigned WAKE_TAIL_GUARD_WINDOWS = 6;            // 120 ms ignore wake tail/click.
+static constexpr unsigned SPEECH_ONSET_WINDOWS = 3;               // 60 ms consecutive speech to latch.
+static constexpr unsigned WAKE_PAUSE_WINDOWS = 65;                // 1.30 s silence after wake -> "我在".
+static constexpr unsigned START_SILENCE_WINDOWS_FOLLOW_UP = 375;  // 7.50 s wait during follow-up.
+static constexpr unsigned DEFAULT_END_SILENCE_WINDOWS = 55;       // 1.10 s default end-of-speech.
+static constexpr unsigned MAX_CAPTURE_WINDOWS = 750;              // 15.0 s max single utterance.
 static constexpr uint32_t DECISION_TIMEOUT_MS = 2500;
-static constexpr uint32_t CAPTURE_TIMEOUT_MS = 13000;
+static constexpr uint32_t CAPTURE_TIMEOUT_MS = 16000;
 static constexpr size_t MAX_PLAYBACK_BYTES = 1024 * 1024;
-static constexpr size_t MAX_PLAYBACK_CHUNKS = 128;
-
+static constexpr size_t MAX_PLAYBACK_CHUNKS = 256;
 namespace {
 
 uint16_t le16(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
@@ -207,7 +209,7 @@ void ProximityWake::fail_turn_(const char *reason) {
   this->wake_yield_.trigger();
 }
 
-void ProximityWake::start_capture_(const char *turn_id) {
+void ProximityWake::start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms) {
   if (turn_id == nullptr || *turn_id == '\0') {
     this->fail_turn_("missing_turn_id");
     return;
@@ -215,16 +217,22 @@ void ProximityWake::start_capture_(const char *turn_id) {
   this->turn_id_ = turn_id;
   this->phase_ = Phase::CAPTURING;
   this->capture_started_at_ = millis();
-  this->arm_capture_();
+  this->arm_capture_(is_follow_up, vad_silence_ms);
   // Acquire an RX listener before the board releases the wake detector's one.
   this->microphone_->start();
   this->wake_grant_.trigger();
 }
 
-void ProximityWake::arm_capture_() {
+void ProximityWake::arm_capture_(bool is_follow_up, uint32_t vad_silence_ms) {
   if (++this->next_capture_ == 0) {
     ++this->next_capture_;
   }
+  unsigned end_windows = DEFAULT_END_SILENCE_WINDOWS;
+  if (vad_silence_ms >= 500 && vad_silence_ms <= 3000) {
+    end_windows = (vad_silence_ms + 19) / 20;
+  }
+  this->capture_is_follow_up_.store(is_follow_up, std::memory_order_relaxed);
+  this->end_silence_windows_.store(end_windows, std::memory_order_relaxed);
   this->vad_.store(Vad::QUIET);
   this->socket_.set_capture(this->next_capture_);
   this->capture_.store(this->next_capture_);
@@ -238,13 +246,17 @@ uint32_t ProximityWake::stop_capture_() {
   return capture;
 }
 
-void ProximityWake::finish_capture_() {
+void ProximityWake::finish_capture_(bool wake_only) {
   const auto capture = this->stop_capture_();
   this->phase_ = Phase::PROCESSING;
+  this->playback_queued_at_ = 0;
   if (this->send_("audio_end", [&](JsonObject root) {
         root["turn_id"] = this->turn_id_;
         root["language"] = this->language_;
-      }, capture)) {
+        if (wake_only) {
+          root["wake_only"] = true;
+        }
+      }, wake_only ? 0 : capture)) {
     this->capture_end_.trigger();
   } else {
     this->fail_turn_("audio_end_failed");
@@ -259,7 +271,7 @@ void ProximityWake::feed_audio(const uint8_t *data, size_t size) {
   const auto capture = this->capture_.load();
   if (capture != 0) {
     const auto vad = this->vad_.load(std::memory_order_relaxed);
-    if (vad == Vad::END || vad == Vad::NO_SPEECH || vad == Vad::OVERFLOW) {
+    if (vad == Vad::END || vad == Vad::WAKE_ONLY || vad == Vad::NO_SPEECH || vad == Vad::OVERFLOW) {
       return;
     }
     if (!this->socket_.push_audio(capture, data, size)) {
@@ -276,6 +288,7 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     this->sample_squares_ = 0;
     this->sample_count_ = 0;
     this->capture_windows_ = 0;
+    this->onset_windows_ = 0;
     this->quiet_windows_ = 0;
     this->heard_speech_ = false;
   }
@@ -293,30 +306,49 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       // Fast attack retains the wake syllable; a slow upward floor rejects it.
       const float rate = dbfs < this->noise_floor_ ? 0.025f : 0.002f;
       this->noise_floor_ += rate * (dbfs - this->noise_floor_);
-      this->speech_rms_ += (dbfs > this->speech_rms_ ? 0.55f : 0.10f) * (dbfs - this->speech_rms_);
+      this->speech_rms_ += (dbfs > this->speech_rms_ ? 0.55f : 0.06f) * (dbfs - this->speech_rms_);
       this->published_noise_.store(this->noise_floor_, std::memory_order_relaxed);
       this->published_rms_.store(this->speech_rms_, std::memory_order_relaxed);
       continue;
     }
     ++this->capture_windows_;
-    if (dbfs >= std::max(this->noise_floor_ + 10.0f, -62.0f)) {
-      this->quiet_windows_ = 0;
-      this->heard_speech_ = true;
+    const bool is_follow_up = this->capture_is_follow_up_.load(std::memory_order_relaxed);
+    const unsigned end_windows = this->end_silence_windows_.load(std::memory_order_relaxed);
+    if (!this->heard_speech_) {
+      // Ignore initial wake-word tail / mic switch transient before latching speech onset.
+      if (this->capture_windows_ > WAKE_TAIL_GUARD_WINDOWS &&
+          dbfs >= std::max(this->noise_floor_ + 6.0f, -58.0f)) {
+        if (++this->onset_windows_ >= SPEECH_ONSET_WINDOWS) {
+          this->heard_speech_ = true;
+          this->quiet_windows_ = 0;
+        }
+      } else {
+        this->onset_windows_ = 0;
+      }
     } else {
-      ++this->quiet_windows_;
+      // Lower hysteresis threshold keeps softer syllables and trailing words alive.
+      if (dbfs >= std::max(this->noise_floor_ + 3.5f, -62.0f)) {
+        this->quiet_windows_ = 0;
+      } else {
+        ++this->quiet_windows_;
+      }
     }
     Vad vad = this->heard_speech_ ? Vad::SPEECH : Vad::QUIET;
-    if (this->heard_speech_ && (this->quiet_windows_ >= END_SILENCE_WINDOWS ||
+    if (this->heard_speech_ && (this->quiet_windows_ >= end_windows ||
                                 this->capture_windows_ >= MAX_CAPTURE_WINDOWS)) {
       vad = Vad::END;
-    } else if (!this->heard_speech_ && this->capture_windows_ >= START_SILENCE_WINDOWS) {
-      vad = Vad::NO_SPEECH;
+    } else if (!this->heard_speech_) {
+      if (!is_follow_up && this->capture_windows_ >= WAKE_PAUSE_WINDOWS) {
+        vad = Vad::WAKE_ONLY;
+      } else if (is_follow_up && this->capture_windows_ >= START_SILENCE_WINDOWS_FOLLOW_UP) {
+        vad = Vad::NO_SPEECH;
+      }
     }
     if (this->capture_.load() != capture) {
       return;
     }
     this->vad_.store(vad);
-    if (vad == Vad::END || vad == Vad::NO_SPEECH) {
+    if (vad == Vad::END || vad == Vad::WAKE_ONLY || vad == Vad::NO_SPEECH) {
       return;
     }
   }
@@ -358,7 +390,7 @@ void ProximityWake::handle_message_(JsonObject root) {
     this->active_generation_ = generation;
     this->lease_id_ = lease;
     if (this->renew_lease_(this->claim_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
-      this->start_capture_(root["turn_id"] | "");
+      this->start_capture_(root["turn_id"] | "", false, root["vad_silence_ms"] | 1100U);
     }
     return;
   }
@@ -406,7 +438,7 @@ void ProximityWake::handle_message_(JsonObject root) {
     if (this->phase_ == Phase::FOLLOW_UP_PENDING && this->lease_id_ == (root["lease_id"] | "") &&
         this->hub_conversation_id_ == (root["hub_conversation_id"] | "")) {
       if (this->renew_lease_(this->follow_up_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
-        this->start_capture_(root["turn_id"] | "");
+        this->start_capture_(root["turn_id"] | "", true, root["vad_silence_ms"] | 1100U);
       }
     }
     return;
@@ -443,6 +475,9 @@ void ProximityWake::queue_playback_(JsonObject root, uint32_t generation) {
     this->on_playback_done("failed");
     return;
   }
+  if (this->playback_.empty() && this->playback_queued_at_ == 0) {
+    this->playback_queued_at_ = millis();
+  }
   this->playback_bytes_ += capacity;
   this->playback_.push_back(PlaybackChunk{std::move(wave), begin, end, capacity, generation});
 }
@@ -463,6 +498,11 @@ void ProximityWake::pump_playback_() {
       return;
     }
     if (!this->playback_open_) {
+      // Pre-buffer up to 2 chunks (or 200ms) before starting DMA to avoid initial underrun pops.
+      if (!this->turn_done_ && this->playback_.size() < 2 &&
+          this->playback_queued_at_ != 0 && now - this->playback_queued_at_ < 200) {
+        return;
+      }
       this->playback_open_ = true;
       this->playback_started_at_ = now;
       this->speaker_->set_audio_stream_info(audio::AudioStreamInfo(16, 1, 16000));
@@ -508,6 +548,7 @@ void ProximityWake::pump_playback_() {
 void ProximityWake::stop_playback_() {
   this->playback_.clear();
   this->playback_bytes_ = 0;
+  this->playback_queued_at_ = 0;
   this->turn_done_ = false;
   this->continue_conversation_ = false;
   this->played_audio_ = false;
@@ -565,6 +606,7 @@ void ProximityWake::loop() {
 
   AudioBytes message;
   size_t size;
+  unsigned handled = 0;
   while (this->socket_.receive(message, size, connection)) {
     if (this->socket_.connection() != connection) {
       return;
@@ -575,6 +617,13 @@ void ProximityWake::loop() {
         })) {
       this->socket_.restart();
       return;
+    }
+    // Interleave DMA speaker pumping with RX decoding so burst audio frames never starve I2S.
+    if (this->phase_ == Phase::PROCESSING) {
+      this->pump_playback_();
+      if (this->playback_open_ && ++handled >= 2) {
+        break;
+      }
     }
   }
   if (this->socket_.connection() != connection || !this->is_active()) {
@@ -608,8 +657,10 @@ void ProximityWake::loop() {
     const auto vad = this->vad_.load();
     if (vad == Vad::OVERFLOW || vad == Vad::NO_SPEECH || now - this->capture_started_at_ > CAPTURE_TIMEOUT_MS) {
       this->fail_turn_(vad == Vad::OVERFLOW ? "audio_overflow" : "capture_timeout");
+    } else if (vad == Vad::WAKE_ONLY) {
+      this->finish_capture_(true);
     } else if (vad == Vad::END) {
-      this->finish_capture_();
+      this->finish_capture_(false);
     }
   } else if (this->phase_ == Phase::PROCESSING) {
     this->pump_playback_();

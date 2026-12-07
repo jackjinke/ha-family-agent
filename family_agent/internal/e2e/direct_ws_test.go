@@ -705,3 +705,52 @@ func TestVoiceprintSpeakerIsolationAmbiguousAndConfirmedCuration(t *testing.T) {
 		t.Fatalf("expected confirmed-playback adult voiceprint turn to curate member memory, got %+v", mems)
 	}
 }
+
+func TestDirectWSWakeOnlyInstantAckAndFollowUp(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			if cfg.Hub.Speech.Placeholder.Phrases == nil {
+				cfg.Hub.Speech.Placeholder.Phrases = map[string]string{}
+			}
+			cfg.Hub.Speech.Placeholder.Phrases["wake_ack"] = "我在。"
+		},
+		rounds: []llm.ScriptedRound{textRound("书房灯已经打开。")},
+	})
+	must(t, h.voice.WarmPlaceholders(h.ctx))
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "hey_family", "snr_db": 14.0}))
+	grant := readWSMsgOfType(t, ws, "wake_grant")
+	if got := int(grant["vad_silence_ms"].(float64)); got <= 0 {
+		t.Fatalf("expected positive vad_silence_ms in wake_grant, got %+v", grant)
+	}
+	turnID := grant["turn_id"].(string)
+	leaseID := grant["lease_id"].(string)
+	gen := uint64(grant["generation"].(float64))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": turnID, "wake_only": true, "language": "zh-CN"}))
+
+	frames, done := readAudioFramesUntilTurnDone(t, ws)
+	if len(frames) == 0 || frames[0]["placeholder_key"] != "wake_ack" || done["continue_conversation"] != true {
+		t.Fatalf("expected wake_ack audio and continue_conversation=true, frames=%d done=%+v", len(frames), done)
+	}
+	if len(h.model.Requests()) != 0 {
+		t.Fatalf("wake_only must not invoke LLM, got %d requests", len(h.model.Requests()))
+	}
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "playback_ack", "turn_id": turnID, "lease_id": leaseID, "generation": gen, "status": "confirmed_completed",
+	}))
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "follow_up_start", "node_id": sofa, "lease_id": leaseID, "generation": gen,
+		"hub_conversation_id": done["hub_conversation_id"].(string),
+	}))
+	_ = readWSMsgOfType(t, ws, "follow_up_ack")
+}

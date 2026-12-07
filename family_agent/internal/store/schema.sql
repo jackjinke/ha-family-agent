@@ -158,3 +158,12 @@ CREATE TABLE IF NOT EXISTS tool_audit (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_audit_turn ON tool_audit(turn_id, id);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    name         TEXT PRIMARY KEY,
+    transport    TEXT NOT NULL DEFAULT 'http',
+    url          TEXT NOT NULL,
+    bearer_token TEXT NOT NULL DEFAULT '',
+    optional     INTEGER NOT NULL DEFAULT 1,
+    updated_at   TEXT NOT NULL
+);

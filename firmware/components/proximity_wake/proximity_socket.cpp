@@ -29,13 +29,13 @@ bool ProximitySocket::start(const char *url, const char *ca, const std::string &
   config.enable_close_reconnect = true;
   config.network_timeout_ms = NETWORK_TIMEOUT_MS;
   config.reconnect_timeout_ms = 2000;
-  config.buffer_size = 4096;
+  config.buffer_size = 8192;
   config.task_name = "proximity_ws";
   config.task_stack = 6144;
 
   this->client_ = esp_websocket_client_init(&config);
   this->tx_queue_ = xQueueCreate(12, sizeof(TxMessage *));
-  this->rx_queue_ = xQueueCreate(8, sizeof(RxMessage));
+  this->rx_queue_ = xQueueCreate(32, sizeof(RxMessage));
   void *audio = heap_caps_malloc(sizeof(AudioBlock) * AUDIO_BLOCK_COUNT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (audio != nullptr) {
     this->audio_ = new (audio) AudioBlock[AUDIO_BLOCK_COUNT];

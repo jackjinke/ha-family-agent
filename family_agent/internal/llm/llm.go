@@ -142,11 +142,12 @@ func (c *responseContent) UnmarshalJSON(data []byte) error {
 }
 
 type Request struct {
-	Model        string
-	Instructions string
-	Input        []ResponseItem
-	Tools        []ToolSpec
-	Store        bool
+	Model           string
+	ReasoningEffort string
+	Instructions    string
+	Input           []ResponseItem
+	Tools           []ToolSpec
+	Store           bool
 }
 
 type StreamEventKind uint8

@@ -33,6 +33,7 @@ type inboundMessage struct {
 	LeaseGeneration   uint64   `json:"lease_generation"`
 	TurnID            string   `json:"turn_id"`
 	Language          string   `json:"language"`
+	WakeOnly          bool     `json:"wake_only"`
 	Status            string   `json:"status"`
 	Reason            string   `json:"reason"`
 }
@@ -59,12 +60,12 @@ type nodeConn struct {
 	audioOverflow bool
 	audioBuf      []byte
 
-	pendingAckTurnID  string
-	pendingAckLeaseID string
-	pendingAckGen     uint64
-	pendingAckConvID  string
-	pendingContinue   bool
-
+	pendingAckTurnID    string
+	pendingAckLeaseID   string
+	pendingAckGen       uint64
+	pendingAckConvID    string
+	pendingContinue     bool
+	pendingAckWakeOnly  bool
 	armedTurnID         string
 	armedConvID         string
 	armedLeaseID        string
@@ -367,14 +368,18 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		c.priorFollowUpTurnID = ""
 		c.mu.Unlock()
 
+		if preloader, ok := c.server.deps.Brain.(interface{ PreloadHomeSnapshot(context.Context) }); ok {
+			preloader.PreloadHomeSnapshot(parentCtx)
+		}
 		resp := map[string]any{
-			"type":       "wake_grant",
-			"node_id":    c.profile.NodeID,
-			"group_id":   res.GroupID,
-			"lease_id":   res.LeaseID,
-			"generation": res.Generation,
-			"ttl_ms":     ttl.Milliseconds(),
-			"turn_id":    turnID,
+			"type":           "wake_grant",
+			"node_id":        c.profile.NodeID,
+			"group_id":       res.GroupID,
+			"lease_id":       res.LeaseID,
+			"generation":     res.Generation,
+			"ttl_ms":         ttl.Milliseconds(),
+			"turn_id":        turnID,
+			"vad_silence_ms": cmp.Or(c.profile.DefaultVADSilenceMS, 1100),
 		}
 		if msg.ClaimID != 0 {
 			resp["claim_id"] = msg.ClaimID
@@ -446,6 +451,9 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 	c.armedGen = 0
 	c.mu.Unlock()
 
+	if preloader, ok := c.server.deps.Brain.(interface{ PreloadHomeSnapshot(context.Context) }); ok {
+		preloader.PreloadHomeSnapshot(context.Background())
+	}
 	_ = c.writeJSON(map[string]any{
 		"type":                "follow_up_ack",
 		"turn_id":             turnID,
@@ -453,6 +461,7 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 		"lease_id":            leaseID,
 		"generation":          gen,
 		"ttl_ms":              ttl.Milliseconds(),
+		"vad_silence_ms":      cmp.Or(c.profile.DefaultVADSilenceMS, 1100),
 	})
 }
 
@@ -510,6 +519,10 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 	c.mu.Unlock()
 
 	lang := cmp.Or(strings.TrimSpace(msg.Language), c.server.deps.Language)
+	if msg.WakeOnly && !isFollowUp {
+		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen)
+		return
+	}
 	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, pcm, lang)
 }
 
@@ -609,6 +622,7 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	leaseID := c.pendingAckLeaseID
 	gen := c.pendingAckGen
 	convID := c.pendingAckConvID
+	wakeOnly := c.pendingAckWakeOnly
 	wantKeep := c.pendingContinue && convID != "" && status == brain.PlaybackConfirmedCompleted
 
 	// Consume the pending ACK strictly once.
@@ -617,6 +631,7 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	c.pendingAckGen = 0
 	c.pendingAckConvID = ""
 	c.pendingContinue = false
+	c.pendingAckWakeOnly = false
 	c.stopHeartbeatLocked()
 	c.stopExpiryWatchLocked()
 	c.mu.Unlock()
@@ -656,7 +671,9 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	}
 	c.mu.Unlock()
 
-	c.server.deps.Brain.AcknowledgePlayback(turnID, brain.PlaybackOutcome{Status: status})
+	if !wakeOnly {
+		c.server.deps.Brain.AcknowledgePlayback(turnID, brain.PlaybackOutcome{Status: status})
+	}
 	if !keepLease && leaseID != "" {
 		c.releaseLeaseAndBroadcast(leaseID)
 	}
@@ -741,14 +758,17 @@ func (c *nodeConn) startLeaseExpiryWatchLocked(turnID, leaseID string, gen uint6
 					continue
 				}
 				var expiredTurn string
+				var wakeOnly bool
 				c.mu.Lock()
 				if c.pendingAckTurnID == turnID && c.pendingAckLeaseID == leaseID {
 					expiredTurn = c.pendingAckTurnID
+					wakeOnly = c.pendingAckWakeOnly
 					c.pendingAckTurnID = ""
 					c.pendingAckLeaseID = ""
 					c.pendingAckGen = 0
 					c.pendingAckConvID = ""
 					c.pendingContinue = false
+					c.pendingAckWakeOnly = false
 					if c.activeLeaseID == leaseID {
 						c.activeLeaseID = ""
 						c.activeGen = 0
@@ -756,7 +776,9 @@ func (c *nodeConn) startLeaseExpiryWatchLocked(turnID, leaseID string, gen uint6
 				}
 				c.mu.Unlock()
 				if expiredTurn != "" {
-					c.server.deps.Brain.AcknowledgePlayback(expiredTurn, brain.PlaybackOutcome{Status: brain.PlaybackCancelled})
+					if !wakeOnly {
+						c.server.deps.Brain.AcknowledgePlayback(expiredTurn, brain.PlaybackOutcome{Status: brain.PlaybackCancelled})
+					}
 					if groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID); groupGen > 0 {
 						c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
 					}
@@ -785,7 +807,12 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 	c.mu.Lock()
 	claimCancel := c.claimCancel
 	turnCancel := c.turnCancel
-	unackedTurnID := cmp.Or(c.pendingAckTurnID, c.activeTurnID)
+	var unackedTurnID string
+	if c.pendingAckTurnID != "" && !c.pendingAckWakeOnly {
+		unackedTurnID = c.pendingAckTurnID
+	} else if c.activeTurnID != "" && !c.awaitingAudio {
+		unackedTurnID = c.activeTurnID
+	}
 	leaseID := cmp.Or(c.activeLeaseID, c.pendingAckLeaseID, c.armedLeaseID)
 	c.claimCancel = nil
 	c.turnCancel = nil
@@ -802,6 +829,7 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 	c.pendingAckGen = 0
 	c.pendingAckConvID = ""
 	c.pendingContinue = false
+	c.pendingAckWakeOnly = false
 	c.armedTurnID = ""
 	c.armedConvID = ""
 	c.armedLeaseID = ""

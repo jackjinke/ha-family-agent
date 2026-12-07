@@ -224,7 +224,7 @@ speaker:
     channel: mono
     mclk_multiple: 256
     audio_dac: speaker_dac
-    buffer_duration: 100ms
+    buffer_duration: 500ms
     timeout: never
 
 media_player:
@@ -315,11 +315,14 @@ micro_wake_word:
         if (wake_word == "__near_miss__") {
           id(wake_uploader).on_near_miss_detected(phrase, id(microphone_adc).mic_gain(), 115);
         } else {
+          if (id(proximity).is_configured() && !id(proximity).has_recent_voice()) {
+            ESP_LOGD("assist", "Ignoring quiet-room false wake trigger");
+            return;
+          }
           id(wake_uploader).on_wake_detected(phrase, id(microphone_adc).mic_gain(),
                                               id(wake_model).get_probability_cutoff());
           id(route_wake).execute(phrase);
         }
-
 voice_assistant:
   id: assist
   microphone:

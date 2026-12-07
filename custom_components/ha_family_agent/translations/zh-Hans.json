@@ -23,6 +23,25 @@
   "options": {
     "step": {
       "init": {
+        "title": "配置 HA Family Agent",
+        "menu_options": {
+          "mcp_servers": "外部 MCP 工具服务器",
+          "collector": "语音卫星采集器"
+        }
+      },
+      "mcp_servers": {
+        "title": "外部 MCP 工具服务器",
+        "description": "接入 HTTP JSON-RPC 协议的 MCP 服务器以为管家扩展外部工具，保存后中枢立即热重载生效。\n\n当前已配置服务器：\n{servers_summary}",
+        "data": {
+          "mcp_action": "操作",
+          "mcp_name": "服务器名称（字母、数字、_ 或 -）",
+          "mcp_url": "MCP HTTP 接口地址",
+          "mcp_bearer_token": "Bearer 令牌（可选）",
+          "mcp_optional": "服务器不可达时仍允许中枢正常运行",
+          "mcp_delete_name": "要移除的服务器"
+        }
+      },
+      "collector": {
         "title": "语音卫星采集器",
         "description": "默认关闭。启用后，采集器会存储语音卫星上传的唤醒前音频，并记录 Assist 卫星的指令音频、转写和回复等交互详情。不会记录手机或浏览器发起的 Assist 会话。请选择访问受限的存储位置。",
         "data": {
@@ -46,6 +65,11 @@
       }
     },
     "error": {
+      "cannot_connect": "无法连接到中枢，请确认加载项正常运行。",
+      "invalid_auth": "中枢拒绝了 API 令牌。",
+      "invalid_url": "请输入有效的 HTTP 或 HTTPS MCP 接口地址。",
+      "mcp_name_required": "请输入有效的 MCP 服务器名称。",
+      "mcp_request_failed": "中枢未能连接或保存该 MCP 服务器。",
       "cannot_write_storage": "无法写入存储位置。请检查地址、凭据和写入权限。",
       "missing_smb_dependency": "SMB 需要可选的 smbprotocol 软件包。请在 Home Assistant Core 中安装，或选择其他存储方式。"
     }
@@ -56,6 +80,12 @@
         "local": "本地目录",
         "webdav": "WebDAV",
         "smb": "SMB"
+      }
+    },
+    "mcp_action": {
+      "options": {
+        "upsert": "添加或更新 MCP 服务器",
+        "delete": "移除 MCP 服务器"
       }
     }
   },

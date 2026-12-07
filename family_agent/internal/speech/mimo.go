@@ -1,10 +1,12 @@
 package speech
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,6 +159,123 @@ func (p *MiMoProvider) SynthesizeWithCacheStatus(ctx context.Context, text, pace
 	}
 	wav, err = p.synthesizeUncached(ctx, text, pace)
 	return wav, false, err
+}
+
+// SynthesizeStream streams 24 kHz mono PCM16 chunks from MiMo TTS, resamples
+// them incrementally to 16 kHz mono PCM16 (exact 3:2 ratio), and invokes onChunk
+// as soon as audio arrives so direct_ws satellites begin playback immediately.
+func (p *MiMoProvider) SynthesizeStream(ctx context.Context, text, pace string, onChunk func(wav16k []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cached, ok := p.cache.audioForText(text); ok {
+		return onChunk(cached)
+	}
+	if pace == "clear_slow" {
+		text = "<style>语速放慢、吐字清晰</style>" + text
+	}
+	body, err := json.Marshal(mimoChatRequest{
+		Model:    p.ttsModel,
+		Messages: []mimoChatMessage{{Role: "assistant", Content: text}},
+		Audio:    &mimoAudioOptions{Format: "pcm16", Voice: p.ttsVoice},
+		Stream:   true,
+	})
+	if err != nil {
+		return fmt.Errorf("encode MiMo stream TTS request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create MiMo stream TTS request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send MiMo stream TTS request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("MiMo stream TTS returned HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 2<<20)
+	var carry []byte
+	emitted := false
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(line[len("data:"):])
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Audio struct {
+						Data string `json:"data"`
+					} `json:"audio"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil || len(chunk.Choices) == 0 {
+			continue
+		}
+		encoded := chunk.Choices[0].Delta.Audio.Data
+		if encoded == "" {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return fmt.Errorf("decode MiMo stream TTS audio: %w", err)
+		}
+		pcm16k, rem := resample24kTo16kMonoPCM16(append(carry, raw...))
+		carry = append(carry[:0], rem...)
+		if len(pcm16k) == 0 {
+			continue
+		}
+		emitted = true
+		if err := onChunk(WrapPCM16AsWAV(pcm16k, speechSampleRate)); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read MiMo stream TTS response: %w", err)
+	}
+	if len(carry) >= 2 {
+		// Flush final 1-2 remaining 24 kHz samples as one 16 kHz sample.
+		emitted = true
+		if err := onChunk(WrapPCM16AsWAV(carry[:2], speechSampleRate)); err != nil {
+			return err
+		}
+	}
+	if !emitted {
+		return errors.New("MiMo stream TTS response contained no audio")
+	}
+	return nil
+}
+
+// resample24kTo16kMonoPCM16 downsamples 24 kHz mono PCM16 to 16 kHz mono PCM16
+// in exact 3-sample -> 2-sample groups (6 input bytes -> 4 output bytes),
+// returning any 0..5 trailing bytes to carry into the next streaming chunk.
+func resample24kTo16kMonoPCM16(in []byte) (out []byte, rem []byte) {
+	groups := len(in) / 6
+	if groups == 0 {
+		return nil, in
+	}
+	out = make([]byte, groups*4)
+	le := binary.LittleEndian
+	for g := 0; g < groups; g++ {
+		s0 := int32(int16(le.Uint16(in[g*6:])))
+		s1 := int32(int16(le.Uint16(in[g*6+2:])))
+		s2 := int32(int16(le.Uint16(in[g*6+4:])))
+		le.PutUint16(out[g*4:], uint16(int16(s0)))
+		le.PutUint16(out[g*4+2:], uint16(int16((s1+s2)/2)))
+	}
+	return out, in[groups*6:]
 }
 
 func (p *MiMoProvider) synthesizeUncached(ctx context.Context, text, pace string) ([]byte, error) {

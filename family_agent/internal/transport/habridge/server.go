@@ -27,6 +27,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/scheduler"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
 )
 
 const (
@@ -43,6 +44,7 @@ type Deps struct {
 	Brain                brain.Engine
 	Speech               speech.Provider
 	Bus                  homebus.Bus
+	MCP                  *tools.MCPManager
 	DeniedDomains        []string
 	APIToken             string
 	IngressUI            http.Handler
@@ -74,6 +76,9 @@ func NewServer(deps Deps) *Server {
 	api.HandleFunc("GET /api/v1/memories", s.listMemories)
 	api.HandleFunc("GET /api/v1/schedules", s.listSchedules)
 	api.HandleFunc("GET /api/v1/audit", s.listAudit)
+	api.HandleFunc("GET /api/v1/mcp/servers", s.listMCPServers)
+	api.HandleFunc("POST /api/v1/mcp/servers", s.upsertMCPServer)
+	api.HandleFunc("DELETE /api/v1/mcp/servers/{name}", s.deleteMCPServer)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
@@ -123,6 +128,14 @@ func (s *Server) authorized(r *http.Request) bool {
 		}
 	case strings.HasPrefix(r.URL.Path, "/api/v1/members/") && strings.HasSuffix(r.URL.Path, "/voiceprints"):
 		if r.Method != http.MethodPost {
+			return false
+		}
+	case r.URL.Path == "/api/v1/mcp/servers":
+		if !read && r.Method != http.MethodPost {
+			return false
+		}
+	case strings.HasPrefix(r.URL.Path, "/api/v1/mcp/servers/"):
+		if r.Method != http.MethodDelete {
 			return false
 		}
 	case r.URL.Path == "/api/v1/nodes", r.URL.Path == "/api/v1/memories", r.URL.Path == "/api/v1/schedules", r.URL.Path == "/api/v1/audit":

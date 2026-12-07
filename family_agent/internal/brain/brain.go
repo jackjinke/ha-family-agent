@@ -11,10 +11,12 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
@@ -123,25 +125,35 @@ type pendingPlayback struct {
 	turn          memory.CompletedTurn
 }
 
-type TurnEngine struct {
-	db            *store.DB
-	mem           memory.Store
-	reg           tools.Registry
-	llmClient     llm.Client
-	sp            speech.Provider
-	household     config.HouseholdConfig
-	tz            *time.Location
-	model         string
-	maxToolRounds int
+type convSnapshot struct {
+	sigs      map[string]string
+	extra     string
+	updatedAt time.Time
+}
 
+type TurnEngine struct {
+	db               *store.DB
+	mem              memory.Store
+	reg              tools.Registry
+	llmClient        llm.Client
+	sp               speech.Provider
+	household        config.HouseholdConfig
+	promptTmpl       *template.Template
+	stateTmpl        *template.Template
+	tz               *time.Location
+	model            string
+	reasoningEffort  string
+	maxToolRounds    int
 	mu               sync.Mutex
 	clock            func() time.Time
 	placeholderGrace time.Duration
+	thinkingGrace    time.Duration
 	followUpTTL      time.Duration
 	directSlots      map[string]followUpSlot
 	activeDirect     map[string]string
 	uiSlots          map[uiSlotKey]followUpSlot
 	pendingAck       map[string]pendingPlayback
+	convSnaps        map[string]convSnapshot
 }
 
 var _ Engine = (*TurnEngine)(nil)
@@ -152,16 +164,39 @@ func NewTurnEngine(db *store.DB, mem memory.Store, reg tools.Registry, llmClient
 	}
 	return &TurnEngine{
 		db: db, mem: mem, reg: reg, llmClient: llmClient, sp: sp,
-		household: cfg.Household, tz: cmp.Or(tz, time.UTC), model: cfg.LLM.Model,
+		household:  cfg.Household,
+		promptTmpl: loadOptionalTemplate(cfg.Household.PromptTemplateFile),
+		stateTmpl:  loadOptionalTemplate(cfg.Household.StateTemplateFile),
+		tz:         cmp.Or(tz, time.UTC),
+		model:      cfg.LLM.Model, reasoningEffort: strings.TrimSpace(cfg.LLM.ReasoningEffort),
 		maxToolRounds:    cmp.Or(cfg.LLM.MaxToolRounds, defaultMaxToolRounds),
 		clock:            time.Now,
 		placeholderGrace: time.Duration(cmp.Or(cfg.Speech.Placeholder.GraceMS, defaultGraceMS)) * time.Millisecond,
+		thinkingGrace:    time.Duration(cfg.Speech.Placeholder.ThinkingGraceMS) * time.Millisecond,
 		followUpTTL:      defaultFollowUpTTL,
 		directSlots:      make(map[string]followUpSlot),
 		activeDirect:     make(map[string]string),
 		uiSlots:          make(map[uiSlotKey]followUpSlot),
 		pendingAck:       make(map[string]pendingPlayback),
+		convSnaps:        make(map[string]convSnapshot),
 	}
+}
+
+// PreloadHomeSnapshot warms the Home Assistant context snapshot asynchronously
+// (called on wake_grant/follow_up_start while the user is still speaking).
+func (e *TurnEngine) PreloadHomeSnapshot(ctx context.Context) {
+	type preloader interface {
+		PreloadHomeSnapshot(context.Context)
+	}
+	if p, ok := e.reg.(preloader); ok {
+		p.PreloadHomeSnapshot(ctx)
+	}
+}
+
+func (e *TurnEngine) SetThinkingGrace(grace time.Duration) {
+	e.mu.Lock()
+	e.thinkingGrace = grace
+	e.mu.Unlock()
 }
 
 func (e *TurnEngine) SetClock(clock func() time.Time) {
@@ -186,7 +221,7 @@ func (e *TurnEngine) SetFollowUpTTL(ttl time.Duration) {
 // drain the returned stream or cancel ctx if it no longer needs events.
 func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent {
 	e.mu.Lock()
-	clock, grace, ttl := e.clock, e.placeholderGrace, e.followUpTTL
+	clock, grace, thinkingGrace, ttl := e.clock, e.placeholderGrace, e.thinkingGrace, e.followUpTTL
 	e.mu.Unlock()
 	if in.TurnID == "" {
 		in.TurnID = domain.NewID("turn")
@@ -210,7 +245,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 	}
 	run := turnRun{
 		engine: e, in: in, events: make(chan TurnEvent, 16), now: clock,
-		placeholderGrace: grace, followUpTTL: ttl,
+		placeholderGrace: grace, thinkingGrace: thinkingGrace, followUpTTL: ttl,
 		audit: TurnAudit{
 			TurnID: in.TurnID, HubConversationID: in.HubConversationID, HAConversationID: in.HAConversationID,
 			NodeID: in.Node.NodeID, RoomID: in.Node.RoomID, SpeakerKind: in.Speaker.Kind, MemberID: memberID,
@@ -344,11 +379,13 @@ type turnRun struct {
 	events           chan TurnEvent
 	now              func() time.Time
 	placeholderGrace time.Duration
-	followUpTTL      time.Duration
+	thinkingGrace    time.Duration
+	thinkingCh       <-chan time.Time
 	audit            TurnAudit
 	assistant        strings.Builder
 	touchedPrivate   bool
 	emittedAudio     bool
+	followUpTTL      time.Duration
 }
 
 func (r *turnRun) run(ctx context.Context) {
@@ -497,11 +534,48 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	r.touchedPrivate = packet.ReadPrivate || explicitPrivateRequest(in.Transcript)
 
+	var snap *homebus.HomeSnapshot
+	if sp, ok := e.reg.(interface {
+		HomeSnapshot(context.Context, time.Duration) *homebus.HomeSnapshot
+	}); ok {
+		snap = sp.HomeSnapshot(ctx, 15*time.Second)
+	}
+
+	data := buildPromptData(e.household, in.Node, in.Speaker.Role, packet, snap, r.canFollowUp())
+	if data.CurrentArea.AreaID != "" {
+		r.audit.RoomID = data.CurrentArea.AreaID
+	}
+
+	var prevSigs map[string]string
+	var prevExtra string
+	if in.TurnIndex > 0 && in.HubConversationID != "" {
+		e.mu.Lock()
+		if cs, ok := e.convSnaps[in.HubConversationID]; ok {
+			prevSigs = cs.sigs
+			prevExtra = cs.extra
+		}
+		e.mu.Unlock()
+	}
+
+	userMsg, extraState := buildUserMessage(in.Transcript, in.ReceivedAt, e.tz, data, e.stateTmpl, prevSigs, prevExtra)
+	if snap != nil && in.HubConversationID != "" {
+		currSigs := snap.ControllableSignatures(nil)
+		now := r.now()
+		e.mu.Lock()
+		for k, v := range e.convSnaps {
+			if now.Sub(v.updatedAt) > 30*time.Minute {
+				delete(e.convSnaps, k)
+			}
+		}
+		e.convSnaps[in.HubConversationID] = convSnapshot{sigs: currSigs, extra: extraState, updatedAt: now}
+		e.mu.Unlock()
+	}
+
 	workingInput := make([]llm.ResponseItem, 0, 2*len(packet.RecentTurns)+1)
 	for _, turn := range packet.RecentTurns {
 		workingInput = append(workingInput, llm.NewUserMessage(turn.UserText), llm.NewAssistantMessage(turn.AssistantText))
 	}
-	workingInput = append(workingInput, llm.NewUserMessage(timestampedUserMessage(in.Transcript, in.ReceivedAt, e.tz)))
+	workingInput = append(workingInput, llm.NewUserMessage(userMsg))
 
 	defs := e.reg.Definitions(in.Speaker.Policy)
 	var specs []llm.ToolSpec
@@ -511,11 +585,17 @@ func (r *turnRun) generate(ctx context.Context) error {
 			specs = append(specs, llm.ToolSpec{Name: def.Name, Description: def.Description, Parameters: def.Parameters})
 		}
 	}
-	instructions := buildInstructions(e.household, in.Speaker.Role, packet, r.canFollowUp())
+	instructions := buildInstructions(e.promptTmpl, data)
+
+	if r.thinkingGrace > 0 && in.TransportMode == transportDirectWS {
+		timer := time.NewTimer(r.thinkingGrace)
+		defer timer.Stop()
+		r.thinkingCh = timer.C
+	}
 	var seenCalls map[string]struct{}
 	for round := 0; ; round++ {
 		items, err := r.streamRound(ctx, llm.Request{
-			Model: e.model, Instructions: instructions, Input: workingInput, Tools: specs, Store: false,
+			Model: e.model, ReasoningEffort: e.reasoningEffort, Instructions: instructions, Input: workingInput, Tools: specs, Store: false,
 		})
 		if err != nil {
 			return err
@@ -564,9 +644,33 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	events, err := r.engine.llmClient.StreamResponse(ctx, req)
-	if err != nil {
-		return nil, err
+	type openResult struct {
+		events <-chan llm.StreamEvent
+		err    error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		ev, err := r.engine.llmClient.StreamResponse(ctx, req)
+		opened <- openResult{events: ev, err: err}
+	}()
+	var events <-chan llm.StreamEvent
+	for events == nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.thinkingCh:
+			r.thinkingCh = nil
+			if !r.emittedAudio && r.audit.PlaceholderKey == "" {
+				if err := r.emitPlaceholderByKey(ctx, "thinking"); err != nil {
+					return nil, err
+				}
+			}
+		case res := <-opened:
+			if res.err != nil {
+				return nil, res.err
+			}
+			events = res.events
+		}
 	}
 	var splitter ClauseSplitter
 	var items []llm.ResponseItem
@@ -591,12 +695,20 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-r.thinkingCh:
+			r.thinkingCh = nil
+			if !r.emittedAudio && r.audit.PlaceholderKey == "" {
+				if err := r.emitPlaceholderByKey(ctx, "thinking"); err != nil {
+					return nil, err
+				}
+			}
 		case event, ok := <-events:
 			if !ok {
 				return nil, cmp.Or(ctx.Err(), io.ErrUnexpectedEOF)
 			}
 			switch event.Kind {
 			case llm.EventTextDelta:
+				r.thinkingCh = nil
 				if err := pushText(event.TextDelta); err != nil {
 					return nil, err
 				}
@@ -733,6 +845,15 @@ func (r *turnRun) emitPlaceholder(ctx context.Context, toolName string, defs []t
 			break
 		}
 	}
+	return r.emitPlaceholderByKey(ctx, key)
+}
+
+func (r *turnRun) emitPlaceholderByKey(ctx context.Context, key string) error {
+	const defaultKey = "checking_info"
+	if r.audit.PlaceholderKey != "" || r.emittedAudio {
+		return nil
+	}
+	r.thinkingCh = nil
 	phrase, ok := r.engine.sp.PlaceholderText(key)
 	if (!ok || phrase == "") && key != defaultKey {
 		key = defaultKey

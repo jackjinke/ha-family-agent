@@ -141,18 +141,25 @@ func encodeRequest(req Request, stream bool) ([]byte, error) {
 		Type string `json:"type"`
 		ToolSpec
 	}
+	type reasoningOpt struct {
+		Effort string `json:"effort"`
+	}
 	wire := struct {
 		Model        string         `json:"model"`
+		Reasoning    *reasoningOpt  `json:"reasoning,omitempty"`
 		Instructions string         `json:"instructions"`
 		Tools        []functionTool `json:"tools"`
 		Stream       bool           `json:"stream"`
 		Store        bool           `json:"store"`
 		Include      []string       `json:"include,omitempty"`
 	}{Model: req.Model, Instructions: req.Instructions, Stream: stream, Tools: make([]functionTool, len(req.Tools))}
+	if req.ReasoningEffort != "" {
+		wire.Reasoning = &reasoningOpt{Effort: req.ReasoningEffort}
+	}
 	for i, tool := range req.Tools {
 		wire.Tools[i] = functionTool{Type: "function", ToolSpec: tool}
 	}
-	if stream {
+	if stream && req.ReasoningEffort != "none" {
 		// Stateless replay needs the encrypted reasoning the provider would otherwise store.
 		wire.Include = []string{"reasoning.encrypted_content"}
 	}

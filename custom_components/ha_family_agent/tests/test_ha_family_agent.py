@@ -337,3 +337,43 @@ def test_translations_cover_config_flow_and_repair_schema(language):
         },
         "issues": {"pipeline_safety": {"title": set(), "description": {"warnings"}}},
     })
+
+
+def test_hub_client_mcp_servers_crud():
+    async def exercise():
+        seen = []
+        app = web.Application()
+        servers = []
+
+        async def handle_list(request):
+            seen.append(("GET", request.query.get("refresh")))
+            return web.json_response({"servers": servers})
+
+        async def handle_upsert(request):
+            body = await request.json()
+            seen.append(("POST", body["name"], body["url"]))
+            item = {"name": body["name"], "url": body["url"], "source": "integration", "connected": True, "tools": ["weather_now"]}
+            servers[:] = [s for s in servers if s["name"] != body["name"]] + [item]
+            return web.json_response({"server": item})
+
+        async def handle_delete(request):
+            name = request.match_info["name"]
+            seen.append(("DELETE", name))
+            servers[:] = [s for s in servers if s["name"] != name]
+            return web.json_response({"deleted": name})
+
+        app.router.add_get("/api/v1/mcp/servers", handle_list)
+        app.router.add_post("/api/v1/mcp/servers", handle_upsert)
+        app.router.add_delete("/api/v1/mcp/servers/{name}", handle_delete)
+        async with TestServer(app) as server, ClientSession() as session:
+            client = HubClient(session, str(server.make_url("")), "tok")
+            created = await client.upsert_mcp_server("weather", "http://127.0.0.1:9000/mcp", "sec", optional=False)
+            assert created["tools"] == ["weather_now"]
+            listed = await client.list_mcp_servers(refresh=True)
+            assert len(listed) == 1 and listed[0]["name"] == "weather"
+            await client.delete_mcp_server("weather")
+            assert await client.list_mcp_servers() == []
+        assert ("POST", "weather", "http://127.0.0.1:9000/mcp") in seen
+        assert ("DELETE", "weather") in seen
+
+    asyncio.run(exercise())
