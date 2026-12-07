@@ -599,7 +599,11 @@ func (r *turnRun) generate(ctx context.Context) error {
 	instructions := buildInstructions(e.promptTmpl, data)
 
 	if r.thinkingGrace > 0 && in.TransportMode == transportDirectWS {
-		timer := time.NewTimer(r.thinkingGrace)
+		delay := r.thinkingGrace - r.now().Sub(in.ReceivedAt)
+		if delay < 0 {
+			delay = 0
+		}
+		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		r.thinkingCh = timer.C
 	}
@@ -634,7 +638,9 @@ func (r *turnRun) generate(ctx context.Context) error {
 		if len(calls) == 0 {
 			return nil
 		}
-
+		// A tool call was returned before thinkingGrace elapsed; cancel the initial
+		// thinking placeholder so later rounds do not speak it right before the answer.
+		r.thinkingCh = nil
 		// ResponseItem marshals its original wire item, including opaque
 		// reasoning that the model needs to resume a stateless turn.
 		workingInput = append(workingInput, items...)
@@ -725,6 +731,9 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 				}
 			case llm.EventOutputItemDone:
 				if event.Item != nil {
+					if event.Item.Type == "function_call" {
+						r.thinkingCh = nil
+					}
 					items = append(items, *event.Item)
 				}
 			case llm.EventCompleted:

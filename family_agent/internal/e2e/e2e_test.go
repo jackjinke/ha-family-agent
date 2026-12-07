@@ -1051,3 +1051,39 @@ func TestDynamicSatelliteAreaPersistedToAuditAndMemory(t *testing.T) {
 		t.Fatalf("expected /api/v1/nodes to overlay live HA area study for %s: %+v", sofa, profiles)
 	}
 }
+
+func TestThinkingPlaceholderAfterASRGraceAndToolCancellation(t *testing.T) {
+	const grace = 120 * time.Millisecond
+	c1 := callItem("c1", "ha_get_state", `{"entity_id":"light.study_main"}`)
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			cfg.Hub.Speech.Placeholder.ThinkingGraceMS = int(grace.Milliseconds())
+			cfg.Hub.Speech.Placeholder.GraceMS = 80
+			cfg.Hub.Speech.Placeholder.Phrases["thinking"] = "稍等。"
+		},
+		rounds: []llm.ScriptedRound{
+			// Turn 1: slow Round 1 (240ms > 120ms thinkingGrace) returning a tool call, followed by Round 2.
+			{Delay: 240 * time.Millisecond, OutputItems: []llm.ResponseItem{c1}},
+			textRound("书房灯是关着的。"),
+			// Turn 2: fast Round 1 (0ms < 120ms) returning a tool call, then slow Round 2 (240ms).
+			toolRound(callItem("c2", "ha_get_state", `{"entity_id":"light.study_main"}`)),
+			{Delay: 240 * time.Millisecond, TextDeltas: []string{"还是关着的。"}},
+		},
+	})
+
+	// Turn 1: thinking fires once after 120ms; no duplicate tool placeholder fires later.
+	t1 := h.run(t, h.directInput(t, study, adult, "书房灯开着吗？", ""))
+	p1 := t1.eventsOf(brain.EventPlaceholder)
+	if len(p1) != 1 || p1[0].PlaceholderKey != "thinking" || p1[0].Text != "稍等。" {
+		t.Fatalf("Turn 1 expected single thinking placeholder, got %+v", p1)
+	}
+	if t1.audit.PlaceholderKey != "thinking" || t1.audit.TTFAMS >= 220 {
+		t.Fatalf("Turn 1 expected early thinking TTFA < 220ms, got %+v", t1.audit)
+	}
+
+	// Turn 2: tool call arrived before 120ms, so thinking must be cancelled and NOT play during slow Round 2.
+	t2 := h.run(t, h.directInput(t, study, adult, "再看一次呢？", ""))
+	if p2 := t2.eventsOf(brain.EventPlaceholder); len(p2) != 0 {
+		t.Fatalf("Turn 2 expected no thinking placeholder once Round 1 returned a tool call early, got %+v", p2)
+	}
+}
