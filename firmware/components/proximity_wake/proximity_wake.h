@@ -9,6 +9,7 @@
 
 #ifdef USE_PROXIMITY_WAKE_WS
 #include <deque>
+#include <vector>
 
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/microphone/microphone.h"
@@ -40,6 +41,7 @@ class ProximityWake : public Component {
   void set_language(const std::string &language) { this->language_ = language; }
   void set_microphone(microphone::Microphone *mic) { this->microphone_ = mic; }
   void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
+  void add_local_cue(const char *name, const uint8_t *pcm, size_t size);
 
   void setup() override;
   void loop() override;
@@ -68,12 +70,18 @@ class ProximityWake : public Component {
  private:
   enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED };
   enum class Vad : uint8_t { QUIET, SPEECH, END, WAKE_ONLY, NO_SPEECH, OVERFLOW };
+  struct LocalCue {
+    std::string name;
+    const uint8_t *pcm{nullptr};
+    size_t size{0};
+  };
   struct PlaybackChunk {
-    AudioBytes wav;
-    size_t offset;
-    size_t end;
-    size_t capacity;
-    uint32_t generation;
+    AudioBytes owned;
+    const uint8_t *data{nullptr};
+    size_t offset{0};
+    size_t end{0};
+    size_t capacity{0};
+    uint32_t generation{0};
   };
 
   void handle_message_(JsonObject root);
@@ -83,6 +91,7 @@ class ProximityWake : public Component {
   void finish_capture_(bool wake_only);
   void observe_audio_(const uint8_t *data, size_t size, uint32_t capture);
   void queue_playback_(JsonObject root, uint32_t generation);
+  void queue_local_cue_(std::string_view cue_name, uint32_t generation);
   void pump_playback_();
   void stop_playback_();
   void clear_turn_();
@@ -146,6 +155,7 @@ class ProximityWake : public Component {
   std::atomic<float> published_rms_{-90.0f};
   std::atomic<float> published_capture_peak_{-90.0f};
 
+  std::vector<LocalCue> local_cues_;
   std::deque<PlaybackChunk> playback_;
   size_t playback_bytes_{0};
   uint32_t playback_queued_at_{0};

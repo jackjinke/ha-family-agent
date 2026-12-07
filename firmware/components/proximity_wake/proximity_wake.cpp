@@ -18,9 +18,10 @@ static constexpr char TAG[] = "proximity_wake";
 static constexpr unsigned WINDOW_SAMPLES = 320;                   // 20 ms at 16 kHz.
 static constexpr unsigned WAKE_TAIL_GUARD_WINDOWS = 6;            // 120 ms ignore wake tail/click.
 static constexpr unsigned FOLLOW_UP_GUARD_WINDOWS = 2;            // 40 ms ignore ES7210 RX startup transient.
-static constexpr unsigned SPEECH_ONSET_WINDOWS = 3;               // 60 ms consecutive speech after wake.
+static constexpr unsigned SPEECH_ONSET_WINDOWS = 2;               // 40 ms consecutive speech after wake.
 static constexpr unsigned FOLLOW_UP_ONSET_WINDOWS = 2;            // 40 ms consecutive speech on follow-up.
-static constexpr unsigned WAKE_PAUSE_WINDOWS = 38;                // 0.76 s silence after wake -> "我在".
+static constexpr unsigned WAKE_PAUSE_WINDOWS = 65;                // 1.30 s silence after wake -> local wake_ack.
+static constexpr unsigned WAKE_PAUSE_MAX_WINDOWS = 85;            // 1.70 s ceiling when voice hovers at boundary.
 static constexpr unsigned START_SILENCE_WINDOWS_FOLLOW_UP = 375;  // 7.50 s wait during follow-up.
 static constexpr unsigned DEFAULT_END_SILENCE_WINDOWS = 55;       // 1.10 s default end-of-speech.
 static constexpr unsigned MAX_CAPTURE_WINDOWS = 750;              // 15.0 s max single utterance.
@@ -71,9 +72,24 @@ void ProximityWake::setup() {
   }
 }
 
+void ProximityWake::add_local_cue(const char *name, const uint8_t *pcm, size_t size) {
+  if (name == nullptr || *name == '\0' || pcm == nullptr || size == 0) {
+    return;
+  }
+  for (auto &cue : this->local_cues_) {
+    if (cue.name == name) {
+      cue.pcm = pcm;
+      cue.size = size;
+      return;
+    }
+  }
+  this->local_cues_.push_back(LocalCue{name, pcm, size});
+}
+
 void ProximityWake::dump_config() {
-  ESP_LOGCONFIG(TAG, "Proximity wake: %s (node %s)", this->socket_started_ ? "configured" : "unavailable",
-                this->node_id_.c_str());
+  ESP_LOGCONFIG(TAG, "Proximity wake: %s (node %s, local_cues=%zu)",
+                this->socket_started_ ? "configured" : "unavailable", this->node_id_.c_str(),
+                this->local_cues_.size());
 }
 
 bool ProximityWake::ws_connected() const {
@@ -328,9 +344,8 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     const unsigned end_windows = this->end_silence_windows_.load(std::memory_order_relaxed);
     const unsigned guard_windows = is_follow_up ? FOLLOW_UP_GUARD_WINDOWS : WAKE_TAIL_GUARD_WINDOWS;
     const unsigned onset_needed = is_follow_up ? FOLLOW_UP_ONSET_WINDOWS : SPEECH_ONSET_WINDOWS;
-    const float onset_threshold = is_follow_up
-        ? std::max(this->noise_floor_ + 4.5f, -59.5f)
-        : std::max(this->noise_floor_ + 6.0f, -58.0f);
+    const float onset_threshold = std::max(this->noise_floor_ + 4.5f, -59.5f);
+    const float keep_alive_threshold = std::max(this->noise_floor_ + 3.5f, -62.0f);
     if (!this->heard_speech_) {
       // Ignore initial wake-word tail / mic switch transient before latching speech onset.
       if (this->capture_windows_ > guard_windows && dbfs >= onset_threshold) {
@@ -343,7 +358,7 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       }
     } else {
       // Lower hysteresis threshold keeps softer syllables and trailing words alive.
-      if (dbfs >= std::max(this->noise_floor_ + 3.5f, -62.0f)) {
+      if (dbfs >= keep_alive_threshold) {
         this->quiet_windows_ = 0;
       } else {
         ++this->quiet_windows_;
@@ -354,7 +369,9 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
                                 this->capture_windows_ >= MAX_CAPTURE_WINDOWS)) {
       vad = Vad::END;
     } else if (!this->heard_speech_) {
-      if (!is_follow_up && this->capture_windows_ >= WAKE_PAUSE_WINDOWS) {
+      const bool voice_hovering = this->onset_windows_ > 0 || dbfs >= keep_alive_threshold;
+      if (!is_follow_up && this->capture_windows_ >= WAKE_PAUSE_WINDOWS &&
+          (!voice_hovering || this->capture_windows_ >= WAKE_PAUSE_MAX_WINDOWS)) {
         vad = Vad::WAKE_ONLY;
       } else if (is_follow_up && this->capture_windows_ >= START_SILENCE_WINDOWS_FOLLOW_UP) {
         vad = Vad::NO_SPEECH;
@@ -464,6 +481,8 @@ void ProximityWake::handle_message_(JsonObject root) {
   }
   if (type == "audio_frame" && !this->turn_done_) {
     this->queue_playback_(root, generation);
+  } else if (type == "local_cue" && !this->turn_done_) {
+    this->queue_local_cue_(root["cue"] | "", generation);
   } else if (type == "turn_done") {
     this->turn_done_ = true;
     this->hub_conversation_id_ = root["hub_conversation_id"] | "";
@@ -495,7 +514,25 @@ void ProximityWake::queue_playback_(JsonObject root, uint32_t generation) {
     this->playback_queued_at_ = millis();
   }
   this->playback_bytes_ += capacity;
-  this->playback_.push_back(PlaybackChunk{std::move(wave), begin, end, capacity, generation});
+  const uint8_t *raw_ptr = wave.get();
+  this->playback_.push_back(PlaybackChunk{std::move(wave), raw_ptr, begin, end, capacity, generation});
+}
+
+void ProximityWake::queue_local_cue_(std::string_view cue_name, uint32_t generation) {
+  for (const auto &cue : this->local_cues_) {
+    if (cue.name == cue_name) {
+      if (this->playback_.size() >= MAX_PLAYBACK_CHUNKS) {
+        this->on_playback_done("failed");
+        return;
+      }
+      if (this->playback_.empty() && this->playback_queued_at_ == 0) {
+        this->playback_queued_at_ = millis();
+      }
+      this->playback_.push_back(PlaybackChunk{nullptr, cue.pcm, 0, cue.size, 0, generation});
+      return;
+    }
+  }
+  ESP_LOGW(TAG, "Unknown local_cue requested: %.*s", static_cast<int>(cue_name.size()), cue_name.data());
 }
 
 void ProximityWake::pump_playback_() {
@@ -514,8 +551,9 @@ void ProximityWake::pump_playback_() {
       return;
     }
     if (!this->playback_open_) {
-      // Pre-buffer up to 2 chunks (or 200ms) before starting DMA to avoid initial underrun pops.
-      if (!this->turn_done_ && this->playback_.size() < 2 &&
+      // Pre-buffer up to 2 chunks (or 200ms) for streamed network audio; local Flash
+      // cues are already complete in memory so start DMA immediately.
+      if (!this->turn_done_ && chunk.owned != nullptr && this->playback_.size() < 2 &&
           this->playback_queued_at_ != 0 && now - this->playback_queued_at_ < 200) {
         return;
       }
@@ -536,7 +574,7 @@ void ProximityWake::pump_playback_() {
     }
     // Copy only as much as DMA can currently consume, after checking the lease
     // at the sink as well as on receipt. Never wait on the ESPHome main loop.
-    const size_t written = this->speaker_->play(chunk.wav.get() + chunk.offset, chunk.end - chunk.offset, 0);
+    const size_t written = this->speaker_->play(chunk.data + chunk.offset, chunk.end - chunk.offset, 0);
     chunk.offset += written;
     this->played_audio_ |= written != 0;
     if (chunk.offset != chunk.end) {
@@ -613,6 +651,12 @@ void ProximityWake::loop() {
       this->send_("hello", [&](JsonObject root) {
         root["node_id"] = this->node_id_;
         root["firmware_version"] = this->firmware_version_;
+        if (!this->local_cues_.empty()) {
+          auto arr = root["local_cues"].to<JsonArray>();
+          for (const auto &cue : this->local_cues_) {
+            arr.add(cue.name);
+          }
+        }
       });
     }
   }

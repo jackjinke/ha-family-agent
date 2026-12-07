@@ -19,6 +19,7 @@ type inboundMessage struct {
 	Type              string   `json:"type"`
 	NodeID            string   `json:"node_id"`
 	FirmwareVersion   string   `json:"firmware_version"`
+	LocalCues         []string `json:"local_cues"`
 	ClaimID           uint32   `json:"claim_id"`
 	ReqID             uint32   `json:"req_id"`
 	WakeWord          string   `json:"wake_word"`
@@ -47,6 +48,7 @@ type nodeConn struct {
 
 	mu            sync.Mutex
 	closed        bool
+	localCues     map[string]bool
 	claimCancel   context.CancelFunc
 	turnCancel    context.CancelFunc
 	hbCancel      context.CancelFunc
@@ -228,12 +230,29 @@ func (c *nodeConn) handleHello(msg inboundMessage) {
 		c.sendError("node_mismatch", "hello node_id does not match authenticated node")
 		return
 	}
+	if len(msg.LocalCues) > 0 {
+		cues := make(map[string]bool, len(msg.LocalCues))
+		for _, k := range msg.LocalCues {
+			if k = strings.TrimSpace(k); k != "" {
+				cues[k] = true
+			}
+		}
+		c.mu.Lock()
+		c.localCues = cues
+		c.mu.Unlock()
+	}
 	_ = c.writeJSON(map[string]any{
 		"type":       "hello_ack",
 		"node_id":    c.profile.NodeID,
 		"group_id":   c.profile.AcousticGroupID,
 		"generation": c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID),
 	})
+}
+
+func (c *nodeConn) hasLocalCue(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.localCues[key]
 }
 
 func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage) {

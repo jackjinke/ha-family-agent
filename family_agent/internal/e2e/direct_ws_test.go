@@ -754,3 +754,106 @@ func TestDirectWSWakeOnlyInstantAckAndFollowUp(t *testing.T) {
 	}))
 	_ = readWSMsgOfType(t, ws, "follow_up_ack")
 }
+
+func TestDirectWSLocalCueBypassesNetworkAudio(t *testing.T) {
+	c1 := callItem("slow-dev", "ha_get_state", `{"entity_id":"light.study_main"}`)
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			cfg.Hub.Speech.Placeholder.ThinkingGraceMS = 80
+			cfg.Hub.Speech.Placeholder.GraceMS = 80
+			if cfg.Hub.Speech.Placeholder.Phrases == nil {
+				cfg.Hub.Speech.Placeholder.Phrases = map[string]string{}
+			}
+			cfg.Hub.Speech.Placeholder.Phrases["wake_ack"] = "我在。"
+			cfg.Hub.Speech.Placeholder.Phrases["thinking"] = "稍等。"
+			cfg.Hub.Speech.Placeholder.Phrases["checking_device"] = "稍等，我看一下设备。"
+		},
+		rounds: []llm.ScriptedRound{
+			{Delay: 180 * time.Millisecond, OutputItems: []llm.ResponseItem{c1}},
+			textRound("书房灯关着。"),
+		},
+	})
+	// Simulate slow HA tool call (> GraceMS) so both thinking earcon and slow-tool cue fire.
+	h.home.SetServiceHook(nil)
+	must(t, h.voice.WarmPlaceholders(h.ctx))
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+
+	must(t, ws.WriteJSON(map[string]any{
+		"type":       "hello",
+		"node_id":    sofa,
+		"local_cues": []string{"wake_ack", "thinking", "checking_device"},
+	}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+
+	// 1. wake_only must send local_cue("wake_ack") with ZERO audio_frame WAVs.
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "hey_family", "snr_db": 15.0}))
+	grant := readWSMsgOfType(t, ws, "wake_grant")
+	turnID := grant["turn_id"].(string)
+	leaseID := grant["lease_id"].(string)
+	gen := uint64(grant["generation"].(float64))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": turnID, "wake_only": true, "language": "zh-CN"}))
+
+	var wakeCues []string
+	var wakeWAVFrames int
+	var wakeDone map[string]any
+	for {
+		msg := readWSMsgOfType(t, ws, "local_cue", "audio_frame", "turn_done")
+		switch msg["type"] {
+		case "local_cue":
+			wakeCues = append(wakeCues, msg["cue"].(string))
+		case "audio_frame":
+			wakeWAVFrames++
+		case "turn_done":
+			wakeDone = msg
+		}
+		if wakeDone != nil {
+			break
+		}
+	}
+	if len(wakeCues) != 1 || wakeCues[0] != "wake_ack" || wakeWAVFrames != 0 {
+		t.Fatalf("wake_only expected local_cue=[wake_ack] and 0 WAV frames, got cues=%v wav=%d", wakeCues, wakeWAVFrames)
+	}
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "playback_ack", "turn_id": turnID, "lease_id": leaseID, "generation": gen, "status": "confirmed_completed",
+	}))
+
+	// 2. Follow-up slow Round 1 (> 80ms) must send local_cue("thinking") BEFORE TTS audio_frames.
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "书房灯开着吗？"})
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "follow_up_start", "node_id": sofa, "lease_id": leaseID, "generation": gen,
+		"hub_conversation_id": wakeDone["hub_conversation_id"].(string),
+	}))
+	ack := readWSMsgOfType(t, ws, "follow_up_ack")
+	turn2 := ack["turn_id"].(string)
+	pcm := synthHarmonicPCM16(16000, 200, []float64{300})
+	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": turn2, "language": "zh-CN"}))
+
+	var order []string
+	for {
+		msg := readWSMsgOfType(t, ws, "local_cue", "audio_frame", "turn_done")
+		switch msg["type"] {
+		case "local_cue":
+			order = append(order, "cue:"+msg["cue"].(string))
+		case "audio_frame":
+			if msg["kind"] == "placeholder" {
+				t.Fatalf("unexpected network placeholder audio_frame when local_cue advertised: %+v", msg)
+			}
+			order = append(order, "tts")
+		case "turn_done":
+			goto doneTurn2
+		}
+	}
+doneTurn2:
+	if len(order) < 2 || order[0] != "cue:thinking" || order[len(order)-1] != "tts" {
+		t.Fatalf("expected local_cue(thinking) before TTS audio frames, got order=%v", order)
+	}
+}

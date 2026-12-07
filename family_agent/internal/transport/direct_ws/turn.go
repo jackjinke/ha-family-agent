@@ -42,27 +42,37 @@ func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc
 	c.startTurnHeartbeatLocked(ctx, turnID, leaseID, gen, ttl)
 	c.mu.Unlock()
 
-	wav, text, ok := c.server.deps.Speech.CachedPlaceholder("wake_ack")
-	if !ok || len(wav) == 0 {
-		if phrase, hasPhrase := c.server.deps.Speech.PlaceholderText("wake_ack"); hasPhrase && phrase != "" {
-			text = phrase
-		} else if strings.HasPrefix(strings.ToLower(c.server.deps.Language), "zh") {
+	text, _ := c.server.deps.Speech.PlaceholderText("wake_ack")
+	if text == "" {
+		if strings.HasPrefix(strings.ToLower(c.server.deps.Language), "zh") {
 			text = "我在。"
 		} else {
 			text = "Yes?"
 		}
-		var err error
-		wav, err = c.server.deps.Speech.Synthesize(ctx, text, c.profile.DefaultSpeechPace)
-		if err != nil {
-			c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), false)
+	}
+	if c.hasLocalCue("wake_ack") {
+		if err := c.sendLocalCue(turnID, leaseID, gen, "wake_ack"); err != nil {
+			c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
+			return
+		}
+	} else {
+		wav, cachedText, ok := c.server.deps.Speech.CachedPlaceholder("wake_ack")
+		if ok && cachedText != "" {
+			text = cachedText
+		}
+		if !ok || len(wav) == 0 {
+			var err error
+			wav, err = c.server.deps.Speech.Synthesize(ctx, text, c.profile.DefaultSpeechPace)
+			if err != nil {
+				c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), false)
+				return
+			}
+		}
+		if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", "wake_ack", text, wav); err != nil {
+			c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
 			return
 		}
 	}
-	if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", "wake_ack", text, wav); err != nil {
-		c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
-		return
-	}
-
 	convID := domain.NewID("conv")
 	c.mu.Lock()
 	if !c.isCurrentTurnLocked(turnID, gen) {
@@ -186,6 +196,7 @@ func (c *nodeConn) runTurn(
 	type audioJob struct {
 		kind           string
 		placeholderKey string
+		localCue       string
 		text           string
 		chunks         chan []byte
 		errCh          chan error
@@ -200,6 +211,19 @@ func (c *nodeConn) runTurn(
 	sendDone := make(chan *sendFailure, 1)
 	go func() {
 		for job := range jobsCh {
+			if job.localCue != "" {
+				if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
+					cancel()
+					sendDone <- &sendFailure{cancel: true}
+					return
+				}
+				if err := c.sendLocalCue(turnID, leaseID, gen, job.localCue); err != nil {
+					cancel()
+					sendDone <- &sendFailure{code: "audio_delivery_failed", message: err.Error()}
+					return
+				}
+				continue
+			}
 			first := true
 			for wav := range job.chunks {
 				if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
@@ -233,6 +257,16 @@ func (c *nodeConn) runTurn(
 		}
 		sendDone <- nil
 	}()
+
+	enqueueLocalCue := func(key string) bool {
+		job := &audioJob{kind: "placeholder", placeholderKey: key, localCue: key}
+		select {
+		case jobsCh <- job:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 
 	enqueuePlaceholder := func(key, text string, wav []byte) bool {
 		job := &audioJob{
@@ -305,7 +339,9 @@ func (c *nodeConn) runTurn(
 		}
 		switch ev.Kind {
 		case brain.EventPlaceholder:
-			if wav, text, ok := c.server.deps.Speech.CachedPlaceholder(ev.PlaceholderKey); ok && len(wav) > 0 {
+			if c.hasLocalCue(ev.PlaceholderKey) {
+				enqueueLocalCue(ev.PlaceholderKey)
+			} else if wav, text, ok := c.server.deps.Speech.CachedPlaceholder(ev.PlaceholderKey); ok && len(wav) > 0 {
 				enqueuePlaceholder(ev.PlaceholderKey, text, wav)
 			}
 		case brain.EventTextClause:
@@ -376,6 +412,18 @@ func (c *nodeConn) runTurn(
 	}); err != nil {
 		c.failPendingAckOnWriteError(turnID, leaseID)
 	}
+}
+
+func (c *nodeConn) sendLocalCue(turnID, leaseID string, gen uint64, cue string) error {
+	if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
+		return errors.New("turn or lease invalidated during local_cue delivery")
+	}
+	return c.writeJSON(map[string]any{
+		"type":       "local_cue",
+		"turn_id":    turnID,
+		"generation": gen,
+		"cue":        cue,
+	})
 }
 
 func (c *nodeConn) sendAudioWAV(

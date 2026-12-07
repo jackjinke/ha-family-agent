@@ -374,18 +374,20 @@ func (e *TurnEngine) AcknowledgePlayback(turnID string, outcome PlaybackOutcome)
 }
 
 type turnRun struct {
-	engine           *TurnEngine
-	in               TurnInput
-	events           chan TurnEvent
-	now              func() time.Time
-	placeholderGrace time.Duration
-	thinkingGrace    time.Duration
-	thinkingCh       <-chan time.Time
-	audit            TurnAudit
-	assistant        strings.Builder
-	touchedPrivate   bool
-	emittedAudio     bool
-	followUpTTL      time.Duration
+	engine                 *TurnEngine
+	in                     TurnInput
+	events                 chan TurnEvent
+	now                    func() time.Time
+	placeholderGrace       time.Duration
+	thinkingGrace          time.Duration
+	thinkingCh             <-chan time.Time
+	audit                  TurnAudit
+	assistant              strings.Builder
+	touchedPrivate         bool
+	emittedAudio           bool
+	emittedText            bool
+	emittedToolPlaceholder bool
+	followUpTTL            time.Duration
 }
 
 func (r *turnRun) run(ctx context.Context) {
@@ -702,6 +704,7 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 		seenText = true
 		r.assistant.WriteString(text)
 		for _, clause := range splitter.Push(text) {
+			r.emittedText = true
 			if err := r.emitAudio(ctx, TurnEvent{Kind: EventTextClause, Text: clause}); err != nil {
 				return err
 			}
@@ -750,6 +753,7 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 					}
 				}
 				if clause := splitter.Flush(); clause != "" {
+					r.emittedText = true
 					if err := r.emitAudio(ctx, TurnEvent{Kind: EventTextClause, Text: clause}); err != nil {
 						return nil, err
 					}
@@ -789,7 +793,7 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 	}
 
 	var grace <-chan time.Time
-	if r.audit.PlaceholderKey == "" {
+	if !r.emittedToolPlaceholder && !r.emittedText && (r.audit.PlaceholderKey == "" || r.audit.PlaceholderKey == "thinking") {
 		timer := time.NewTimer(r.placeholderGrace)
 		defer timer.Stop()
 		grace = timer.C
@@ -870,7 +874,14 @@ func (r *turnRun) emitPlaceholder(ctx context.Context, toolName string, defs []t
 
 func (r *turnRun) emitPlaceholderByKey(ctx context.Context, key string) error {
 	const defaultKey = "checking_info"
-	if r.audit.PlaceholderKey != "" || r.emittedAudio {
+	if r.emittedText {
+		return nil
+	}
+	if key == "thinking" {
+		if r.audit.PlaceholderKey != "" || r.emittedAudio {
+			return nil
+		}
+	} else if r.emittedToolPlaceholder || (r.audit.PlaceholderKey != "" && r.audit.PlaceholderKey != "thinking") {
 		return nil
 	}
 	r.thinkingCh = nil
@@ -885,7 +896,12 @@ func (r *turnRun) emitPlaceholderByKey(ctx context.Context, key string) error {
 	if err := r.emitAudio(ctx, TurnEvent{Kind: EventPlaceholder, PlaceholderKey: key, Text: phrase}); err != nil {
 		return err
 	}
-	r.audit.PlaceholderKey = key
+	if r.audit.PlaceholderKey == "" {
+		r.audit.PlaceholderKey = key
+	}
+	if key != "thinking" {
+		r.emittedToolPlaceholder = true
+	}
 	return nil
 }
 
