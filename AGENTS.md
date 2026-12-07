@@ -34,9 +34,10 @@ Update affected user-facing documentation and neutral examples **in the same com
 This repository is public and Apache-2.0 licensed. Keep every tracked file household-agnostic:
 - Use neutral placeholders in examples (`Example Home`, `Hey Agent` / `hey_agent`, `living_room`, `adult_1`, `senior_1`, `child_1`, `example.invalid`, RFC 5737 / `192.0.2.x` IPs).
 - Keep personal entity catalogs, real home topologies, private network addresses, secrets, audio recordings (`*.wav`), trained wake-word weights (`*.tflite`), voiceprints, and SQLite runtime files out of Git.
+- Optional local guard: maintainers can place private blocklist regexes (one ERE per line, `#` comments allowed) in a gitignored `.hygiene.local` file; `./scripts/check-public-hygiene.sh` loads it automatically and supports `--require-local` and `--git-range <rev-range>` for local `pre-push` hooks.
 ## Verification Gates
 
 Run all applicable checks before completing a change:
-- Always run `./scripts/check-public-hygiene.sh` (requires `PyYAML`; verifies packaging invariants, YAML/JSON validity, and zero private leakage).
+- Always run `./scripts/check-public-hygiene.sh` (requires `PyYAML`; verifies packaging invariants, YAML/JSON validity, optional `.hygiene.local` blocklist, and zero private leakage).
 - When `family_agent/` Go code exists and changes: run `go test ./...` and `go vet ./...` from `family_agent/` (exercising offline E2E tests across all four seams).
 - When `custom_components/ha_family_agent/` or `wakeword/` changes: run their respective isolated test suites (`pytest` / `uv run pytest`).

@@ -131,3 +131,7 @@ Follow [`wakeword/README.md`](../wakeword/README.md) starting from `wakeword/rec
   1. Say your wake word + command continuously (verify no mid-sentence `wake_ack` interruption and soft `thinking` chime if LLM exceeds 1 s).
   2. Say only your wake word and pause ~1.3 s (verify instant Flash `wake_ack` and immediate follow-up listening).
   3. Trigger a clarifying question and answer briefly right after playback finishes (verify follow-up capture latches immediately and stops cleanly after `default_vad_silence_ms`).
+
+## 8. Optional Local Pre-Push Hygiene Guard (Maintainers / Fork Owners)
+
+If you maintain a public fork alongside a private household overlay, keep personal terms out of tracked scripts by creating a gitignored `.hygiene.local` file in the repository root (one extended regex per line, `#` comments ignored). `./scripts/check-public-hygiene.sh` loads `.hygiene.local` automatically and accepts `--require-local` and `--git-range <rev-range>` so a local `.git/hooks/pre-push` hook can scan both the working tree and every commit diff/message before pushing.

@@ -42,6 +42,7 @@ secrets.yml
 *.local.yml
 *.key
 *.pem
+.hygiene.local
 family_agent/data/
 
 # Private audio, trained wakeword weights & speaker voiceprints
