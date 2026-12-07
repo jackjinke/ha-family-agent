@@ -17,7 +17,7 @@ ports:
   "8099/tcp": null
   "8443/tcp": 8443
 ports_description:
-  "8443/tcp": "LAN TLS server for certificate-authenticated ESPHome OTA and direct_ws satellites"
+  "8443/tcp": "LAN TLS server for mTLS direct_ws voice satellites"
 map: ["addon_config:ro"]
 options:
   config_dir: "/config"

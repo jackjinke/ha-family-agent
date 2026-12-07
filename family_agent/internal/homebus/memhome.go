@@ -95,7 +95,7 @@ func (m *MemHome) ListStates(ctx context.Context) ([]EntityState, error) {
 
 func (m *MemHome) EntitiesInArea(ctx context.Context, areaID string) ([]EntityState, error) {
 	if areaID == "" {
-		return nil, ctx.Err()
+		return m.listStates(ctx, "", false)
 	}
 	return m.listStates(ctx, areaID, true)
 }

@@ -43,7 +43,7 @@ const (
 )
 
 var builtinDefs = [...]ToolDef{
-	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity or list exposed entities in an area. With no arguments, use the current room.", "checking_device", `[]`, `{
+	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity, list exposed entities in an area (by area_id or area name such as a room name), or list all exposed household entities with empty arguments.", "checking_device", `[]`, `{
 		"entity_id":{"type":"string"}, "area_id":{"type":"string"}
 	}`),
 	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Resolve a room request to entity IDs with ha_get_state first.", "checking_device", `["domain","service","entity_ids"]`, `{
@@ -376,27 +376,58 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	if args.AreaID == "" {
 		args.AreaID = node.HAAreaID
 	}
-	if args.AreaID == "" {
-		return invalidArgs(errors.New("no Home Assistant area is configured for this node"))
-	}
 	states, err := r.bus.EntitiesInArea(ctx, args.AreaID)
 	if err != nil {
 		return failedResult("error.ha_state", errors.New("Could not read the Home Assistant area."))
+	}
+	var exposedMap map[string]bool
+	if batchBus, ok := r.bus.(interface {
+		ExposedEntities(context.Context) (map[string]bool, error)
+	}); ok {
+		exposedMap, err = batchBus.ExposedEntities(ctx)
+		if err != nil {
+			return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
+		}
 	}
 	out := make([]homebus.EntityState, 0, len(states))
 	for _, state := range states {
 		if r.guard.deniesEntity(state.EntityID) {
 			continue
 		}
-		exposed, err := r.bus.IsExposed(ctx, state.EntityID)
-		if err != nil {
-			return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
+		var exposed bool
+		if exposedMap != nil {
+			exposed = exposedMap[state.EntityID]
+		} else {
+			exposed, err = r.bus.IsExposed(ctx, state.EntityID)
+			if err != nil {
+				return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
+			}
 		}
 		if exposed {
-			out = append(out, state)
+			out = append(out, compactEntityState(state))
 		}
 	}
 	return jsonResult("allow.ha_get_state", out)
+}
+
+var compactAttributeKeys = [...]string{
+	"friendly_name", "unit_of_measurement", "device_class",
+	"current_temperature", "temperature", "hvac_mode", "hvac_modes",
+	"brightness", "color_temp_kelvin", "percentage", "options", "min", "max",
+}
+
+func compactEntityState(state homebus.EntityState) homebus.EntityState {
+	if len(state.Attributes) == 0 {
+		return state
+	}
+	compact := make(map[string]any, 4)
+	for _, key := range compactAttributeKeys {
+		if val, ok := state.Attributes[key]; ok {
+			compact[key] = val
+		}
+	}
+	state.Attributes = compact
+	return state
 }
 
 func (r *DefaultRegistry) saveMemory(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, raw json.RawMessage) ToolResult {

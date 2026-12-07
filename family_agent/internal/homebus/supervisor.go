@@ -175,15 +175,35 @@ type entityRegistryEntry struct {
 	Platform string `json:"platform"`
 }
 
-func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaID string) ([]EntityState, error) {
-	if areaID == "" {
-		return nil, ctx.Err()
-	}
+func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaQuery string) ([]EntityState, error) {
 	socket, err := b.openSocket(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer socket.close()
+
+	targetAreaID := strings.TrimSpace(areaQuery)
+	if targetAreaID != "" {
+		var areas []struct {
+			AreaID  string   `json:"area_id"`
+			Name    string   `json:"name"`
+			Aliases []string `json:"aliases"`
+		}
+		if err := socket.request("config/area_registry/list", "", &areas); err == nil {
+			for _, area := range areas {
+				if area.AreaID == targetAreaID || strings.EqualFold(area.Name, targetAreaID) {
+					targetAreaID = area.AreaID
+					break
+				}
+				for _, alias := range area.Aliases {
+					if strings.EqualFold(alias, targetAreaID) {
+						targetAreaID = area.AreaID
+						break
+					}
+				}
+			}
+		}
+	}
 
 	var entities []entityRegistryEntry
 	if err := socket.request("config/entity_registry/list", "", &entities); err != nil {
@@ -202,18 +222,15 @@ func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaID string) ([]En
 			deviceAreas[device.ID] = device.AreaID
 		}
 	}
-	members := make(map[string]struct{})
+	entityAreas := make(map[string]string, len(entities))
 	for _, entity := range entities {
 		area := entity.AreaID
 		if area == "" && entity.DeviceID != "" {
 			area = deviceAreas[entity.DeviceID]
 		}
-		if area == areaID {
-			members[entity.EntityID] = struct{}{}
+		if area != "" {
+			entityAreas[entity.EntityID] = area
 		}
-	}
-	if len(members) == 0 {
-		return nil, nil
 	}
 	states, err := b.ListStates(ctx)
 	if err != nil {
@@ -221,9 +238,30 @@ func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaID string) ([]En
 	}
 	var out []EntityState
 	for _, state := range states {
-		if _, ok := members[state.EntityID]; ok {
-			state.AreaID = areaID
-			out = append(out, state)
+		area := entityAreas[state.EntityID]
+		if targetAreaID != "" && area != targetAreaID {
+			continue
+		}
+		state.AreaID = area
+		out = append(out, state)
+	}
+	return out, nil
+}
+
+func (b *SupervisorBus) ExposedEntities(ctx context.Context) (map[string]bool, error) {
+	socket, err := b.openSocket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer socket.close()
+	exposed, err := socket.exposedEntities()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(exposed))
+	for id, entry := range exposed {
+		if entry.Conversation {
+			out[id] = true
 		}
 	}
 	return out, nil
