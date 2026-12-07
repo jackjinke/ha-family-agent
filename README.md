@@ -16,7 +16,7 @@ English | [简体中文](./README.zh-CN.md)
 - **Multi-node rooms & proximity wake**: Supports multiple **Nodes** inside large open spaces (such as a living/dining room) grouped into an **Acoustic Group**, electing the single **Node** with the strongest speech SNR above local noise floor (typically nearest the speaker).
 - **Multi-member & open-wake friendly**: Supports extensible **Member** rosters (`adult`, `senior`, `child`) with tailored pacing, tool permissions, and isolated personal memory—while ensuring **Unenrolled** voices can always wake and interact safely under shared **Household** scope.
 - **Fail-closed Home Assistant safety**: All device mutations pass through a declarative **Guard Policy** (`ha-policy.yaml`) that denies sensitive domains (`lock`, `cover`, `camera`, `alarm_control_panel`) by default, enforces service parameter invariants (such as lighting transitions), and maps approved safe interlock scripts.
-- **Natural low-latency voice UX**: Uses OpenAI's **Responses API** (`/v1/responses`) streaming loop with fast/slow path separation and pre-cached same-voice **Placeholder** WAV clips to bridge slow tool calls (works over both HA Assist streaming TTS and `direct_ws` chunked playback).
+- **Natural low-latency voice UX**: Uses OpenAI's **Responses API** (`/v1/responses`) streaming loop with static KV-cacheable instructions, Go `text/template` household context + Turn-2+ state deltas, streaming TTS, and zero-network ESP32 Flash audio cues (`local_cue`: soft non-verbal 1 s thinking chime + optional baked-in `wake_ack` / slow-tool bridges).
 - **Closed-loop wake-word & encrypted firmware workflow**: Ships generic Waveshare ESP32-S3 ESPHome firmware using built-in Noise-encrypted OTA (plus optional zero-eFuse RSA-3072 signature verification and dual-slot `safe_mode` rollback), an opt-in diagnostic audio/interaction collector, and a recipe-driven `microWakeWord` training and physical hardware-in-the-loop (HIL) evaluation toolkit.
 
 ---
@@ -50,18 +50,20 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 The HAOS Add-on (`family_agent/config.yaml`, `Dockerfile`) and thin HACS integration (`custom_components/ha_family_agent/`) are ready for deployment and local testing.
 Keep this repository completely generic and household-agnostic. Deploy your own home by providing declarative configuration (via HAOS Add-on `/data/options.json` + the dedicated `addon_config:ro` mount, or from a separate private homelab repository referencing a pinned release tag):
 
-1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, and `ha-policy.yaml` (see [`family_agent/examples/`](./family_agent/examples/)).
-2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (plus optional audio/interaction collector).
-3. **Configure the Assist Pipeline**: Select **HA Family Agent** for the pipeline's conversation, STT, and TTS entities, disable **Prefer handling commands locally** (`prefer_local_intents: false`), and avoid conflicting sentence-trigger automations so every device command passes through `haguard`. Existing ESPHome voice satellites work immediately over the HACS bridge, and `direct_ws` firmware adds multi-node proximity wake over WSS/mTLS.
-4. **Optional Custom Wake Word & Direct-WS Satellites**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private), and flash `firmware/` for multi-node proximity wake with built-in Noise-encrypted ESPHome OTA.
+1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, `ha-policy.yaml`, and optional `prompt.tmpl` / `state.tmpl` (see [`family_agent/examples/`](./family_agent/examples/)).
+2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (plus optional runtime MCP servers and audio/interaction collector via the integration's Options Flow).
+3. **Configure the Assist Pipeline & Satellite Areas**: Select **HA Family Agent** for the pipeline's conversation, STT, and TTS entities, disable **Prefer handling commands locally** (`prefer_local_intents: false`), avoid conflicting sentence-trigger automations, and assign each satellite device to its Home Assistant **Area** (tracked dynamically by the Hub).
+4. **Optional Custom Wake Word & Direct-WS Satellites**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private), and flash `firmware/` for multi-node proximity wake, built-in Flash audio cues, and Noise-encrypted OTA.
 
+See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for the complete end-to-end deployment guide and neutral placeholder replacement table.
 ---
 
 ## Documentation Map
 
+- [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) — End-to-end deployment walkthrough (PKI, Add-on, HACS + MCP UI, HA Areas, ESPHome Flash cues/OTA) and neutral placeholder replacement table.
 - [`DESIGN.md`](./DESIGN.md) — Complete engineering architecture: 6 deep modules, Go interfaces, 4 real seams, SQLite WAL+FTS5 DDL, multi-node proximity Wake Arbitration, Responses API + Placeholder loop, declarative `haguard` policy engine, collector schema, and phased roadmap.
 - [`GLOSSARY.md`](./GLOSSARY.md) — Canonical domain terminology used across code, schemas, and documentation.
-- [`AGENTS.md`](./AGENTS.md) — Concise, always-loaded engineering invariants and verification gates for coding agents.
+- [`AGENTS.md`](./AGENTS.md) — Concise, always-loaded engineering invariants, documentation sync rules, and verification gates for coding agents.
 - [`docs/adr/`](./docs/adr/) — Architectural Decision Records explaining settled trade-offs (Go Add-on split, single-repo layout, stateless Responses API).
 - [`family_agent/examples/`](./family_agent/examples/) — Ready-to-copy neutral configuration examples for a multi-room, multi-generation household.
 

@@ -16,7 +16,7 @@
 - **多房间与大区多节点就近唤醒**：支持在客厅/餐厅等开放大区放置多个 **节点（Node）** 并编入同一个 **声学邻近组（Acoustic Group）**，按相对本底噪声的最高语音信噪比（SNR，通常即离说话人最近）仅激活单个节点。
 - **多成员扩展与未注册开放唤醒**：支持按表自由扩展家庭 **成员（Member）** 与 **角色（Role：`adult` / `senior` / `child`）**，提供差异化语速、停顿容忍、权限裁剪与个人记忆隔离；同时保证**未注册声音（`Unenrolled`）**只要准确唤醒即可安全使用家庭共享能力，绝不泄露个人隐私记忆。
 - **默认拒绝的 Home Assistant 安全守卫**：所有设备控制必须经过声明式 **守卫策略（Guard Policy：`ha-policy.yaml`）**——默认禁止原始 `lock` / `cover` / `camera` / `alarm_control_panel` 操作，强制参数不变量（如灯光平滑过渡 `transition: 0.5`），并将门窗互锁等敏感动作限定在已批准的受控脚本内。
-- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合快慢路径分流与本地预缓存同音色 **过渡语（Placeholder）** 消除慢工具调用时的等待冷场（同时支持 HA Assist 流式 TTS 与 `direct_ws` 分块低延迟播报）。
+- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合静态 KV 缓存友好系统指令、Go `text/template` 家庭上下文与续轮状态增量、流式 TTS，以及零网络音频传输的固件 Flash 内置提示音（`local_cue`：ASR 后 1 秒柔和非人声轻提示音 + 可选内置 `wake_ack` 与慢工具过渡语）。
 - **闭环唤醒词与安全固件工作流**：同仓提供通用 Waveshare ESP32-S3 ESPHome 固件包（采用 ESPHome 内置 Noise 加密 OTA、可选零 eFuse RSA-3072 固件签名校验与双分区 `safe_mode` 自动回滚）、可选开启的音频/交互诊断采集器，以及 Recipe 驱动的 `microWakeWord` 训练、验证集校准与物理硬件在环（HIL）评测套件。
 
 ---
@@ -50,18 +50,20 @@ flowchart LR
 HAOS Add-on 清单（`family_agent/config.yaml`、`Dockerfile`）与 HACS 集成（`custom_components/ha_family_agent/`）均已就绪。
 本仓库保持完全通用、不含任何私有家庭信息。部署到你自己的家时，只需提供声明式配置文件（通过 HAOS Add-on 的 `/data/options.json` 与专属 `addon_config:ro` 配置挂载目录，或在独立私有 `homelab` 仓库中锁定本仓发布版本 tag）：
 
-1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
-2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（按需开启可选音频采集器）。
-3. **配置 Assist 语音管线**：在 Home Assistant Assist 管线中将对话、STT 与 TTS 均选择为 **HA Family Agent**，**关闭「优先本地处理指令」（`prefer_local_intents: false`）**，并避免为受控设备配置冲突的句式触发自动化，确保所有控制指令统一经过 `haguard` 守卫。现有 ESPHome 语音卫星可通过 HACS Bridge 直接接入；刷入 `firmware/` 后还可启用基于 WSS/mTLS 的多节点邻近唤醒。
-4. **可选自定义唤醒词与直连卫星固件**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中），并通过 `firmware/` 部署多节点邻近唤醒与内置加密 OTA。
+1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml` 及可选的 `prompt.tmpl` / `state.tmpl`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
+2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（并可在集成配置项中热增删外部 MCP Server 或按需开启可选音频采集器）。
+3. **配置 Assist 语音管线与卫星区域**：在 Home Assistant Assist 管线中将对话、STT 与 TTS 均选择为 **HA Family Agent**，**关闭「优先本地处理指令」（`prefer_local_intents: false`）**，避免冲突的句式触发自动化，并在 HA 设备页将语音卫星分配到对应 **区域（Area）**（Hub 会实时动态跟随）。
+4. **可选自定义唤醒词与直连卫星固件**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中），并通过 `firmware/` 部署多节点邻近唤醒、固件 Flash 内置提示音与 Noise 加密 OTA。
 
+完整的从零部署步骤与中性占位符替换清单见 [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)。
 ---
 
 ## 文档导航
 
+- [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) — 从零到上线的完整部署手册（PKI、Add-on、HACS 与 MCP 热配置、HA 区域联动、ESPHome Flash 提示音与加密 OTA）及中性占位符替换表。
 - [`DESIGN.md`](./DESIGN.md) — 完整工程架构设计：6 个深模块与 Go 接口、4 个真实接缝、SQLite WAL+FTS5 表结构、多节点邻近唤醒仲裁、Responses API 与过渡语状态机、声明式 `haguard` 守卫引擎、采集器规范与分期路线图。
 - [`GLOSSARY.md`](./GLOSSARY.md) — 统一领域词汇表（供人类与 Agent 在代码、数据表和文档中保持一致命名）。
-- [`AGENTS.md`](./AGENTS.md) — 面向 Coding Agent 的精简常驻架构不变量与校验门槛。
+- [`AGENTS.md`](./AGENTS.md) — 面向 Coding Agent 的精简常驻架构不变量、文档同步规范与校验门槛。
 - [`docs/adr/`](./docs/adr/) — 关键架构决策记录（Go Add-on 分层、单仓四支柱打包、无状态 Responses API）。
 - [`family_agent/examples/`](./family_agent/examples/) — 多房间、三代同堂家庭场景的中性配置示例，可直接复制改写。
 

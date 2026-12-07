@@ -7,8 +7,15 @@
 - **Domain naming** (types, SQLite tables, config schemas, docs): read [`GLOSSARY.md`](./GLOSSARY.md) before naming new concepts or renaming existing ones.
 - **Architecture & contracts** (Go module interfaces, seams, SQLite DDL, Responses API turn loop, `haguard` policy evaluation, collector format): read [`DESIGN.md`](./DESIGN.md) before modifying interfaces, storage, protocols, or security rules.
 - **Settled trade-offs** (Go Add-on + Python bridge split, single-repo packaging layout, stateless Responses API): read [`docs/adr/`](./docs/adr/) before proposing structural alternatives.
-- **Human onboarding & deployment**: keep [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md) aligned whenever user-facing setup, options, or repo pillars change.
+- **Deployment & neutral examples** (HAOS Add-on setup, HACS integration, mTLS PKI, ESPHome firmware cues/OTA, placeholder conventions): read [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`firmware/README.md`](./firmware/README.md) before changing setup flows or configuration schemas.
 
+## Documentation Sync
+
+Update affected user-facing documentation and neutral examples **in the same commit** whenever behavior, schemas, or deployment steps change:
+- Hub config, templates, MCP endpoints, or Add-on options → [`family_agent/examples/`](./family_agent/examples/), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
+- Firmware options, `direct_ws` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/README.md`](./firmware/README.md), [`firmware/examples/node.example.yaml`](./firmware/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
+- Pillar capabilities or onboarding overview → both [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md).
+- Module seams, SQLite schema, security invariants, or new domain terms → [`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), or a new ADR in [`docs/adr/`](./docs/adr/).
 ## Architectural Invariants
 
 1. **Deep modules, real seams**: keep the Go hub centered on the six deep modules (`node`, `identity`, `memory`, `scheduler`, `brain`, `tools`) and four real seams (`Transport`, `LLM`, `Speech`, `HomeBus`) defined in `DESIGN.md`. Introduce a new seam only when at least two concrete adapters (or a real runtime + test fake) exist across it. Collapse pass-through layers.
@@ -25,9 +32,8 @@
 ## Public Repository Hygiene
 
 This repository is public and Apache-2.0 licensed. Keep every tracked file household-agnostic:
-- Use neutral placeholders in examples (`living_room`, `adult_1`, `senior_1`, `child_1`, `example.invalid`, RFC 5737 / `192.0.2.x` IPs).
+- Use neutral placeholders in examples (`Example Home`, `Hey Agent` / `hey_agent`, `living_room`, `adult_1`, `senior_1`, `child_1`, `example.invalid`, RFC 5737 / `192.0.2.x` IPs).
 - Keep personal entity catalogs, real home topologies, private network addresses, secrets, audio recordings (`*.wav`), trained wake-word weights (`*.tflite`), voiceprints, and SQLite runtime files out of Git.
-
 ## Verification Gates
 
 Run all applicable checks before completing a change:

@@ -1,4 +1,4 @@
-# Copy to a private overlay and keep all credentials and model files there.
+# Copy to a private overlay and replace all neutral placeholders (`living_room_satellite`, `Hey Agent`, `192.0.2.10`, `example.invalid`). Keep credentials, models, and cue WAVs private.
 substitutions:
   device_name: living-room-satellite
   friendly_name: Living Room Satellite
@@ -16,8 +16,8 @@ substitutions:
   # For mutual TLS, replace the bearer token with both client credential paths.
   # direct_ws_client_cert_path: certs/node-client.crt
   # direct_ws_client_key_path: certs/node-client-private
-  wake_phrase_label: hey_family
-  wake_model_path: models/hey_family.json
+  wake_phrase_label: Hey Agent
+  wake_model_path: models/hey_agent.json
   # Wake audio uploads are optional and disabled by default.
   # wake_upload_url: 'https://example.invalid/api/ha_family_agent/collector/upload'
   # wake_upload_token: !secret wake_upload_token
@@ -27,11 +27,22 @@ substitutions:
 packages:
   waveshare_board: !include ../boards/waveshare-esp32-s3-audio.yaml
 
+# Optional: bake local 16-bit PCM WAVs into Flash .rodata (zero network transfer).
+# Built-in soft non-verbal earcons (`thinking` and default `wake_ack`) are included automatically.
+# proximity_wake:
+#   id: proximity
+#   cues:
+#     wake_ack: cues/wake_ack.wav
+#     checking_device: cues/checking_device.wav
+#     checking_info: cues/checking_info.wav
+
 # Optional: omit this esp32 block if not using signed OTA images.
 esp32:
   framework:
     advanced:
       # Software-only checks; no Secure Boot eFuse programming.
+      # Use `signing_key: certs/ota-signing-key.pem` for local compile-time signing,
+      # or `verification_keys:` when signing on a separate offline release machine.
       signed_ota_verification:
         signing_scheme: rsa3072
         verification_keys:

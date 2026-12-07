@@ -1,4 +1,4 @@
-phrase: "hey family"
+phrase: "Hey Agent"
 language: en
 author: Local model trainer
 positive_ratio: 0.4
@@ -9,9 +9,9 @@ personas:
   senior: 0.25
   child: 0.25
 confusables:
-  - "hey friendly"
-  - "hi family"
-  - "hey finally"
+  - "hey ancient"
+  - "hi agent"
+  - "hey urgent"
 hardware:
   profile: es7210_37.5db
   mic_gain_db: 37.5

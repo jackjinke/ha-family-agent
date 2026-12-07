@@ -10,7 +10,7 @@ from wakeword_toolkit.recipe import load_recipe
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "recipe.example.yaml"
 PERSONAS = ("adult_male", "adult_female", "senior", "child")
-CONFUSABLES = ("hey friendly", "hi family", "hey finally")
+CONFUSABLES = ("hey ancient", "hi agent", "hey urgent")
 MODEL_BYTES = b"example model bytes used only to check provenance"
 MODEL_HASH = hashlib.sha256(MODEL_BYTES).hexdigest()
 
@@ -75,7 +75,7 @@ def calibrate_run(tmp_path, recipe_path, *, failed_test=False):
 
 def test_recipe_validates():
     recipe = load_recipe(EXAMPLE)
-    assert (recipe.phrase, recipe.language, recipe.hardware.profile) == ("hey family", "en", "es7210_37.5db")
+    assert (recipe.phrase, recipe.language, recipe.hardware.profile) == ("Hey Agent", "en", "es7210_37.5db")
     assert set(recipe.personas) == set(PERSONAS)
     assert run("validate-recipe", EXAMPLE) == 0
 
@@ -84,7 +84,7 @@ def test_recipe_validates():
     (("phrase",), None, "phrase"),
     (("negative_ratio",), 0.2, "sum to 1"),
     (("personas", "senior"), None, "senior"),
-    (("confusables",), [" HEY  FAMILY "], "target phrase"),
+    (("confusables",), [" HEY  AGENT "], "target phrase"),
     (("hardware", "sample_rate_hz"), True, "sample_rate_hz"),
     (("hardware", "mic_gain_db"), 24, "mic_gain_db"),
     (("calibration", "q_min"), 254, "q_min"),
@@ -204,7 +204,7 @@ def capture(path, *, missing=(), wakes=0, mode="soak", bad_cutoff=False):
         count = wakes if mode == "soak" else int(kind == "positive")
         serial.extend(
             {"t_ms": start + 300 + index * 100, "line":
-                "[I][hil:196]: HIL_WAKE phrase=hey family gain=37.5 cutoff=175"}
+                "[I][hil:196]: HIL_WAKE phrase=Hey Agent gain=37.5 cutoff=175"}
             for index in range(count)
         )
     return write_json(path, {
@@ -283,7 +283,7 @@ def test_manifest_export_validates_and_preserves_provenance(tmp_path, recipe_pat
     manifest_path = destination / "manifest.json"
     manifest = read_json(manifest_path)
     assert manifest == {
-        "type": "micro", "version": 2, "wake_word": "hey family", "model": "model.tflite",
+        "type": "micro", "version": 2, "wake_word": "Hey Agent", "model": "model.tflite",
         "author": "Local model trainer", "trained_languages": ["en"],
         "micro": {"probability_cutoff": 175 / 255,
         "sliding_window_size": 2, "tensor_arena_size": 30000,

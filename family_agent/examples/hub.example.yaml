@@ -5,7 +5,9 @@ household:
   name: "Example Home"
   timezone: "Asia/Shanghai"
   language: "zh-CN"
-
+  # Optional Go text/template overrides relative to config_dir:
+  # prompt_template_file: "prompt.tmpl"
+  # state_template_file: "state.tmpl"
 storage:
   sqlite_path: "/data/family_agent.db"
   placeholder_cache_dir: "/data/placeholders"
@@ -26,12 +28,16 @@ speech:
   tts_model: "mimo-v2.5-tts"
   tts_voice: "mimo_default"
   placeholder:
-    grace_ms: 400
+    # Spoken tool-call bridge threshold (only fires if a tool call runs longer than grace_ms).
+    grace_ms: 800
+    # Trigger the `thinking` cue if ASR completes and 1 s passes without text or a tool call.
+    # Satellites advertising `thinking` in `local_cues` play their built-in non-verbal Flash chime.
+    thinking_grace_ms: 1000
     phrases:
+      wake_ack: "我在。"
       checking_info: "好的，我帮你查一下。"
       checking_device: "稍等，我看一下设备。"
-      thinking: "嗯，我想一下。"
-
+      thinking: "稍等。"
 memory:
   token_budgets:
     room: 600
@@ -39,8 +45,9 @@ memory:
     member: 600
     session: 1200
   session_window_minutes: 10
+  # Optional: carry recent normal-sensitivity turns from the same satellite across back-to-back wakes (0 disables).
+  same_node_window_seconds: 0
   curation_queue_size: 64
-
 homeassistant:
   mode: "supervisor"
   # When running outside HAOS Supervisor (e.g., local dev), override via env:

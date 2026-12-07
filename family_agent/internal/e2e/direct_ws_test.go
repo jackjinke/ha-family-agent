@@ -728,7 +728,7 @@ func TestDirectWSWakeOnlyInstantAckAndFollowUp(t *testing.T) {
 	defer ws.Close()
 	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa}))
 	_ = readWSMsgOfType(t, ws, "hello_ack")
-	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "hey_family", "snr_db": 14.0}))
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "Hey Agent", "snr_db": 14.0}))
 	grant := readWSMsgOfType(t, ws, "wake_grant")
 	if got := int(grant["vad_silence_ms"].(float64)); got <= 0 {
 		t.Fatalf("expected positive vad_silence_ms in wake_grant, got %+v", grant)
@@ -794,7 +794,7 @@ func TestDirectWSLocalCueBypassesNetworkAudio(t *testing.T) {
 	_ = readWSMsgOfType(t, ws, "hello_ack")
 
 	// 1. wake_only must send local_cue("wake_ack") with ZERO audio_frame WAVs.
-	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "hey_family", "snr_db": 15.0}))
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "Hey Agent", "snr_db": 15.0}))
 	grant := readWSMsgOfType(t, ws, "wake_grant")
 	turnID := grant["turn_id"].(string)
 	leaseID := grant["lease_id"].(string)

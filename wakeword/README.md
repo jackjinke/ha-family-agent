@@ -46,7 +46,7 @@ Capture JSON fields:
 
 ```text
 [I][hil:284]: HIL_MIC rms_db=-35.0 peak_db=-25.0 peak=1843 clipped=0 n=8000 gain=37.5 cutoff=175
-[I][hil:196]: HIL_WAKE phrase=hey family gain=37.5 cutoff=175
+[I][hil:196]: HIL_WAKE phrase=Hey Agent gain=37.5 cutoff=175
 ```
 
 Each window needs successful playback, at least **80%** valid microphone cadence slots (duplicate packets do not increase coverage), valid gain/cutoff and wake telemetry, and no oversized gap, including at the start and end. The benchmark enforces persona and confusable gates. The soak must also meet the minimum *covered* duration and the one-sided exact Poisson 95% false-alarms/hour upper bound. With zero alarms the bound is `−ln(0.05) / covered hours`, not zero. An invalid ambient window invalidates the run's rate estimate; keep the capture and report to diagnose the failure. The interval assumes an approximately stationary Poisson count process; correlated wakes can weaken that interpretation.

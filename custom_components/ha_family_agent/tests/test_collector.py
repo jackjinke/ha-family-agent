@@ -128,7 +128,7 @@ def test_local_wake_and_near_miss_artifact_layout(tmp_path):
         async with _upload_server(collector) as (client, url):
             for trigger in ("wake", "near_miss"):
                 status, body = await _post(client, url, {
-                    **HEADERS, "X-Trigger-Kind": trigger, "X-Wake-Word": "hey%20family", "X-Cutoff-U8": "151",
+                    **HEADERS, "X-Trigger-Kind": trigger, "X-Wake-Word": "Hey%20Agent", "X-Cutoff-U8": "151",
                     "X-Mic-Gain-Db": "NaN", "X-Trigger-Seq": "17", "X-Boot-Session": "boot-a1",
                 }, audio)
                 assert status == 201
@@ -148,7 +148,7 @@ def test_local_wake_and_near_miss_artifact_layout(tmp_path):
                     "schema_version": 1, "node_id": NODE, "trigger_kind": trigger, "clip_id": body["clip_id"],
                     "received_utc": received.isoformat(), "sample_rate": 16000, "channels": 1,
                     "bits_per_sample": 16, "num_frames": 480, "duration_ms": 30, "wav_bytes": len(audio),
-                    "wav_sha256": sha256(audio).hexdigest(), "wav_file": wav_path.name, "wake_word": "hey family",
+                    "wav_sha256": sha256(audio).hexdigest(), "wav_file": wav_path.name, "wake_word": "Hey Agent",
                     "cutoff_u8": 151, "trigger_seq": 17, "boot_session": "boot-a1",
                 }
             assert collector.stats.wake_uploads == collector.stats.near_miss_uploads == 1

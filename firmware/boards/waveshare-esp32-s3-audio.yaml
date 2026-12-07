@@ -3,7 +3,7 @@ substitutions:
   firmware_components_path: ../components
   project_name: ha_family_agent.satellite
   firmware_version: '0.1.0'
-  wake_phrase_label: hey_family
+  wake_phrase_label: Hey Agent
   nearmiss_model_path: ''
   wake_upload_url: ''
   wake_upload_token: ''
