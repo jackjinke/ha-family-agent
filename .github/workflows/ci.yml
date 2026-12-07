@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML for schema syntax validation
+        run: python3 -m pip install --no-cache-dir pyyaml
+      - name: Run public hygiene and packaging checks
+        run: ./scripts/check-public-hygiene.sh
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if Go module exists
+        id: check
+        run: |
+          if [ -f family_agent/go.mod ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Go
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: family_agent/go.mod
+      - name: Vet and test Go hub
+        if: steps.check.outputs.exists == 'true'
+        working-directory: family_agent
+        run: |
+          go vet ./...
+          go test -race ./...

@@ -1,0 +1,94 @@
+# Example multi-room, multi-node topology with Acoustic Groups.
+# Multiple nodes in the same open area share one acoustic_group for proximity Wake Arbitration.
+# Note: Rooms provide UX pacing defaults and privacy ceilings only — NEVER speaker authority.
+
+acoustic_groups:
+  - group_id: "living_open_plan"
+    election_window_ms: 150
+    cooldown_ms: 500
+    lease_ttl_seconds: 30
+  - group_id: "primary_bedroom"
+    election_window_ms: 150
+    cooldown_ms: 500
+    lease_ttl_seconds: 30
+  - group_id: "study"
+    election_window_ms: 150
+    cooldown_ms: 500
+    lease_ttl_seconds: 30
+  - group_id: "kids_room"
+    election_window_ms: 150
+    cooldown_ms: 500
+    lease_ttl_seconds: 30
+
+nodes:
+  - node_id: "node_living_sofa"
+    room_id: "living_room"
+    ha_area_id: "living_room"
+    acoustic_group_id: "living_open_plan"
+    privacy_level: "public"
+    default_speech_pace: "normal"
+    default_vad_silence_ms: 950
+    quiet_hours:
+      start: "22:30"
+      end: "07:30"
+      volume_pct: 25
+    # Anonymous room occupancy sensor (used only to skip empty rooms on household announcements;
+    # never proves a specific member's presence).
+    occupancy_entity: "binary_sensor.living_room_occupancy"
+    assist_entity_id: "assist_satellite.node_living_sofa"
+
+  - node_id: "node_living_dining"
+    room_id: "living_room"
+    ha_area_id: "living_room"
+    acoustic_group_id: "living_open_plan"
+    privacy_level: "public"
+    default_speech_pace: "normal"
+    default_vad_silence_ms: 950
+    quiet_hours:
+      start: "22:30"
+      end: "07:30"
+      volume_pct: 25
+    occupancy_entity: "binary_sensor.dining_occupancy"
+    assist_entity_id: "assist_satellite.node_living_dining"
+
+  - node_id: "node_primary_bedroom"
+    room_id: "primary_bedroom"
+    ha_area_id: "primary_bedroom"
+    acoustic_group_id: "primary_bedroom"
+    privacy_level: "private"
+    default_speech_pace: "normal"
+    default_vad_silence_ms: 950
+    quiet_hours:
+      start: "22:00"
+      end: "08:00"
+      volume_pct: 20
+    occupancy_entity: "binary_sensor.primary_bedroom_occupancy"
+    assist_entity_id: "assist_satellite.node_primary_bedroom"
+
+  - node_id: "node_study"
+    room_id: "study"
+    ha_area_id: "study"
+    acoustic_group_id: "study"
+    privacy_level: "private"
+    default_speech_pace: "normal"
+    default_vad_silence_ms: 950
+    quiet_hours:
+      start: "23:00"
+      end: "08:00"
+      volume_pct: 25
+    occupancy_entity: "binary_sensor.study_occupancy"
+    assist_entity_id: "assist_satellite.node_study"
+
+  - node_id: "node_kids_room"
+    room_id: "kids_room"
+    ha_area_id: "kids_room"
+    acoustic_group_id: "kids_room"
+    privacy_level: "child"
+    default_speech_pace: "normal"
+    default_vad_silence_ms: 1100
+    quiet_hours:
+      start: "21:00"
+      end: "07:30"
+      volume_pct: 20
+    occupancy_entity: "binary_sensor.kids_room_occupancy"
+    assist_entity_id: "assist_satellite.node_kids_room"

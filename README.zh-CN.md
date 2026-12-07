@@ -1,0 +1,83 @@
+# HA Family Agent
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+
+[English](./README.md) | 简体中文
+
+**HA Family Agent** 是一个面向 **Home Assistant** 的开源、轻量级 **Go** 家庭语音 AI 中心及配套硬件/唤醒词工具箱。它将分布在全屋多个房间的 ESP32-S3 语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
+
+> **项目当前状态**：Phase 0 基础架构与设计契约已完成（[`DESIGN.md`](./DESIGN.md)、[`GLOSSARY.md`](./GLOSSARY.md)、[`AGENTS.md`](./AGENTS.md) 与中性配置示例）。下一阶段将推进 Phase 1（Go Add-on 核心引擎 + HACS 流式 Bridge 集成）。
+
+---
+
+## 核心特性
+
+- **专为受限 24/7 HAOS 虚拟机设计**：单预编译 Go 二进制运行（常驻内存约 20–45 MB），单文件 SQLite WAL 存储——无需本地 GPU，无需额外维护 Redis / Postgres / 向量库容器，**不在 HAOS 上进行任何编译**。
+- **多房间与大区多节点就近唤醒**：支持在客厅/餐厅等开放大区放置多个 **节点（Node）** 并编入同一个 **声学邻近组（Acoustic Group）**，按相对本底噪声的最高语音信噪比（SNR，通常即离说话人最近）仅激活单个节点。
+- **多成员扩展与未注册开放唤醒**：支持按表自由扩展家庭 **成员（Member）** 与 **角色（Role：`adult` / `senior` / `child`）**，提供差异化语速、停顿容忍、权限裁剪与个人记忆隔离；同时保证**未注册声音（`Unenrolled`）**只要准确唤醒即可安全使用家庭共享能力，绝不泄露个人隐私记忆。
+- **默认拒绝的 Home Assistant 安全守卫**：所有设备控制必须经过声明式 **守卫策略（Guard Policy：`ha-policy.yaml`）**——默认禁止原始 `lock` / `cover` / `camera` / `alarm_control_panel` 操作，强制参数不变量（如灯光平滑过渡 `transition: 0.5`），并将门窗互锁等敏感动作限定在已批准的受控脚本内。
+- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合快慢路径分流与本地预缓存同音色 **过渡语（Placeholder）** 消除慢工具调用时的等待冷场（Phase 1 接入 HA Assist 流式 TTS 并以实测首字延迟为准；Phase 2 直连 WebSocket 目标 `< 50 ms` 起播）。
+- **闭环唤醒词工具链**：同仓提供通用 ESPHome 节点固件包、可选开启的音频/交互诊断采集器，以及 Recipe 驱动的 `microWakeWord` 训练、验证集校准与物理硬件在环（HIL）评测套件。
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+    Nodes["ESP32-S3 房间节点\n(多房间 / 声学邻近组)"] <--> Bridge["HACS 集成\n(流式 Bridge + 可选采集器)"]
+    Bridge <--> Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools)"]
+    Hub <-->|"Supervisor 本地 API (<2ms)"| HA["Home Assistant Core\n(设备、房间、传感器、主动播报)"]
+    Hub <--> AI["Responses API LLM\n+ MiMo / 流式语音\n+ 可选 MCP 工具"]
+    Hub --- DB[("单文件 SQLite WAL\n/data/family_agent.db")]
+```
+
+---
+
+## 单仓四支柱结构
+
+一个公开仓库同时原生兼容 **HAOS Add-on 源**（`repository.yaml`）、**HACS 自定义集成源**（`hacs.json`）、**ESPHome 远程板级包** 以及独立的 **唤醒词训练套件**：
+
+| 支柱 | 目录 | 职责 | 运行位置 |
+|---|---|---|---|
+| **家庭 Agent 中心** | `family_agent/` | Go Home Assistant Add-on：6 个深模块、声明式 `haguard`、SQLite L0–L3 记忆、定时调度器、Responses API 循环与内嵌 HA Ingress 管理页 | HAOS 预编译多架构容器（~25–45 MB 内存） |
+| **HA 集成** | `custom_components/ha_family_agent/` | 极薄 HACS 集成：流式 `ConversationEntity`、MiMo/Hub `STT`/`TTS` 代理（含缓存过渡语），以及默认关闭的可选 `collector/`（支持本地 `/media` / SMB / WebDAV） | Home Assistant Core（Python） |
+| **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、Phase 2 `proximity_wake`） | ESP32-S3（ESPHome） |
+| **唤醒词套件** | `wakeword/` | Recipe 驱动的多人群 TTS 合成、流式 INT8 `microWakeWord` 训练、仅验证集校准与 Fail-closed 物理 HIL 评测/压测平台 | 开发工作站（`uv` Python） |
+
+## 目标部署模型（Phase 1 发布预览：开源引擎 + 私有配置）
+
+> **说明**：Add-on 运行清单（`family_agent/config.yaml`）与 HACS 集成清单（`custom_components/ha_family_agent/manifest.json`）将在 **Phase 1** 落地。以下步骤展示 Phase 1 发布后的目标部署路径。
+
+本仓库保持完全通用、不含任何私有家庭信息。部署到你自己的家时，只需提供声明式配置文件（通过 HAOS Add-on 的 `/data/options.json` 与专属 `addon_config:ro` 配置挂载目录，或在独立私有 `homelab` 仓库中锁定本仓发布版本 tag）：
+
+1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
+2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（按需开启可选音频采集器）。
+3. **配置 Assist 语音管线**：在 Home Assistant Assist 管线中将对话、STT 与 TTS 均选择为 **HA Family Agent**，**关闭「优先本地处理指令」（`prefer_local_intents: false`）**，并避免为受控设备配置冲突的句式触发自动化，确保所有控制指令统一经过 `haguard` 守卫。Phase 1 直接兼容现有 ESPHome 语音卫星，**无需重刷固件**。
+4. **可选自定义唤醒词与 Phase 2 多节点固件**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中）；Phase 2 引入客厅多节点邻近唤醒固件组件。
+
+---
+
+## 文档导航
+
+- [`DESIGN.md`](./DESIGN.md) — 完整工程架构设计：6 个深模块与 Go 接口、4 个真实接缝、SQLite WAL+FTS5 表结构、多节点邻近唤醒仲裁、Responses API 与过渡语状态机、声明式 `haguard` 守卫引擎、采集器规范与分期路线图。
+- [`GLOSSARY.md`](./GLOSSARY.md) — 统一领域词汇表（供人类与 Agent 在代码、数据表和文档中保持一致命名）。
+- [`AGENTS.md`](./AGENTS.md) — 面向 Coding Agent 的精简常驻架构不变量与校验门槛。
+- [`docs/adr/`](./docs/adr/) — 关键架构决策记录（Go Add-on 分层、单仓四支柱打包、无状态 Responses API）。
+- [`family_agent/examples/`](./family_agent/examples/) — 多房间、三代同堂家庭场景的中性配置示例，可直接复制改写。
+
+---
+
+## 仓库自检
+
+在仓库根目录执行公共仓卫生与打包契约检查（需安装 `PyYAML`）：
+
+```sh
+uv run --with pyyaml ./scripts/check-public-hygiene.sh
+```
+
+---
+
+## 开源协议
+
+基于 [Apache License 2.0](./LICENSE) 开源。

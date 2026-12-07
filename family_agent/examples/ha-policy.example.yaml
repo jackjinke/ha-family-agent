@@ -1,0 +1,83 @@
+# Example declarative Home Assistant Guard Policy (tools/haguard).
+# Every HA state mutation is evaluated fail-closed against the intersection of
+# global rules and role_overrides.
+
+version: 1
+
+# Hard-blocked domains: never directly callable by the LLM.
+denied_domains:
+  - lock
+  - cover
+  - camera
+  - alarm_control_panel
+  - hassio
+  - update
+
+# Reject wildcard/bulk targets unless explicitly enabled per rule.
+reject_wildcards: true
+reject_raw_area_or_device_targets: true
+
+# Per-domain service allowlists and mandatory parameter invariants.
+domain_rules:
+  light:
+    allowed_services: ["turn_on", "turn_off", "toggle"]
+    required_params:
+      transition: 0.5
+    param_bounds:
+      brightness_pct: { min: 0, max: 100 }
+      color_temp_kelvin: { min: 2000, max: 6500 }
+
+  climate:
+    allowed_services: ["turn_on", "turn_off", "set_hvac_mode", "set_temperature", "set_fan_mode"]
+    param_bounds:
+      temperature: { min: 16, max: 30 }
+
+  fan:
+    allowed_services: ["turn_on", "turn_off", "set_percentage", "set_preset_mode", "oscillate"]
+    param_bounds:
+      percentage: { min: 0, max: 100 }
+
+  media_player:
+    allowed_services: ["media_play", "media_pause", "media_stop", "volume_up", "volume_down"]
+
+# Approved custom HA scripts for safety-interlocked actuators (e.g., windows/curtains).
+# Each script's `parameters` MUST be a valid JSON Schema object with `additionalProperties: false`.
+approved_scripts:
+  operate_interlocked_cover:
+    ha_service: "script.interlock_execute"
+    description: "Move an approved interlocked window or curtain through HA safety automation."
+    allowed_roles: ["adult", "senior"]
+    parameters:
+      type: "object"
+      properties:
+        subject_key:
+          type: "string"
+          enum: ["curtain_living_main", "window_study_main"]
+        action:
+          type: "string"
+          enum: ["open", "close", "stop"]
+      required: ["subject_key", "action"]
+      additionalProperties: false
+
+# Role-based actuation narrowing:
+# - Unrestricted roles (`adult`, `senior`) inherit global `domain_rules` unless explicitly overridden.
+# - Restricted roles (`child`, `unenrolled`) intersect with `domain_rules` and room privacy;
+#   a missing override for `child` or `unenrolled` fails closed to an empty actuation set.
+role_overrides:
+  child:
+    scope: "current_room_only"
+    allowed_room_privacy: ["child"]
+    allowed_services:
+      light: ["turn_on", "turn_off", "toggle"]
+      media_player: ["media_play", "media_pause", "media_stop", "volume_up", "volume_down"]
+    allow_household_schedules: false
+    allow_whole_home_announcements: false
+
+  unenrolled:
+    scope: "current_room_only"
+    allowed_room_privacy: ["public"]
+    allowed_services:
+      light: ["turn_on", "turn_off", "toggle"]
+      fan: ["turn_on", "turn_off"]
+    allow_household_schedules: false
+    allow_whole_home_announcements: false

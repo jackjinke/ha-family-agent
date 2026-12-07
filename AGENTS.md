@@ -1,0 +1,36 @@
+# HA Family Agent — Agent Guide
+
+`ha-family-agent` is a public, Apache-2.0 open-source monorepo housing four pillars: a Go Home Assistant Add-on (`family_agent/`), a thin HACS custom integration (`custom_components/ha_family_agent/`), generic ESPHome voice-node firmware (`firmware/`), and a recipe-driven wake-word training/HIL toolkit (`wakeword/`).
+
+## Context Pointers
+
+- **Domain naming** (types, SQLite tables, config schemas, docs): read [`GLOSSARY.md`](./GLOSSARY.md) before naming new concepts or renaming existing ones.
+- **Architecture & contracts** (Go module interfaces, seams, SQLite DDL, Responses API turn loop, `haguard` policy evaluation, collector format): read [`DESIGN.md`](./DESIGN.md) before modifying interfaces, storage, protocols, or security rules.
+- **Settled trade-offs** (Go Add-on + Python bridge split, single-repo packaging layout, stateless Responses API): read [`docs/adr/`](./docs/adr/) before proposing structural alternatives.
+- **Human onboarding & deployment**: keep [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md) aligned whenever user-facing setup, options, or repo pillars change.
+
+## Architectural Invariants
+
+1. **Deep modules, real seams**: keep the Go hub centered on the six deep modules (`node`, `identity`, `memory`, `scheduler`, `brain`, `tools`) and four real seams (`Transport`, `LLM`, `Speech`, `HomeBus`) defined in `DESIGN.md`. Introduce a new seam only when at least two concrete adapters (or a real runtime + test fake) exist across it. Collapse pass-through layers.
+2. **Thin HA Core bridge**: keep `custom_components/ha_family_agent/` limited to HA streaming `ConversationEntity`, thin `SpeechToTextEntity` / `TextToSpeechEntity` speech proxies, and opt-in `collector/` capture. Business logic, memory, scheduling, and guard evaluation live in `family_agent/`.
+3. **Fail-closed actuation, fail-open wake**:
+   - Every Home Assistant state mutation passes through `tools/haguard` against the declarative `Guard Policy`. Raw `cover`, `lock`, `camera`, `alarm_control_panel`, `hassio`, and `update` domains remain denied by default.
+   - Assist pipelines using `ha_family_agent` must disable `prefer_local_intents` and avoid conflicting sentence-trigger automations so native HA handlers never bypass `haguard`.
+   - `Unenrolled`, `Ambiguous`, and unverified self-claimed voices always remain able to wake and interact under the restrictive `unenrolled` policy intersected with room privacy (never substituted with another role) and `Household` + `Room` scope; `Member`-scoped memory and `private` rows load exclusively for verified `Identified` speakers in privacy-eligible rooms.
+4. **Zero compilation on HAOS**: `family_agent/` builds as a precompiled Go binary/container image off-device (dev host or GitHub Actions). Keep runtime dependencies minimal (single SQLite WAL file; zero external DB, cache, or broker containers).
+5. **Single-repo HAOS + HACS packaging**:
+   - `family_agent/config.yaml` is the sole `config.yaml`, `config.yml`, or `config.json` anywhere in the repository outside hidden directories and `rootfs/` so HAOS Supervisor discovers exactly one Add-on.
+   - `custom_components/ha_family_agent/` is the sole directory under `custom_components/` so HACS discovers exactly one integration.
+
+## Public Repository Hygiene
+
+This repository is public and Apache-2.0 licensed. Keep every tracked file household-agnostic:
+- Use neutral placeholders in examples (`living_room`, `adult_1`, `senior_1`, `child_1`, `example.invalid`, RFC 5737 / `192.0.2.x` IPs).
+- Keep personal entity catalogs, real home topologies, private network addresses, secrets, audio recordings (`*.wav`), trained wake-word weights (`*.tflite`), voiceprints, and SQLite runtime files out of Git.
+
+## Verification Gates
+
+Run all applicable checks before completing a change:
+- Always run `./scripts/check-public-hygiene.sh` (requires `PyYAML`; verifies packaging invariants, YAML/JSON validity, and zero private leakage).
+- When `family_agent/` Go code exists and changes: run `go test ./...` and `go vet ./...` from `family_agent/` (exercising offline E2E tests across all four seams).
+- When `custom_components/ha_family_agent/` or `wakeword/` changes: run their respective isolated test suites (`pytest` / `uv run pytest`).

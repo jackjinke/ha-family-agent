@@ -1,0 +1,55 @@
+# Example hub runtime configuration (household-agnostic).
+# Copy to your private deployment overlay and inject secrets via environment variables.
+
+household:
+  name: "Example Home"
+  timezone: "Asia/Shanghai"
+  language: "zh-CN"
+
+storage:
+  sqlite_path: "/data/family_agent.db"
+  placeholder_cache_dir: "/data/placeholders"
+
+llm:
+  adapter: "responses"
+  base_url: "https://api.example.invalid/v1"
+  api_key_env: "FAMILY_AGENT_LLM_API_KEY"
+  model: "deepseek-flash"
+  store: false
+  max_tool_rounds: 4
+  timeout_seconds: 25
+
+speech:
+  adapter: "mimo"
+  base_url: "https://speech.example.invalid/v1"
+  api_key_env: "FAMILY_AGENT_SPEECH_API_KEY"
+  tts_voice: "moli"
+  placeholder:
+    grace_ms: 400
+    phrases:
+      checking_info: "好的，我帮你查一下。"
+      checking_device: "稍等，我看一下设备。"
+      thinking: "嗯，我想一下。"
+
+memory:
+  token_budgets:
+    room: 600
+    household: 800
+    member: 600
+    session: 1200
+  session_window_minutes: 10
+  curation_queue_size: 64
+
+homeassistant:
+  mode: "supervisor"
+  # When running outside HAOS Supervisor (e.g., local dev), override via env:
+  # url_env: "FAMILY_AGENT_HA_URL"
+  # token_env: "FAMILY_AGENT_HA_TOKEN"
+
+mcp:
+  servers: []
+  # Optional external MCP servers (degrade gracefully when offline):
+  # - name: "calendar"
+  #   transport: "http"
+  #   url: "http://192.0.2.20:8080/mcp"
+  #   optional: true

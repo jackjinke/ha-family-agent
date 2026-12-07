@@ -1,0 +1,49 @@
+# Example multi-generation household member roster (extensible at runtime via SQLite / Ingress UI).
+# Unenrolled, Ambiguous, and unverified self-claimed voices are ALWAYS permitted to wake
+# and always resolve to the single restrictive unenrolled_policy (never elevated by room).
+
+unenrolled_policy:
+  allow_wake: true
+  allowed_memory_scopes: ["room", "household", "session"]
+  allow_private_memory: false
+  allow_memory_writes: false
+  speech_pace: "normal"
+  vad_silence_ms: 950
+  max_follow_up_turns: 4
+
+role_defaults:
+  adult:
+    speech_pace: "normal"
+    vad_silence_ms: 900
+    max_follow_up_turns: 6
+  senior:
+    speech_pace: "clear_slow"
+    vad_silence_ms: 1400
+    max_follow_up_turns: 6
+  child:
+    speech_pace: "normal"
+    vad_silence_ms: 1100
+    max_follow_up_turns: 6
+
+members:
+  - member_id: "adult_1"
+    display_name: "Adult One"
+    role: "adult"
+    # Optional member-specific room tracker (e.g., BLE room presence) and fallback notify service:
+    # room_presence_entity: "sensor.adult_1_room"
+    # fallback_notify_service: "notify.mobile_app_adult_1"
+  - member_id: "adult_2"
+    display_name: "Adult Two"
+    role: "adult"
+  - member_id: "adult_3"
+    display_name: "Adult Three"
+    role: "adult"
+  - member_id: "senior_1"
+    display_name: "Senior One"
+    role: "senior"
+  - member_id: "senior_2"
+    display_name: "Senior Two"
+    role: "senior"
+  - member_id: "child_1"
+    display_name: "Child One"
+    role: "child"

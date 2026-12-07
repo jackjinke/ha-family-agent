@@ -1,0 +1,83 @@
+# HA Family Agent
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+
+English | [简体中文](./README.zh-CN.md)
+
+**HA Family Agent** is an open-source, lightweight **Go** voice-agent hub and hardware/training toolkit for **Home Assistant**. It turns multiple ESP32-S3 voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
+
+> **Project Status**: Phase 0 foundation and architecture contracts are complete ([`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), [`AGENTS.md`](./AGENTS.md), and example configs). Phase 1 implementation (Go Add-on core + HACS streaming bridge) is next.
+
+---
+
+## Why HA Family Agent?
+
+- **Built for constrained 24/7 HAOS VMs**: Runs as a single precompiled Go binary (~20–45 MB RAM) backed by one SQLite WAL file—zero local GPU, zero Redis/Postgres/vector-DB containers, zero compilation on Home Assistant OS.
+- **Multi-node rooms & proximity wake**: Supports multiple **Nodes** inside large open spaces (such as a living/dining room) grouped into an **Acoustic Group**, electing the single **Node** with the strongest speech SNR above local noise floor (typically nearest the speaker).
+- **Multi-member & open-wake friendly**: Supports extensible **Member** rosters (`adult`, `senior`, `child`) with tailored pacing, tool permissions, and isolated personal memory—while ensuring **Unenrolled** voices can always wake and interact safely under shared **Household** scope.
+- **Fail-closed Home Assistant safety**: All device mutations pass through a declarative **Guard Policy** (`ha-policy.yaml`) that denies sensitive domains (`lock`, `cover`, `camera`, `alarm_control_panel`) by default, enforces service parameter invariants (such as lighting transitions), and maps approved safe interlock scripts.
+- **Natural low-latency voice UX**: Uses OpenAI's **Responses API** (`/v1/responses`) streaming loop with fast/slow path separation and pre-cached same-voice **Placeholder** WAV clips to bridge slow tool calls (Phase 1 integrates via HA Assist streaming TTS; Phase 2 direct-WS targets `< 50 ms` placeholder start).
+- **Closed-loop wake-word workflow**: Ships generic ESPHome firmware packages, an opt-in diagnostic audio/interaction collector, and a recipe-driven `microWakeWord` training and physical hardware-in-the-loop (HIL) evaluation toolkit.
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+    Nodes["ESP32-S3 Nodes\n(Multi-Room / Acoustic Groups)"] <--> Bridge["HACS Integration\n(Streaming Bridge + Opt-in Collector)"]
+    Bridge <--> Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools)"]
+    Hub <-->|"Supervisor API (<2ms)"| HA["Home Assistant Core\n(Devices, Areas, Sensors, Announcements)"]
+    Hub <--> AI["Responses API LLM\n+ MiMo / Streaming Speech\n+ Optional MCP Tools"]
+    Hub --- DB[("Single SQLite WAL\n/data/family_agent.db")]
+```
+
+---
+
+## Repository Structure (Four Pillars, One Repo)
+
+One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **HACS** (`hacs.json`), **ESPHome remote packages**, and the standalone **wake-word toolkit**:
+
+| Pillar | Path | Purpose | Runtime |
+|---|---|---|---|
+| **Family Agent Hub** | `family_agent/` | Go Home Assistant Local Add-on: 6 deep core modules, declarative `haguard`, SQLite L0–L3 memory, scheduler, Responses API loop, and embedded HA Ingress UI | Prebuilt multi-arch Go container on HAOS (~25–45 MB RAM) |
+| **HA Integration** | `custom_components/ha_family_agent/` | Thin HACS integration: streaming `ConversationEntity`, MiMo/hub `STT`/`TTS` proxies (with cached placeholders), and opt-in `collector/` (local / SMB / WebDAV) | Home Assistant Core (Python) |
+| **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, Phase 2 `proximity_wake`) | ESP32-S3 (`ESPHome`) |
+| **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
+
+## Target Deployment Model (Release Preview — Public Engine + Private Config)
+
+> **Note**: Add-on (`family_agent/config.yaml`) and HACS (`custom_components/ha_family_agent/manifest.json`) runtime artifacts land in **Phase 1**. The steps below describe the target installation flow once Phase 1 is released.
+
+Keep this repository completely generic and household-agnostic. Deploy your own home by providing declarative configuration (via HAOS Add-on `/data/options.json` + the dedicated `addon_config:ro` mount, or from a separate private homelab repository referencing a pinned release tag):
+
+1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, and `ha-policy.yaml` (see [`family_agent/examples/`](./family_agent/examples/)).
+2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (plus optional audio/interaction collector).
+3. **Configure the Assist Pipeline**: Select **HA Family Agent** for the pipeline's conversation, STT, and TTS entities, disable **Prefer handling commands locally** (`prefer_local_intents: false`), and avoid conflicting sentence-trigger automations so every device command passes through `haguard`. Existing ESPHome voice satellites work in Phase 1 with zero firmware changes.
+4. **Optional Custom Wake Word & Phase 2 Proximity Nodes**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private); Phase 2 adds multi-node proximity wake firmware.
+
+---
+
+## Documentation Map
+
+- [`DESIGN.md`](./DESIGN.md) — Complete engineering architecture: 6 deep modules, Go interfaces, 4 real seams, SQLite WAL+FTS5 DDL, multi-node proximity Wake Arbitration, Responses API + Placeholder loop, declarative `haguard` policy engine, collector schema, and phased roadmap.
+- [`GLOSSARY.md`](./GLOSSARY.md) — Canonical domain terminology used across code, schemas, and documentation.
+- [`AGENTS.md`](./AGENTS.md) — Concise, always-loaded engineering invariants and verification gates for coding agents.
+- [`docs/adr/`](./docs/adr/) — Architectural Decision Records explaining settled trade-offs (Go Add-on split, single-repo layout, stateless Responses API).
+- [`family_agent/examples/`](./family_agent/examples/) — Ready-to-copy neutral configuration examples for a multi-room, multi-generation household.
+
+---
+
+## Verification
+
+Run the repository hygiene and packaging check from the repository root (requires `PyYAML`):
+
+```sh
+uv run --with pyyaml ./scripts/check-public-hygiene.sh
+```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
