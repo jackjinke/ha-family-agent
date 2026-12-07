@@ -1,0 +1,299 @@
+package identity
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
+)
+
+type IdentityInput struct {
+	Node       domain.NodeProfile
+	HAUserID   string // Set only by an authenticated Home Assistant transport.
+	AudioPCM16 []byte
+	TurnID     string
+}
+
+type MemberRecord struct {
+	MemberID              string
+	DisplayName           string
+	Role                  domain.Role
+	HAUserID              string
+	RoomPresenceEntity    string
+	FallbackNotifyService string
+	SpeechPace            string
+	VADSilenceMS          int
+	Active                bool
+	CreatedAt             time.Time
+}
+
+type Resolver interface {
+	Resolve(ctx context.Context, in IdentityInput) domain.SpeakerContext
+	UpsertMember(ctx context.Context, m MemberRecord) error
+	GetMember(ctx context.Context, memberID string) (MemberRecord, bool, error)
+	ListMembers(ctx context.Context) ([]MemberRecord, error)
+	EnrollSample(ctx context.Context, memberID string, pcm16k []byte) error
+}
+
+type StoreResolver struct {
+	db  *store.DB
+	cfg config.MembersConfig
+}
+
+var _ Resolver = (*StoreResolver)(nil)
+
+func NewStoreResolver(db *store.DB, cfg config.MembersConfig) *StoreResolver {
+	return &StoreResolver{db: db, cfg: cfg}
+}
+
+func (r *StoreResolver) SeedFromConfig(ctx context.Context) error {
+	if len(r.cfg.Members) == 0 {
+		return nil
+	}
+	return r.db.WithTx(ctx, func(tx *sql.Tx) error {
+		createdAt := time.Now()
+		for _, member := range r.cfg.Members {
+			defaults := r.cfg.RoleDefaults[member.Role]
+			if err := writeMember(ctx, tx, `INSERT INTO members `+memberValues+` ON CONFLICT(member_id) DO NOTHING`, MemberRecord{
+				MemberID:              member.MemberID,
+				DisplayName:           member.DisplayName,
+				Role:                  member.Role,
+				HAUserID:              member.HAUserID,
+				RoomPresenceEntity:    member.RoomPresenceEntity,
+				FallbackNotifyService: member.FallbackNotifyService,
+				SpeechPace:            defaults.SpeechPace,
+				VADSilenceMS:          defaults.VADSilenceMS,
+				Active:                true,
+				CreatedAt:             createdAt,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.SpeakerContext {
+	if in.HAUserID != "" {
+		var member MemberRecord
+		err := r.db.SQL().QueryRowContext(ctx, `
+			SELECT member_id, display_name, role, speech_pace, vad_silence_ms
+			FROM members WHERE ha_user_id = ? AND active = 1`, in.HAUserID).
+			Scan(&member.MemberID, &member.DisplayName, &member.Role, &member.SpeechPace, &member.VADSilenceMS)
+		if err == nil {
+			return r.identifiedContext(in, member)
+		}
+		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+			slog.WarnContext(ctx, "could not look up authenticated speaker", "error", err)
+		}
+	}
+	return r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
+}
+
+// BuildAmbiguousContext gives a borderline voiceprint match no member authority.
+func (r *StoreResolver) BuildAmbiguousContext(in IdentityInput) domain.SpeakerContext {
+	return r.unverifiedContext(in, domain.IdentityAmbiguous, "voiceprint")
+}
+
+func (r *StoreResolver) unverifiedContext(in IdentityInput, kind domain.IdentityKind, source string) domain.SpeakerContext {
+	cfg := r.cfg.UnenrolledPolicy
+	configured := cfg.AllowedMemoryScopes
+	if configured == nil {
+		configured = []domain.MemoryScope{domain.ScopeRoom, domain.ScopeHousehold, domain.ScopeSession}
+	}
+	var readScopes []domain.ScopeTarget
+	if in.Node.RoomID != "" && slices.Contains(configured, domain.ScopeRoom) {
+		readScopes = append(readScopes, domain.ScopeTarget{Scope: domain.ScopeRoom, OwnerID: in.Node.RoomID})
+	}
+	if slices.Contains(configured, domain.ScopeHousehold) {
+		readScopes = append(readScopes, domain.ScopeTarget{Scope: domain.ScopeHousehold, OwnerID: "household"})
+	}
+	if slices.Contains(configured, domain.ScopeSession) {
+		readScopes = append(readScopes, domain.ScopeTarget{Scope: domain.ScopeSession})
+	}
+	return domain.SpeakerContext{
+		Kind:   kind,
+		Role:   domain.RoleUnenrolled,
+		Source: source,
+		Policy: domain.Policy{
+			AllowedReadScopes: readScopes,
+			WriteAuthority: domain.WriteAuthority{
+				SourceNodeID: in.Node.NodeID,
+				SourceTurnID: in.TurnID,
+			},
+			SpeechPace:       cmp.Or(cfg.SpeechPace, in.Node.DefaultSpeechPace),
+			VADSilenceMS:     cmp.Or(cfg.VADSilenceMS, in.Node.DefaultVADSilenceMS),
+			MaxFollowUpTurns: cmp.Or(cfg.MaxFollowUpTurns, 4),
+			ToolRole:         domain.RoleUnenrolled,
+		},
+	}
+}
+
+func (r *StoreResolver) identifiedContext(in IdentityInput, member MemberRecord) domain.SpeakerContext {
+	room := domain.ScopeTarget{Scope: domain.ScopeRoom, OwnerID: in.Node.RoomID}
+	household := domain.ScopeTarget{Scope: domain.ScopeHousehold, OwnerID: "household"}
+	personal := domain.ScopeTarget{Scope: domain.ScopeMember, OwnerID: member.MemberID}
+	session := domain.ScopeTarget{Scope: domain.ScopeSession}
+	allowPrivate := in.Node.PrivacyLevel == domain.PrivacyPrivate
+	writeAuthority := domain.WriteAuthority{
+		AllowPrivateWrite: allowPrivate,
+		SourceNodeID:      in.Node.NodeID,
+		SourceTurnID:      in.TurnID,
+	}
+	switch member.Role {
+	case domain.RoleAdult, domain.RoleSenior:
+		writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal, household, room}
+		writeAuthority.CanSupersede = true
+	case domain.RoleChild:
+		writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal}
+	}
+
+	defaults := r.cfg.RoleDefaults[member.Role]
+	return domain.SpeakerContext{
+		Kind:        domain.IdentityIdentified,
+		MemberID:    member.MemberID,
+		DisplayName: member.DisplayName,
+		Role:        member.Role,
+		Confidence:  1,
+		Source:      "ha_user",
+		Policy: domain.Policy{
+			AllowedReadScopes:  []domain.ScopeTarget{room, household, personal, session},
+			AllowPrivateMemory: allowPrivate,
+			WriteAuthority:     writeAuthority,
+			SpeechPace:         cmp.Or(member.SpeechPace, defaults.SpeechPace, in.Node.DefaultSpeechPace),
+			VADSilenceMS:       cmp.Or(member.VADSilenceMS, defaults.VADSilenceMS, in.Node.DefaultVADSilenceMS),
+			MaxFollowUpTurns:   cmp.Or(defaults.MaxFollowUpTurns, 6),
+			ToolRole:           member.Role,
+		},
+	}
+}
+
+func (r *StoreResolver) UpsertMember(ctx context.Context, m MemberRecord) error {
+	return writeMember(ctx, r.db.SQL(), `INSERT INTO members `+memberValues+`
+		ON CONFLICT (member_id) DO UPDATE SET
+			display_name = excluded.display_name,
+			role = excluded.role,
+			ha_user_id = excluded.ha_user_id,
+			room_presence_entity = excluded.room_presence_entity,
+			fallback_notify_service = excluded.fallback_notify_service,
+			speech_pace = excluded.speech_pace,
+			vad_silence_ms = excluded.vad_silence_ms,
+			active = excluded.active`, m)
+}
+
+type memberExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+const memberValues = `(member_id, display_name, role, ha_user_id, room_presence_entity,
+	fallback_notify_service, speech_pace, vad_silence_ms, active, created_at)
+	VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?)`
+
+func writeMember(ctx context.Context, db memberExecer, statement string, m MemberRecord) error {
+	if strings.TrimSpace(m.MemberID) == "" {
+		return errors.New("member_id must not be empty")
+	}
+	if m.SpeechPace != "" && m.SpeechPace != "normal" && m.SpeechPace != "clear_slow" {
+		return fmt.Errorf("member %q: invalid speech_pace %q", m.MemberID, m.SpeechPace)
+	}
+	if m.VADSilenceMS < 0 {
+		return fmt.Errorf("member %q: vad_silence_ms must be non-negative", m.MemberID)
+	}
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now()
+	}
+	_, err := db.ExecContext(ctx, statement,
+		m.MemberID, m.DisplayName, m.Role, m.HAUserID, m.RoomPresenceEntity,
+		m.FallbackNotifyService, m.SpeechPace, m.VADSilenceMS, m.Active, store.FormatTime(m.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("write member %q: %w", m.MemberID, err)
+	}
+	return nil
+}
+
+const selectMember = `SELECT member_id, display_name, role, COALESCE(ha_user_id, ''),
+	COALESCE(room_presence_entity, ''), COALESCE(fallback_notify_service, ''),
+	speech_pace, vad_silence_ms, active, created_at FROM members`
+
+func scanMember(row interface{ Scan(...any) error }) (MemberRecord, error) {
+	var m MemberRecord
+	var createdAt string
+	if err := row.Scan(&m.MemberID, &m.DisplayName, &m.Role, &m.HAUserID, &m.RoomPresenceEntity,
+		&m.FallbackNotifyService, &m.SpeechPace, &m.VADSilenceMS, &m.Active, &createdAt); err != nil {
+		return MemberRecord{}, err
+	}
+	var err error
+	m.CreatedAt, err = store.ParseTime(createdAt)
+	if err != nil {
+		return MemberRecord{}, fmt.Errorf("member %q: parse created_at: %w", m.MemberID, err)
+	}
+	return m, nil
+}
+
+func (r *StoreResolver) GetMember(ctx context.Context, memberID string) (MemberRecord, bool, error) {
+	m, err := scanMember(r.db.SQL().QueryRowContext(ctx, selectMember+` WHERE member_id = ?`, memberID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return MemberRecord{}, false, nil
+	}
+	if err != nil {
+		return MemberRecord{}, false, fmt.Errorf("get member %q: %w", memberID, err)
+	}
+	return m, true, nil
+}
+
+func (r *StoreResolver) ListMembers(ctx context.Context) ([]MemberRecord, error) {
+	rows, err := r.db.SQL().QueryContext(ctx, selectMember+` ORDER BY member_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list members: %w", err)
+	}
+	defer rows.Close()
+	var members []MemberRecord
+	for rows.Next() {
+		m, err := scanMember(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list members: %w", err)
+		}
+		members = append(members, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list members: %w", err)
+	}
+	return members, nil
+}
+
+func (r *StoreResolver) EnrollSample(ctx context.Context, memberID string, pcm16k []byte) error {
+	if len(pcm16k) == 0 {
+		return errors.New("enrollment sample must not be empty")
+	}
+
+	// This version records only the input byte count in the vector format,
+	// without retaining raw speech or treating the sample as a verified signal.
+	var embedding [4]byte
+	binary.LittleEndian.PutUint32(embedding[:], math.Float32bits(float32(len(pcm16k))))
+	result, err := r.db.SQL().ExecContext(ctx, `
+		INSERT INTO member_voiceprints (member_id, model_version, embedding, created_at)
+		SELECT member_id, 'pcm_raw_v0', ?, ? FROM members WHERE member_id = ? AND active = 1`,
+		embedding[:], store.FormatTime(time.Now()), memberID)
+	if err != nil {
+		return fmt.Errorf("enroll sample for member %q: %w", memberID, err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count enrolled samples for member %q: %w", memberID, err)
+	}
+	if count == 0 {
+		return fmt.Errorf("cannot enroll sample: no active member %q", memberID)
+	}
+	return nil
+}

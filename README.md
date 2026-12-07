@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **HA Family Agent** is an open-source, lightweight **Go** voice-agent hub and hardware/training toolkit for **Home Assistant**. It turns multiple ESP32-S3 voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
 
-> **Project Status**: Phase 0 foundation and architecture contracts are complete ([`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), [`AGENTS.md`](./AGENTS.md), and example configs). Phase 1 implementation (Go Add-on core + HACS streaming bridge) is next.
+> **Project Status**: **Phase 1 (Go Hub Core + HACS Bridge)** is implemented and verified with offline end-to-end tests (`go test -race ./...`, `pytest`, and cross-arch `CGO_ENABLED=0` builds). Phase 2 (ESPHome firmware packages, collector, `wakeword/` toolkit, and `direct_ws` proximity wake) is next.
 
 ---
 
@@ -45,10 +45,9 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 | **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, Phase 2 `proximity_wake`) | ESP32-S3 (`ESPHome`) |
 | **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
 
-## Target Deployment Model (Release Preview — Public Engine + Private Config)
+## Deployment Model (Public Engine + Private Config)
 
-> **Note**: Add-on (`family_agent/config.yaml`) and HACS (`custom_components/ha_family_agent/manifest.json`) runtime artifacts land in **Phase 1**. The steps below describe the target installation flow once Phase 1 is released.
-
+The HAOS Add-on (`family_agent/config.yaml`, `Dockerfile`) and thin HACS integration (`custom_components/ha_family_agent/`) are ready for deployment and local testing.
 Keep this repository completely generic and household-agnostic. Deploy your own home by providing declarative configuration (via HAOS Add-on `/data/options.json` + the dedicated `addon_config:ro` mount, or from a separate private homelab repository referencing a pinned release tag):
 
 1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, and `ha-policy.yaml` (see [`family_agent/examples/`](./family_agent/examples/)).
@@ -70,10 +69,12 @@ Keep this repository completely generic and household-agnostic. Deploy your own 
 
 ## Verification
 
-Run the repository hygiene and packaging check from the repository root (requires `PyYAML`):
+Run all Phase 1 verification gates from the repository root:
 
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
+(cd family_agent && go vet ./... && go test -race ./...)
+uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
 ```
 
 ---

@@ -1,0 +1,170 @@
+"""HTTP/SSE transport for the Go hub."""
+
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import asynccontextmanager
+import json
+from typing import Any
+
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+
+from .const import DEFAULT_HUB_URL, DEFAULT_PACE, DEFAULT_REQUEST_TIMEOUT
+
+SSEEvent = tuple[str, dict[str, Any]]
+
+
+class HubError(Exception):
+    """The hub request or response did not complete successfully."""
+
+
+class HubClientError(HubError):
+    """The HTTP request or hub response failed."""
+
+
+class HubAuthError(HubClientError):
+    """The hub rejected the configured credentials."""
+
+
+class _SSEParser:
+    def __init__(self) -> None:
+        self._event = ""
+        self._data: list[str] = []
+        self._first_line = True
+
+    def feed(self, line: str | bytes) -> SSEEvent | None:
+        if isinstance(line, bytes):
+            try:
+                line = line.decode("utf-8")
+            except UnicodeDecodeError as err:
+                raise HubError("Invalid UTF-8 in hub event stream") from err
+        if self._first_line:
+            line = line.removeprefix("\ufeff")
+            self._first_line = False
+
+        line = line.rstrip("\r\n")
+        if not line:
+            event, self._event = self._event, ""
+            if not self._data:
+                return None
+            payload = "\n".join(self._data)
+            self._data.clear()
+            try:
+                data = json.loads(payload)
+            except ValueError as err:
+                raise HubError("Invalid JSON in hub event stream") from err
+            if not isinstance(data, dict):
+                raise HubError("Hub event data must be a JSON object")
+            return event or "message", data
+
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            self._event = value
+        elif field == "data":
+            self._data.append(value)
+        return None
+
+
+def iter_sse_events(lines: Iterable[str | bytes]) -> Iterator[SSEEvent]:
+    """Parse blank-line-delimited SSE frames without Home Assistant or a network."""
+    parser = _SSEParser()
+    for line in lines:
+        if (event := parser.feed(line)) is not None:
+            yield event
+
+
+async def _json_object(response: ClientResponse) -> dict[str, Any]:
+    try:
+        data = await response.json()
+    except ValueError as err:
+        raise HubClientError("Invalid JSON in hub response") from err
+    if not isinstance(data, dict):
+        raise HubClientError("Hub response must be a JSON object")
+    return data
+
+
+class HubClient:
+    """Use Home Assistant's shared HTTP session without owning its lifetime."""
+
+    def __init__(
+        self,
+        session: ClientSession,
+        hub_url: str = DEFAULT_HUB_URL,
+        api_token: str = "",
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        self._session = session
+        self._hub_url = hub_url.rstrip("/")
+        self._headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
+        self._timeout = ClientTimeout(total=request_timeout)
+
+    @asynccontextmanager
+    async def _request(
+        self, method: str, path: str, **kwargs: Any
+    ) -> AsyncIterator[ClientResponse]:
+        headers = self._headers | kwargs.pop("headers", {})
+        try:
+            async with self._session.request(
+                method,
+                self._hub_url + path,
+                headers=headers,
+                timeout=self._timeout,
+                allow_redirects=False,
+                raise_for_status=False,
+                **kwargs,
+            ) as response:
+                if response.status in (401, 403):
+                    raise HubAuthError(f"{method} {path} returned HTTP {response.status}")
+                if not 200 <= response.status < 300:
+                    raise HubClientError(f"{method} {path} returned HTTP {response.status}")
+                yield response
+        except (ClientError, TimeoutError) as err:
+            raise HubClientError(f"{method} {path} failed: {type(err).__name__}") from err
+
+    async def health(self) -> dict[str, Any]:
+        """Fetch the hub status and its view of Assist configuration."""
+        async with self._request("GET", "/api/v1/health") as response:
+            health = await _json_object(response)
+        if health.get("status") != "ok":
+            raise HubClientError("Hub health endpoint did not report status 'ok'")
+        return health
+
+    async def verify_auth(self) -> None:
+        """Validate the bearer token against a protected read-only endpoint."""
+        async with self._request("GET", "/api/v1/nodes"):
+            return
+
+
+    async def stream_turn(self, payload: dict[str, Any]) -> AsyncIterator[SSEEvent]:
+        """Dispatch a turn and yield hub events as they arrive."""
+        async with self._request(
+            "POST", "/api/v1/turn/stream", json=payload, headers={"Accept": "text/event-stream"}
+        ) as response:
+            if response.content_type != "text/event-stream":
+                raise HubError("Hub turn response is not an event stream")
+            parser = _SSEParser()
+            async for line in response.content:
+                if (event := parser.feed(line)) is not None:
+                    yield event
+
+    async def transcribe(self, pcm_bytes: bytes, language: str) -> str:
+        """Pass 16 kHz mono PCM16 or WAV through to the hub."""
+        async with self._request(
+            "POST",
+            "/api/v1/stt",
+            params={"language": language},
+            data=pcm_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        ) as response:
+            data = await _json_object(response)
+        if not isinstance(text := data.get("text"), str):
+            raise HubError("Hub STT response is missing transcription text")
+        return text
+
+    async def synthesize(self, text: str, pace: str = DEFAULT_PACE) -> tuple[bytes, bool]:
+        """Return WAV audio and whether it was served from the hub placeholder cache."""
+        async with self._request(
+            "POST", "/api/v1/tts", json={"text": text, "pace": pace}
+        ) as response:
+            if response.content_type != "audio/wav":
+                raise HubError("Hub TTS response is not WAV audio")
+            return await response.read(), response.headers.get("X-Placeholder-Cache") == "hit"

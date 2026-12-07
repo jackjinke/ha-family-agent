@@ -1,0 +1,404 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	_ "time/tzdata" // Keep IANA zones available in the add-on without a system zoneinfo database.
+
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"gopkg.in/yaml.v3"
+)
+
+// LoadBundle loads the four household YAML files in configDir.
+func LoadBundle(configDir string) (*Bundle, error) {
+	return LoadFromFiles(
+		filepath.Join(configDir, "hub.yaml"),
+		filepath.Join(configDir, "nodes.yaml"),
+		filepath.Join(configDir, "members.yaml"),
+		filepath.Join(configDir, "ha-policy.yaml"),
+	)
+}
+
+// LoadFromFiles returns no bundle unless every file decodes and validates successfully.
+func LoadFromFiles(hubPath, nodesPath, membersPath, policyPath string) (*Bundle, error) {
+	bundle := &Bundle{
+		Hub: HubConfig{
+			Household: HouseholdConfig{Timezone: "UTC"},
+			Storage: StorageConfig{
+				SQLitePath: "/data/family_agent.db", PlaceholderCacheDir: "/data/placeholders",
+			},
+			LLM:    LLMConfig{Adapter: "responses", MaxToolRounds: 4, TimeoutSeconds: 25},
+			Speech: SpeechConfig{Adapter: "mimo", Placeholder: PlaceholderConfig{GraceMS: 400}},
+			Memory: MemoryConfig{
+				TokenBudgets:         TokenBudgetsConfig{Room: 600, Household: 800, Member: 600, Session: 1200},
+				SessionWindowMinutes: 10,
+				CurationQueueSize:    64,
+			},
+			HomeAssistant: HomeAssistantConfig{Mode: "supervisor"},
+		},
+		Members: MembersConfig{
+			UnenrolledPolicy: UnenrolledPolicyConfig{
+				AllowWake:           true,
+				AllowedMemoryScopes: []domain.MemoryScope{domain.ScopeRoom, domain.ScopeHousehold, domain.ScopeSession},
+				SpeechPace:          "normal", VADSilenceMS: 950, MaxFollowUpTurns: 4,
+			},
+		},
+		HAPolicy: HAPolicyConfig{Version: 1, RejectWildcards: true, RejectRawAreaOrDeviceTargets: true},
+	}
+	if err := decodeYAML(hubPath, &bundle.Hub); err != nil {
+		return nil, err
+	}
+	if bundle.Hub.Speech.STTModel == "" {
+		bundle.Hub.Speech.STTModel = "mimo-v2.5-asr"
+	}
+	if bundle.Hub.Speech.TTSModel == "" {
+		bundle.Hub.Speech.TTSModel = "mimo-v2.5-tts"
+	}
+	if err := bundle.Hub.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", hubPath, err)
+	}
+
+	var nodes nodesYAML
+	if err := decodeYAML(nodesPath, &nodes); err != nil {
+		return nil, err
+	}
+	var err error
+	bundle.Nodes, err = nodes.toConfig()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", nodesPath, err)
+	}
+
+	if err := decodeYAML(membersPath, &bundle.Members); err != nil {
+		return nil, err
+	}
+	if err := bundle.Members.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", membersPath, err)
+	}
+
+	if err := decodeYAML(policyPath, &bundle.HAPolicy); err != nil {
+		return nil, err
+	}
+	if err := bundle.HAPolicy.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", policyPath, err)
+	}
+	for _, denied := range [...]string{"lock", "cover", "camera", "alarm_control_panel", "hassio", "update"} {
+		if !slices.Contains(bundle.HAPolicy.DeniedDomains, denied) {
+			bundle.HAPolicy.DeniedDomains = append(bundle.HAPolicy.DeniedDomains, denied)
+		}
+	}
+	return bundle, nil
+}
+
+func decodeYAML[T any](path string, dst *T) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	decoder := yaml.NewDecoder(file)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&dst); err != nil {
+		return fmt.Errorf("%s: decode YAML: %w", path, err)
+	}
+	if dst == nil {
+		return fmt.Errorf("%s: expected a YAML configuration mapping, got null", path)
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("%s: decode YAML: %w", path, err)
+		}
+		return fmt.Errorf("%s: expected exactly one YAML document", path)
+	}
+	return nil
+}
+
+// LoadSupervisorOptions treats an absent options file as having no overrides.
+func LoadSupervisorOptions(path string) (*SupervisorOptions, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &SupervisorOptions{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	var options *SupervisorOptions
+	if err := decoder.Decode(&options); err != nil {
+		return nil, fmt.Errorf("%s: decode Supervisor options: %w", path, err)
+	}
+	if options == nil {
+		return nil, fmt.Errorf("%s: expected a Supervisor options object, got null", path)
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("%s: decode Supervisor options: %w", path, err)
+		}
+		return nil, fmt.Errorf("%s: expected exactly one Supervisor options object", path)
+	}
+	return options, nil
+}
+
+// ResolveEnvSecret prefers a nonempty environment value over the fallback.
+func ResolveEnvSecret(envName, fallback string) string {
+	if value := os.Getenv(envName); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func (c HubConfig) validate() error {
+	zone := c.Household.Timezone
+	if zone == "" || zone == "Local" {
+		return fmt.Errorf("household.timezone %q must be an IANA timezone", zone)
+	}
+	if _, err := time.LoadLocation(zone); err != nil {
+		return fmt.Errorf("household.timezone %q must be an IANA timezone: %w", zone, err)
+	}
+	return nonNegative(
+		numericField{"llm.max_tool_rounds", c.LLM.MaxToolRounds},
+		numericField{"llm.timeout_seconds", c.LLM.TimeoutSeconds},
+		numericField{"speech.placeholder.grace_ms", c.Speech.Placeholder.GraceMS},
+		numericField{"memory.session_window_minutes", c.Memory.SessionWindowMinutes},
+		numericField{"memory.curation_queue_size", c.Memory.CurationQueueSize},
+		numericField{"memory.token_budgets.room", c.Memory.TokenBudgets.Room},
+		numericField{"memory.token_budgets.household", c.Memory.TokenBudgets.Household},
+		numericField{"memory.token_budgets.member", c.Memory.TokenBudgets.Member},
+		numericField{"memory.token_budgets.session", c.Memory.TokenBudgets.Session},
+	)
+}
+
+// Pointer fields distinguish omitted group timings from explicitly configured zeroes.
+type acousticGroupYAML struct {
+	GroupID          string `yaml:"group_id"`
+	ElectionWindowMS *int   `yaml:"election_window_ms"`
+	CooldownMS       *int   `yaml:"cooldown_ms"`
+	LeaseTTLSeconds  *int   `yaml:"lease_ttl_seconds"`
+}
+
+type nodesYAML struct {
+	AcousticGroups []acousticGroupYAML `yaml:"acoustic_groups"`
+	Nodes          []NodeConfig        `yaml:"nodes"`
+}
+
+func (c nodesYAML) toConfig() (NodesConfig, error) {
+	out := NodesConfig{Nodes: c.Nodes}
+	if c.AcousticGroups != nil {
+		out.AcousticGroups = make([]AcousticGroupConfig, len(c.AcousticGroups))
+	}
+	groups := make(map[string]struct{}, len(c.AcousticGroups))
+	for i, raw := range c.AcousticGroups {
+		group := AcousticGroupConfig{
+			GroupID:          raw.GroupID,
+			ElectionWindowMS: valueOr(raw.ElectionWindowMS, 150),
+			CooldownMS:       valueOr(raw.CooldownMS, 500),
+			LeaseTTLSeconds:  valueOr(raw.LeaseTTLSeconds, 30),
+		}
+		if err := addID(groups, "group_id", group.GroupID); err != nil {
+			return NodesConfig{}, fmt.Errorf("acoustic_groups[%d]: %w", i, err)
+		}
+		if group.ElectionWindowMS < 50 || group.ElectionWindowMS > 300 {
+			return NodesConfig{}, fmt.Errorf("acoustic group %q: election_window_ms must be between 50 and 300, got %d", group.GroupID, group.ElectionWindowMS)
+		}
+		if err := nonNegative(numericField{"cooldown_ms", group.CooldownMS}, numericField{"lease_ttl_seconds", group.LeaseTTLSeconds}); err != nil {
+			return NodesConfig{}, fmt.Errorf("acoustic group %q: %w", group.GroupID, err)
+		}
+		out.AcousticGroups[i] = group
+	}
+
+	nodes := make(map[string]struct{}, len(out.Nodes))
+	for i := range out.Nodes {
+		node := &out.Nodes[i]
+		if err := addID(nodes, "node_id", node.NodeID); err != nil {
+			return NodesConfig{}, fmt.Errorf("nodes[%d]: %w", i, err)
+		}
+		if _, ok := groups[node.AcousticGroupID]; !ok {
+			return NodesConfig{}, fmt.Errorf("node %q: acoustic_group_id %q does not reference an acoustic group", node.NodeID, node.AcousticGroupID)
+		}
+		if node.DefaultSpeechPace == "" {
+			node.DefaultSpeechPace = "normal"
+		}
+		if err := node.validate(); err != nil {
+			return NodesConfig{}, fmt.Errorf("node %q: %w", node.NodeID, err)
+		}
+	}
+	return out, nil
+}
+
+func (n NodeConfig) validate() error {
+	if !validPrivacy(n.PrivacyLevel) {
+		return fmt.Errorf("invalid privacy_level %q", n.PrivacyLevel)
+	}
+	if !validSpeechPace(n.DefaultSpeechPace) {
+		return fmt.Errorf("invalid default_speech_pace %q", n.DefaultSpeechPace)
+	}
+	if err := nonNegative(numericField{"default_vad_silence_ms", n.DefaultVADSilenceMS}); err != nil {
+		return err
+	}
+	if n.QuietHours.VolumePct < 0 || n.QuietHours.VolumePct > 100 {
+		return fmt.Errorf("quiet_hours.volume_pct must be between 0 and 100, got %d", n.QuietHours.VolumePct)
+	}
+	if n.QuietHours.Start == "" && n.QuietHours.End == "" {
+		return nil
+	}
+	for _, clock := range [...]struct{ name, value string }{
+		{"start", n.QuietHours.Start}, {"end", n.QuietHours.End},
+	} {
+		if _, err := time.Parse("15:04", clock.value); err != nil || len(clock.value) != len("15:04") {
+			return fmt.Errorf("quiet_hours.%s must use HH:MM, got %q", clock.name, clock.value)
+		}
+	}
+	return nil
+}
+
+func (c MembersConfig) validate() error {
+	unenrolled := c.UnenrolledPolicy
+	if !unenrolled.AllowWake || unenrolled.AllowPrivateMemory || unenrolled.AllowMemoryWrites {
+		return errors.New("unenrolled_policy must allow wake and prohibit private memory and memory writes")
+	}
+	for _, scope := range unenrolled.AllowedMemoryScopes {
+		switch scope {
+		case domain.ScopeRoom, domain.ScopeHousehold, domain.ScopeSession:
+		case domain.ScopeMember:
+			return errors.New("unenrolled_policy.allowed_memory_scopes must not grant member memory")
+		default:
+			return fmt.Errorf("unenrolled_policy.allowed_memory_scopes: invalid memory scope %q", scope)
+		}
+	}
+	if err := validatePacing(unenrolled.SpeechPace, unenrolled.VADSilenceMS, unenrolled.MaxFollowUpTurns); err != nil {
+		return fmt.Errorf("unenrolled_policy: %w", err)
+	}
+	for role, defaults := range c.RoleDefaults {
+		if !validRole(role) {
+			return fmt.Errorf("role_defaults: invalid role %q", role)
+		}
+		if err := validatePacing(defaults.SpeechPace, defaults.VADSilenceMS, defaults.MaxFollowUpTurns); err != nil {
+			return fmt.Errorf("role_defaults[%q]: %w", role, err)
+		}
+	}
+	members := make(map[string]struct{}, len(c.Members))
+	haUsers := make(map[string]struct{}, len(c.Members))
+	for i, member := range c.Members {
+		if err := addID(members, "member_id", member.MemberID); err != nil {
+			return fmt.Errorf("members[%d]: %w", i, err)
+		}
+		if member.HAUserID != "" {
+			if _, seen := haUsers[member.HAUserID]; seen {
+				return fmt.Errorf("members[%d]: duplicate ha_user_id %q", i, member.HAUserID)
+			}
+			haUsers[member.HAUserID] = struct{}{}
+		}
+		if !validRole(member.Role) || member.Role == domain.RoleUnenrolled {
+			return fmt.Errorf("member %q: invalid enrolled role %q", member.MemberID, member.Role)
+		}
+	}
+	return nil
+}
+
+func (c HAPolicyConfig) validate() error {
+	if c.Version != 1 {
+		return fmt.Errorf("unsupported policy version %d; expected 1", c.Version)
+	}
+	for name, rule := range c.DomainRules {
+		for param, bounds := range rule.ParamBounds {
+			if math.IsNaN(bounds.Min) || math.IsNaN(bounds.Max) || math.IsInf(bounds.Min, 0) || math.IsInf(bounds.Max, 0) || bounds.Min < 0 || bounds.Max < bounds.Min {
+				return fmt.Errorf("domain_rules[%q].param_bounds[%q]: expected finite bounds with 0 <= min <= max", name, param)
+			}
+		}
+	}
+	for name, script := range c.ApprovedScripts {
+		for _, role := range script.AllowedRoles {
+			if !validRole(role) {
+				return fmt.Errorf("approved_scripts[%q].allowed_roles: invalid role %q", name, role)
+			}
+		}
+	}
+	for role, override := range c.RoleOverrides {
+		if !validRole(role) {
+			return fmt.Errorf("role_overrides: invalid role %q", role)
+		}
+		if override.Scope != "" && override.Scope != "current_room_only" {
+			return fmt.Errorf("role_overrides[%q]: invalid scope %q", role, override.Scope)
+		}
+		for _, privacy := range override.AllowedRoomPrivacy {
+			if !validPrivacy(privacy) {
+				return fmt.Errorf("role_overrides[%q].allowed_room_privacy: invalid privacy level %q", role, privacy)
+			}
+		}
+	}
+	return nil
+}
+
+func addID(seen map[string]struct{}, field, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	if _, ok := seen[id]; ok {
+		return fmt.Errorf("duplicate %s %q", field, id)
+	}
+	seen[id] = struct{}{}
+	return nil
+}
+
+func valueOr(value *int, fallback int) int {
+	if value == nil {
+		return fallback
+	}
+	return *value
+}
+
+type numericField struct {
+	name  string
+	value int
+}
+
+func nonNegative(fields ...numericField) error {
+	for _, field := range fields {
+		if field.value < 0 {
+			return fmt.Errorf("%s must be non-negative, got %d", field.name, field.value)
+		}
+	}
+	return nil
+}
+
+func validatePacing(pace string, vadMS, followUpTurns int) error {
+	if pace != "" && !validSpeechPace(pace) {
+		return fmt.Errorf("invalid speech_pace %q", pace)
+	}
+	return nonNegative(numericField{"vad_silence_ms", vadMS}, numericField{"max_follow_up_turns", followUpTurns})
+}
+
+func validSpeechPace(pace string) bool {
+	return pace == "normal" || pace == "clear_slow"
+}
+
+func validRole(role domain.Role) bool {
+	switch role {
+	case domain.RoleAdult, domain.RoleSenior, domain.RoleChild, domain.RoleUnenrolled:
+		return true
+	default:
+		return false
+	}
+}
+
+func validPrivacy(privacy domain.PrivacyLevel) bool {
+	switch privacy {
+	case domain.PrivacyPublic, domain.PrivacyPrivate, domain.PrivacyChild:
+		return true
+	default:
+		return false
+	}
+}

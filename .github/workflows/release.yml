@@ -1,0 +1,90 @@
+name: Release add-on images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install hygiene and test dependencies
+        run: python3 -m pip install --no-cache-dir pytest aiohttp pyyaml
+      - name: Verify add-on release version
+        id: version
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          import yaml
+
+          config = yaml.safe_load(Path("family_agent/config.yaml").read_text(encoding="utf-8"))
+          version = config["version"]
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("family_agent/config.yaml version must be X.Y.Z")
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"Release tag must match family_agent/config.yaml version: v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+          PY
+      - name: Run public hygiene and packaging checks
+        run: ./scripts/check-public-hygiene.sh
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: family_agent/go.mod
+          cache-dependency-path: family_agent/go.sum
+      - name: Vet and test Go hub
+        working-directory: family_agent
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Run HACS integration tests
+        run: pytest -v custom_components/ha_family_agent/tests/
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push add-on image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./family_agent
+          file: ./family_agent/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ghcr.io/jackjinke/ha-family-agent-${{ matrix.arch }}:${{ needs.verify.outputs.version }}
+            ghcr.io/jackjinke/ha-family-agent-${{ matrix.arch }}:latest

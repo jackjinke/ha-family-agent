@@ -36,9 +36,24 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: family_agent/go.mod
-      - name: Vet and test Go hub
+      - name: Vet, test, and cross-compile Go hub
         if: steps.check.outputs.exists == 'true'
         working-directory: family_agent
         run: |
           go vet ./...
           go test -race ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/family-agent-amd64 ./cmd/family-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/family-agent-arm64 ./cmd/family-agent
+
+  hacs-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight test dependencies
+        run: python3 -m pip install --no-cache-dir pytest aiohttp pyyaml
+      - name: Run isolated HACS integration tests
+        run: pytest -v custom_components/ha_family_agent/tests/

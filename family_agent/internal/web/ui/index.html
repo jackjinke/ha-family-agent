@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:,">
+  <title>HA Family Agent</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page: #f4f7f9;
+      --surface: #fff;
+      --text: #182b37;
+      --secondary: #4a606d;
+      --line: #d2dee4;
+      --field-line: #8299a7;
+      --header: #14354a;
+      --header-text: #f4faff;
+      --accent: #075a81;
+      --on-accent: #fff;
+      --focus: #076e9b;
+      --selection: #cfebf7;
+      --ok-fill: #e6f5ed;
+      --ok-text: #1a533d;
+      --ok-line: #9bbfac;
+      --alert-fill: #fff2dd;
+      --alert-text: #713903;
+      --alert-line: #d7ab73;
+      --error: #922a28;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #111c24;
+        --surface: #192833;
+        --text: #eaf3f8;
+        --secondary: #b6c8d3;
+        --line: #3c505e;
+        --field-line: #718c9c;
+        --header: #16374c;
+        --header-text: #f4faff;
+        --accent: #9cdbf6;
+        --on-accent: #122b3a;
+        --focus: #9cdbf6;
+        --selection: #305c74;
+        --ok-fill: #1b3831;
+        --ok-text: #b0e4cc;
+        --ok-line: #547f70;
+        --alert-fill: #3b2e20;
+        --alert-text: #ffda9d;
+        --alert-line: #947553;
+        --error: #ffb4ab;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    ::selection { background: var(--selection); color: var(--text); }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--text);
+      font: 1rem/1.5 system-ui, sans-serif;
+      scrollbar-color: var(--field-line) var(--page);
+    }
+
+    .layout {
+      width: min(100%, 82rem);
+      margin-inline: auto;
+      padding-inline: clamp(1rem, 4vw, 3rem);
+    }
+
+    .masthead {
+      background: var(--header);
+      color: var(--header-text);
+      padding-block: clamp(1.25rem, 3vw, 2.5rem);
+    }
+
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(1.75rem, 4vw, 2.5rem); letter-spacing: -.025em; line-height: 1.15; }
+    h2 { font-size: clamp(1.25rem, 3vw, 1.55rem); letter-spacing: -.02em; line-height: 1.25; }
+    h3 { font-size: 1.05rem; line-height: 1.35; }
+    p, li { overflow-wrap: anywhere; }
+
+    main { padding-block: clamp(1rem, 3vw, 2rem) 3rem; }
+    .panel { padding-block: clamp(1.5rem, 4vw, 2.5rem); border-bottom: 1px solid var(--line); }
+    .panel-header { margin-bottom: 1rem; }
+    .panel-header p, .hint, .report { color: var(--secondary); font-size: .9rem; }
+    .panel-header p { margin-top: .35rem; }
+    .section-tools { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: flex-start; gap: .75rem; }
+
+    .safety {
+      border: 1px solid var(--line);
+      border-radius: .875rem;
+      background: var(--surface);
+      padding: clamp(1rem, 3vw, 1.5rem);
+    }
+
+    .safety[data-state="healthy"] { background: var(--ok-fill); color: var(--ok-text); border-color: var(--ok-line); }
+    .safety[data-state="warning"] { background: var(--alert-fill); color: var(--alert-text); border-color: var(--alert-line); }
+    #safety-state { margin-top: .35rem; font-weight: 600; }
+    #safety-alert ul { padding-inline-start: 1.25rem; margin: .75rem 0 0; }
+    #safety-alert li + li { margin-top: .35rem; }
+
+    .table-scroll {
+      min-width: 0;
+      overflow: auto;
+      border: 1px solid var(--line);
+      border-radius: .75rem;
+      background: var(--surface);
+    }
+
+    table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: start; font-size: .9rem; }
+    th, td { padding: .65rem .9rem; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+    th { background: var(--page); color: var(--secondary); font-weight: 650; }
+    td { overflow-wrap: anywhere; }
+    tbody tr:last-child td { border-bottom: 0; }
+    td.empty { color: var(--secondary); }
+    td.error, .report.error { color: var(--error); }
+    .number { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .record-id { font-family: ui-monospace, monospace; font-size: .86em; }
+    #nodes-table { min-width: 43rem; }
+    #members-table { min-width: 39rem; }
+    #memory-table { min-width: 29rem; }
+    #schedules-table { min-width: 28rem; }
+    #turn-table { min-width: 43rem; }
+    #tool-table { min-width: 34rem; }
+    #memory-table td:first-child { width: 46%; white-space: pre-wrap; }
+    .audit-tables .table-scroll { max-height: 23rem; }
+    .audit-tables th { position: sticky; top: 0; z-index: 1; }
+
+    .subsection { min-width: 0; }
+    .subsection h3 { margin-bottom: .65rem; }
+    .subsection + .subsection { margin-top: 1.5rem; }
+    .activity-grid { display: grid; gap: 1.5rem; }
+    .activity-grid .subsection { margin-top: 0; }
+    .report { margin-block: 0 .85rem; }
+
+    .member-editor { margin-top: 1.25rem; }
+    .member-editor h3 { margin-bottom: .35rem; }
+    .member-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .8rem; margin-top: .9rem; }
+    .memory-filters, .form-actions { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem .9rem; }
+    .memory-filters { margin-bottom: .85rem; }
+    .form-actions { align-items: center; margin-top: .9rem; }
+    .form-actions .report { margin: 0; }
+    .field { display: grid; gap: .25rem; font-size: .875rem; font-weight: 600; }
+    .check-field { display: inline-flex; min-height: 2.5rem; align-items: center; gap: .5rem; font-size: .875rem; }
+    .check-field input { margin: 0; width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+
+    input:not([type="checkbox"]), select, button {
+      min-height: 2.5rem;
+      min-width: 0;
+      border: 1px solid var(--field-line);
+      border-radius: .4rem;
+      background: var(--surface);
+      color: var(--text);
+      font: 500 .9rem/1.35 system-ui, sans-serif;
+      padding: .45rem .65rem;
+    }
+
+    input { caret-color: var(--accent); }
+    input[readonly] { background: var(--page); }
+    button { cursor: pointer; font-weight: 650; }
+    button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+    button.primary:not(:disabled):hover { color: var(--on-accent); filter: brightness(.9); }
+    td button { min-height: 2rem; padding-block: .25rem; }
+    .badge { display: inline-block; padding: .1rem .45rem; border-radius: .35rem; background: var(--page); color: var(--secondary); white-space: nowrap; }
+    .badge.good { background: var(--ok-fill); color: var(--ok-text); }
+    .badge.warn { background: var(--alert-fill); color: var(--alert-text); }
+
+    @media (min-width: 64rem) {
+      .activity-grid { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead"><div class="layout"><h1>HA Family Agent</h1></div></header>
+  <main class="layout">
+    <noscript><p class="report error">Enable JavaScript to load the dashboard.</p></noscript>
+    <section class="safety" id="safety" aria-labelledby="safety-title">
+      <h2 id="safety-title">Safety &amp; Pipeline Health</h2>
+      <p id="safety-state" role="status">Checking Assist pipeline safety…</p>
+      <div id="safety-alert" role="alert"><ul id="safety-warnings" hidden></ul></div>
+    </section>
+
+    <section class="panel" aria-labelledby="nodes-title">
+      <header class="panel-header"><h2 id="nodes-title">Nodes &amp; Acoustic Groups</h2></header>
+      <div class="table-scroll" role="region" aria-labelledby="nodes-title" tabindex="0">
+        <table id="nodes-table" aria-labelledby="nodes-title">
+          <thead><tr><th scope="col">Node</th><th scope="col">Room</th><th scope="col">Acoustic group</th><th scope="col">Privacy</th><th scope="col">Quiet hours</th><th scope="col">Assist entity</th></tr></thead>
+          <tbody id="node-rows"><tr><td class="empty" colspan="6">Loading nodes…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="members-title">
+      <header class="panel-header"><h2 id="members-title">Household Members</h2></header>
+      <div class="table-scroll" role="region" aria-labelledby="members-title" tabindex="0">
+        <table id="members-table" aria-labelledby="members-title">
+          <thead><tr><th scope="col">Member ID</th><th scope="col">Display name</th><th scope="col">Role</th><th scope="col">HA user ID</th><th scope="col">Speech pace</th><th scope="col">Action</th></tr></thead>
+          <tbody id="member-rows"><tr><td class="empty" colspan="6">Loading members…</td></tr></tbody>
+        </table>
+      </div>
+      <form id="member-form" class="member-editor" method="post" action="./api/v1/members" aria-labelledby="member-form-title">
+        <h3 id="member-form-title">Add a member</h3>
+        <p class="hint">To update an active member, choose Edit in their row.</p>
+        <div class="member-fields">
+          <label class="field">Member ID<input name="member_id" required></label>
+          <label class="field">Display name<input name="display_name" required></label>
+          <label class="field">Role<select name="role" required>
+            <option value="adult">Adult</option><option value="senior">Senior</option><option value="child">Child</option>
+          </select></label>
+          <label class="field">HA user ID (optional)<input name="ha_user_id"></label>
+          <label class="field">Speech pace<select name="speech_pace">
+            <option value="">Use role default</option><option value="normal">Normal</option><option value="clear_slow">Clear and slow</option>
+          </select></label>
+        </div>
+        <div class="form-actions">
+          <button class="primary" id="member-save" type="submit" disabled>Save member</button>
+          <button id="member-cancel" type="button" hidden>Cancel edit</button>
+          <p class="report" id="member-result" role="status"></p>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="activity-title">
+      <header class="panel-header"><h2 id="activity-title">Memories &amp; Schedules</h2></header>
+      <div class="activity-grid">
+        <div class="subsection">
+          <h3 id="memory-title">Active memories</h3>
+          <form class="memory-filters" id="memory-filters" aria-label="Memory filters">
+            <label class="field">Scope<select name="scope">
+              <option value="household">Household</option><option value="room">Room</option><option value="member">Member</option>
+            </select></label>
+            <label class="field" id="owner-field" hidden><span id="owner-label">Owner ID</span><input name="owner_id" required disabled></label>
+            <label class="check-field"><input type="checkbox" name="include_private" autocomplete="off">Include private memories</label>
+            <button type="submit">Apply filters</button>
+          </form>
+          <div class="table-scroll" role="region" aria-labelledby="memory-title" tabindex="0">
+            <table id="memory-table" aria-labelledby="memory-title">
+              <thead><tr><th scope="col">Memory</th><th scope="col">Owner</th><th scope="col">Sensitivity</th><th scope="col">Updated</th></tr></thead>
+              <tbody id="memory-rows"><tr><td class="empty" colspan="4">Loading memories…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="subsection">
+          <h3 id="schedules-title">Active schedules</h3>
+          <div class="table-scroll" role="region" aria-labelledby="schedules-title" tabindex="0">
+            <table id="schedules-table" aria-labelledby="schedules-title">
+              <thead><tr><th scope="col">Schedule</th><th scope="col">Trigger</th><th scope="col">Target</th><th scope="col">Next run</th></tr></thead>
+              <tbody id="schedule-rows"><tr><td class="empty" colspan="4">Loading schedules…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="audit-title">
+      <header class="panel-header section-tools">
+        <div>
+          <h2 id="audit-title">Turn &amp; Guard Audit Log</h2>
+          <p>Shows up to 50 recent entries in each log. Refreshes every 5 seconds while this tab is visible.</p>
+        </div>
+        <button id="audit-refresh" type="button">Refresh audit</button>
+      </header>
+      <p class="report" id="audit-state">Loading audit logs…</p>
+      <div class="audit-tables">
+        <div class="subsection">
+          <h3 id="turn-title">Turn audit</h3>
+          <div class="table-scroll" role="region" aria-labelledby="turn-title" tabindex="0">
+            <table id="turn-table" aria-labelledby="turn-title">
+              <thead><tr><th scope="col">Time</th><th scope="col">Turn ID</th><th scope="col">Node</th><th scope="col"><abbr title="Time to first audio">TTFA</abbr> (ms)</th><th scope="col">Total (ms)</th><th scope="col">Generation</th><th scope="col">Playback</th></tr></thead>
+              <tbody id="turn-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="subsection">
+          <h3 id="tool-title">Guard decisions</h3>
+          <div class="table-scroll" role="region" aria-labelledby="tool-title" tabindex="0">
+            <table id="tool-table" aria-labelledby="tool-title">
+              <thead><tr><th scope="col">Time</th><th scope="col">Tool</th><th scope="col">Decision</th><th scope="col">Rule ID</th><th scope="col">Turn ID</th></tr></thead>
+              <tbody id="tool-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script>
+    'use strict';
+
+    const byID = id => document.getElementById(id);
+    const memberForm = byID('member-form');
+    const memberFields = memberForm.elements;
+    const memberSave = byID('member-save');
+    const memberCancel = byID('member-cancel');
+    const memoryForm = byID('memory-filters');
+    const memoryFields = memoryForm.elements;
+    const auditRefresh = byID('audit-refresh');
+    const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
+    const timeFormat = new Intl.DateTimeFormat(undefined, {timeStyle: 'medium'});
+    const numberFormat = new Intl.NumberFormat();
+    const membersByID = new Map();
+    const paceLabels = {normal: 'Normal', clear_slow: 'Clear and slow'};
+
+    function element(tag, value, className) {
+      const node = document.createElement(tag);
+      node.textContent = value;
+      if (className) node.className = className;
+      return node;
+    }
+
+    const recordID = value => value ? element('span', value, 'record-id') : null;
+    const label = value => value && value.replaceAll('_', ' ').replace(/^./, first => first.toUpperCase());
+    const metric = value => value == null ? null : element('span', numberFormat.format(value), 'number');
+
+    function dateCell(value) {
+      if (!value) return null;
+      const node = element('time', dateFormat.format(new Date(value)), 'number');
+      node.dateTime = value;
+      return node;
+    }
+
+    function badge(value) {
+      if (!value) return null;
+      const tone = ['allowed', 'succeeded', 'confirmed_completed'].includes(value) ? ' good'
+        : ['denied', 'failed', 'cancelled', 'private'].includes(value) ? ' warn' : '';
+      return element('span', label(value), 'badge' + tone);
+    }
+
+    function notice(id, columns, message, isError = false) {
+      const row = document.createElement('tr');
+      const cell = element('td', message, isError ? 'error' : 'empty');
+      cell.colSpan = columns;
+      row.append(cell);
+      byID(id).replaceChildren(row);
+    }
+
+    function renderRows(id, records, columns, empty, cells) {
+      if (!records.length) {
+        notice(id, columns, empty);
+        return;
+      }
+      const rows = document.createDocumentFragment();
+      for (const record of records) {
+        const row = document.createElement('tr');
+        for (const value of cells(record)) {
+          const cell = document.createElement('td');
+          if (value instanceof Node) cell.append(value);
+          else cell.textContent = value == null || value === '' ? '—' : value;
+          row.append(cell);
+        }
+        rows.append(row);
+      }
+      byID(id).replaceChildren(rows);
+    }
+
+    function report(id, message, isError = false) {
+      const node = byID(id);
+      node.textContent = message;
+      node.classList.toggle('error', isError);
+    }
+
+    async function request(path, options) {
+      const response = await fetch(path, {cache: 'no-store', ...options});
+      if (!response.ok) {
+        const message = response.headers.get('Content-Type')?.startsWith('application/json')
+          ? (await response.json()).error : null;
+        throw new Error(message || `HTTP ${response.status}`);
+      }
+      return response;
+    }
+
+    async function readJSON(path, options) {
+      const response = await request(path, options);
+      return response.json();
+    }
+
+    async function loadHealth() {
+      const panel = byID('safety');
+      const state = byID('safety-state');
+      const list = byID('safety-warnings');
+      try {
+        const {pipeline_safety: safety} = await readJSON('./api/v1/health');
+        const warnings = new Set(safety.warnings);
+        for (const entity of safety.exposed_denied_entities ?? []) {
+          warnings.add(`Assist exposes denied entity "${entity}"`);
+        }
+        list.replaceChildren(...Array.from(warnings, warning => element('li', warning)));
+        list.hidden = warnings.size === 0;
+        panel.dataset.state = safety.healthy && !warnings.size ? 'healthy' : 'warning';
+        state.textContent = safety.healthy ? 'Assist pipeline configuration is healthy.' : 'Assist pipeline safety needs attention.';
+      } catch (error) {
+        panel.dataset.state = 'warning';
+        state.textContent = `Pipeline safety could not be verified (${error.message}). Reload this page to try again.`;
+      }
+    }
+
+    function quietHours(quiet) {
+      return quiet.Start && quiet.End ? `${quiet.Start}–${quiet.End} · ${quiet.VolumePct}% volume` : 'Off';
+    }
+
+    async function loadNodes() {
+      try {
+        const nodes = await readJSON('./api/v1/nodes');
+        renderRows('node-rows', nodes, 6, 'No nodes configured.', node => [
+          recordID(node.NodeID), recordID(node.RoomID), recordID(node.AcousticGroupID),
+          badge(node.PrivacyLevel), quietHours(node.QuietHours), recordID(node.AssistEntityID)
+        ]);
+      } catch (error) {
+        notice('node-rows', 6, `Could not load nodes (${error.message}). Reload this page to try again.`, true);
+      }
+    }
+
+    function editMember(member) {
+      memberFields.member_id.value = member.MemberID;
+      memberFields.member_id.readOnly = true;
+      memberFields.display_name.value = member.DisplayName;
+      memberFields.role.value = member.Role;
+      memberFields.ha_user_id.value = member.HAUserID;
+      memberFields.speech_pace.value = member.SpeechPace;
+      byID('member-form-title').textContent = 'Edit member';
+      memberCancel.hidden = false;
+      report('member-result', '');
+      memberFields.display_name.focus();
+    }
+
+    function resetMemberForm() {
+      memberForm.reset();
+      memberFields.member_id.readOnly = false;
+      memberCancel.hidden = true;
+      byID('member-form-title').textContent = 'Add a member';
+    }
+
+    function editButton(member) {
+      const button = element('button', 'Edit');
+      button.type = 'button';
+      button.setAttribute('aria-label', `Edit ${member.DisplayName || member.MemberID}`);
+      button.addEventListener('click', () => {
+        if (!memberSave.disabled) editMember(member);
+      });
+      return button;
+    }
+
+    async function loadMembers() {
+      try {
+        const members = await readJSON('./api/v1/members');
+        membersByID.clear();
+        for (const member of members) membersByID.set(member.MemberID, member);
+        renderRows('member-rows', members.filter(member => member.Active), 6, 'No active members.', member => [
+          recordID(member.MemberID), member.DisplayName, label(member.Role), recordID(member.HAUserID),
+          paceLabels[member.SpeechPace] ?? 'Role default', editButton(member)
+        ]);
+        memberSave.disabled = false;
+      } catch (error) {
+        notice('member-rows', 6, `Could not load members (${error.message}). Reload this page to try again.`, true);
+      }
+    }
+
+    memberCancel.addEventListener('click', () => {
+      resetMemberForm();
+      report('member-result', '');
+      memberFields.member_id.focus();
+    });
+
+    memberForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (memberSave.disabled) return;
+      const memberID = memberFields.member_id.value.trim();
+      const displayName = memberFields.display_name.value.trim();
+      if (!memberID || !displayName) {
+        report('member-result', 'Enter a member ID and display name.', true);
+        (memberID ? memberFields.display_name : memberFields.member_id).focus();
+        return;
+      }
+      const existing = membersByID.get(memberID);
+      if (existing?.Active && !memberFields.member_id.readOnly) {
+        report('member-result', 'This member ID is already active. Choose Edit in their row to update it.', true);
+        return;
+      }
+      memberSave.disabled = true;
+      memberCancel.disabled = true;
+      report('member-result', 'Saving member…');
+      try {
+        await request('./api/v1/members', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            member_id: memberID,
+            display_name: displayName,
+            role: memberFields.role.value,
+            ha_user_id: memberFields.ha_user_id.value.trim(),
+            speech_pace: memberFields.speech_pace.value,
+            active: true,
+            room_presence_entity: existing?.RoomPresenceEntity ?? '',
+            fallback_notify_service: existing?.FallbackNotifyService ?? '',
+            vad_silence_ms: existing?.VADSilenceMS ?? 0
+          })
+        });
+      } catch (error) {
+        report('member-result', `Could not save member (${error.message}). Check the details and try again.`, true);
+        memberSave.disabled = false;
+        memberCancel.disabled = false;
+        return;
+      }
+      memberCancel.disabled = false;
+      resetMemberForm();
+      report('member-result', 'Member saved.');
+      await loadMembers();
+    });
+
+    let memoryRequest;
+    async function loadMemories() {
+      memoryRequest?.abort();
+      const scope = memoryFields.scope.value;
+      const owner = scope === 'household' ? 'household' : memoryFields.owner_id.value.trim();
+      if (!owner) {
+        notice('memory-rows', 4, scope === 'room' ? 'Enter a room ID to view its memories.' : 'Enter a member ID to view their memories.');
+        return;
+      }
+      memoryRequest = new AbortController();
+      const {signal} = memoryRequest;
+      const params = new URLSearchParams({
+        scope,
+        owner_id: owner,
+        include_private: String(memoryFields.include_private.checked)
+      });
+      // Clear earlier rows immediately when changing scope or hiding private memories.
+      notice('memory-rows', 4, 'Loading memories…');
+      try {
+        const memories = await readJSON(`./api/v1/memories?${params}`, {signal});
+        if (signal.aborted) return;
+        renderRows('memory-rows', memories, 4, 'No memories match these filters.', memory => [
+          memory.Content, recordID(memory.OwnerID), badge(memory.Sensitivity), dateCell(memory.UpdatedAt)
+        ]);
+      } catch (error) {
+        if (signal.aborted) return;
+        notice('memory-rows', 4, `Could not load memories (${error.message}). Apply filters again to retry.`, true);
+      }
+    }
+
+    memoryFields.scope.addEventListener('change', () => {
+      const scope = memoryFields.scope.value;
+      memoryFields.owner_id.value = '';
+      memoryFields.owner_id.disabled = scope === 'household';
+      byID('owner-label').textContent = scope === 'room' ? 'Room ID' : 'Member ID';
+      byID('owner-field').hidden = scope === 'household';
+      loadMemories();
+    });
+    memoryFields.include_private.addEventListener('change', loadMemories);
+    memoryForm.addEventListener('submit', event => {
+      event.preventDefault();
+      loadMemories();
+    });
+
+    function scheduleTrigger(schedule) {
+      if (schedule.EventRule) return `${schedule.EventRule.entity_id} → ${schedule.EventRule.to_state}`;
+      return schedule.CronExpr ? recordID(schedule.CronExpr) : label(schedule.Kind);
+    }
+
+    async function loadSchedules() {
+      try {
+        const schedules = await readJSON('./api/v1/schedules');
+        renderRows('schedule-rows', schedules.filter(schedule => schedule.Status === 'active'), 4, 'No active schedules.', schedule => [
+          schedule.Title, scheduleTrigger(schedule),
+          schedule.Target.TargetID && schedule.Target.TargetID !== schedule.Target.Scope
+            ? `${label(schedule.Target.Scope)}: ${schedule.Target.TargetID}` : label(schedule.Target.Scope),
+          dateCell(schedule.NextRunAt)
+        ]);
+      } catch (error) {
+        notice('schedule-rows', 4, `Could not load schedules (${error.message}). Reload this page to try again.`, true);
+      }
+    }
+
+    let auditLoaded = false;
+    let auditLoading = false;
+    async function loadAudit() {
+      if (auditLoading) return;
+      auditLoading = true;
+      try {
+        const {turns, tools} = await readJSON('./api/v1/audit?limit=50');
+        renderRows('turn-rows', turns, 7, 'No turns recorded.', turn => [
+          dateCell(turn.CreatedAt), recordID(turn.TurnID), recordID(turn.NodeID),
+          metric(turn.GenerationStatus === 'in_progress' ? null : turn.TTFAMS),
+          metric(turn.GenerationStatus === 'in_progress' ? null : turn.TotalMS),
+          badge(turn.GenerationStatus), badge(turn.PlaybackStatus)
+        ]);
+        renderRows('tool-rows', tools, 5, 'No guard decisions recorded.', tool => [
+          dateCell(tool.CreatedAt), recordID(tool.ToolName), badge(tool.Allowed ? 'allowed' : 'denied'),
+          recordID(tool.RuleID), recordID(tool.TurnID)
+        ]);
+        auditLoaded = true;
+        report('audit-state', `Last refreshed at ${timeFormat.format(new Date())}.`);
+      } catch (error) {
+        const detail = auditLoaded ? ' Showing the most recent successful refresh.' : '';
+        report('audit-state', `Could not refresh audit logs (${error.message}).${detail}`, true);
+      } finally {
+        auditLoading = false;
+      }
+    }
+
+    auditRefresh.addEventListener('click', loadAudit);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadAudit(); });
+    setInterval(() => { if (!document.hidden) loadAudit(); }, 5000);
+
+    loadHealth();
+    loadNodes();
+    loadMembers();
+    loadMemories();
+    loadSchedules();
+    loadAudit();
+  </script>
+</body>
+</html>

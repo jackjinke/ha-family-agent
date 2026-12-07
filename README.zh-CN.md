@@ -6,7 +6,7 @@
 
 **HA Family Agent** 是一个面向 **Home Assistant** 的开源、轻量级 **Go** 家庭语音 AI 中心及配套硬件/唤醒词工具箱。它将分布在全屋多个房间的 ESP32-S3 语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
 
-> **项目当前状态**：Phase 0 基础架构与设计契约已完成（[`DESIGN.md`](./DESIGN.md)、[`GLOSSARY.md`](./GLOSSARY.md)、[`AGENTS.md`](./AGENTS.md) 与中性配置示例）。下一阶段将推进 Phase 1（Go Add-on 核心引擎 + HACS 流式 Bridge 集成）。
+> **项目当前状态**：**Phase 1（Go 核心中心 + HACS 极薄 Bridge 集成）**已完成实现并通过离线全链路测试（`go test -race ./...`、`pytest` 与 `CGO_ENABLED=0` 双架构交叉编译）。下一阶段推进 Phase 2（ESPHome 通用固件包、采集器、`wakeword/` 工具箱与 `direct_ws` 邻近唤醒）。
 
 ---
 
@@ -45,10 +45,9 @@ flowchart LR
 | **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、Phase 2 `proximity_wake`） | ESP32-S3（ESPHome） |
 | **唤醒词套件** | `wakeword/` | Recipe 驱动的多人群 TTS 合成、流式 INT8 `microWakeWord` 训练、仅验证集校准与 Fail-closed 物理 HIL 评测/压测平台 | 开发工作站（`uv` Python） |
 
-## 目标部署模型（Phase 1 发布预览：开源引擎 + 私有配置）
+## 部署模型（开源引擎 + 私有配置）
 
-> **说明**：Add-on 运行清单（`family_agent/config.yaml`）与 HACS 集成清单（`custom_components/ha_family_agent/manifest.json`）将在 **Phase 1** 落地。以下步骤展示 Phase 1 发布后的目标部署路径。
-
+HAOS Add-on 清单（`family_agent/config.yaml`、`Dockerfile`）与 HACS 集成（`custom_components/ha_family_agent/`）均已就绪。
 本仓库保持完全通用、不含任何私有家庭信息。部署到你自己的家时，只需提供声明式配置文件（通过 HAOS Add-on 的 `/data/options.json` 与专属 `addon_config:ro` 配置挂载目录，或在独立私有 `homelab` 仓库中锁定本仓发布版本 tag）：
 
 1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
@@ -70,10 +69,12 @@ flowchart LR
 
 ## 仓库自检
 
-在仓库根目录执行公共仓卫生与打包契约检查（需安装 `PyYAML`）：
+在仓库根目录执行完整 Phase 1 验证门槛：
 
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
+(cd family_agent && go vet ./... && go test -race ./...)
+uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
 ```
 
 ---

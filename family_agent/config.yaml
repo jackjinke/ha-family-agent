@@ -1,0 +1,30 @@
+name: "HA Family Agent"
+version: "0.1.0"
+slug: "ha_family_agent"
+description: "Lightweight Go multi-room household voice agent hub for Home Assistant"
+url: "https://github.com/jackjinke/ha-family-agent"
+image: "ghcr.io/jackjinke/ha-family-agent-{arch}"
+arch: ["amd64", "aarch64"]
+init: false
+startup: "application"
+boot: "auto"
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_icon: "mdi:account-voice"
+panel_title: "Family Agent"
+ports:
+  "8099/tcp": null
+map: ["addon_config:ro"]
+options:
+  config_dir: "/config"
+  log_level: "info"
+  api_token: ""
+  llm_api_key: ""
+  speech_api_key: ""
+schema:
+  config_dir: "str"
+  log_level: "str"
+  api_token: "password?"
+  llm_api_key: "password?"
+  speech_api_key: "password?"

@@ -23,7 +23,9 @@ speech:
   adapter: "mimo"
   base_url: "https://speech.example.invalid/v1"
   api_key_env: "FAMILY_AGENT_SPEECH_API_KEY"
-  tts_voice: "moli"
+  stt_model: "mimo-v2.5-asr"
+  tts_model: "mimo-v2.5-tts"
+  tts_voice: "mimo_default"
   placeholder:
     grace_ms: 400
     phrases:

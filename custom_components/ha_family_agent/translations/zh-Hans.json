@@ -1,0 +1,29 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接 HA Family Agent 中枢",
+        "description": "请输入 HA Family Agent 加载项或独立运行的中枢地址。",
+        "data": {
+          "hub_url": "中枢地址",
+          "api_token": "API 令牌",
+          "request_timeout": "请求超时（秒）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "无法连接到中枢。请检查地址，并确认中枢正在运行。",
+      "invalid_auth": "请输入中枢上配置的 API 令牌。",
+      "invalid_url": "请输入有效的 HTTP 或 HTTPS 地址，其中不能包含凭据、查询参数或片段。"
+    },
+    "abort": {
+      "already_configured": "HA Family Agent 中枢已配置。"
+    }
+  },
+  "issues": {
+    "pipeline_safety": {
+      "title": "HA Family Agent 未能确认 Assist 配置安全",
+      "description": "请检查 Assist 流水线和实体公开设置。Assist 的原生命令处理可能绕过 HA Family Agent 中枢。\n\n{warnings}"
+    }
+  }
+}

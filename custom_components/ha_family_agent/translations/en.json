@@ -1,0 +1,29 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to the HA Family Agent hub",
+        "description": "Enter the URL of the HA Family Agent add-on or standalone hub.",
+        "data": {
+          "hub_url": "Hub URL",
+          "api_token": "API token",
+          "request_timeout": "Request timeout (seconds)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the hub. Check the URL and make sure the hub is running.",
+      "invalid_auth": "Enter the API token configured on the hub.",
+      "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials, a query, or a fragment."
+    },
+    "abort": {
+      "already_configured": "The HA Family Agent hub is already configured."
+    }
+  },
+  "issues": {
+    "pipeline_safety": {
+      "title": "HA Family Agent could not verify Assist safety",
+      "description": "Check the Assist pipeline and entity exposure settings. Native Assist command handling can bypass the HA Family Agent hub.\n\n{warnings}"
+    }
+  }
+}
