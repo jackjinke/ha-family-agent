@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/web"
 )
@@ -37,7 +39,24 @@ func main() {
 	configDir := flag.String("config-dir", "", "household YAML directory (defaults to Supervisor config_dir, FAMILY_AGENT_CONFIG_DIR, then /config)")
 	optionsPath := flag.String("options", "/data/options.json", "Supervisor options JSON path")
 	listenAddr := flag.String("listen", config.ResolveEnvSecret("FAMILY_AGENT_LISTEN", ":8099"), "HTTP listen address")
+	checkConfig := flag.Bool("check-config", false, "validate household YAML bundle and HAGuard schemas, then exit")
 	flag.Parse()
+
+	if *checkConfig {
+		dir := cmp.Or(*configDir, config.ResolveEnvSecret("FAMILY_AGENT_CONFIG_DIR", "/config"))
+		cfg, err := config.LoadBundle(dir)
+		if err != nil {
+			slog.Error("invalid household configuration", "error", err)
+			os.Exit(1)
+		}
+		if _, err := tools.NewHAGuard(cfg.HAPolicy, homebus.NewMemHome()); err != nil {
+			slog.Error("invalid HAGuard policy", "error", err)
+			os.Exit(1)
+		}
+		fmt.Printf("OK: household=%q nodes=%d members=%d approved_scripts=%d lan_tls=%v\n",
+			cfg.Hub.Household.Name, len(cfg.Nodes.Nodes), len(cfg.Members.Members), len(cfg.HAPolicy.ApprovedScripts), cfg.Hub.LANServer.Enabled)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, *optionsPath, *configDir, *listenAddr)
@@ -91,6 +110,15 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	}()
 
 	idResolver := identity.NewStoreResolver(db, cfg.Members)
+	if hub.Voiceprint.Enabled {
+		var emb identity.VoiceprintEmbedder
+		if strings.EqualFold(hub.Voiceprint.Adapter, "onnx_cmd") && strings.TrimSpace(hub.Voiceprint.Command) != "" {
+			emb = identity.NewCommandONNXEmbedder(hub.Voiceprint.ModelVersion, hub.Voiceprint.Command, hub.Voiceprint.Args...)
+		} else {
+			emb = identity.NewSpectralEmbedder()
+		}
+		idResolver.SetVoiceprintEmbedder(emb, hub.Voiceprint.Threshold, hub.Voiceprint.Margin)
+	}
 	if err := idResolver.SeedFromConfig(ctx); err != nil {
 		return fmt.Errorf("seed household members: %w", err)
 	}
@@ -107,7 +135,12 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	llmTimeout := time.Duration(hub.LLM.TimeoutSeconds) * time.Second
 	llmClient := llm.NewResponsesClient(hub.LLM.BaseURL, llmKey, hub.LLM.Model, llmTimeout, nil)
 	speechKey := optionSecret(opts.SpeechApiKey, hub.Speech.APIKeyEnv)
-	sp := speech.NewMiMoProviderWithCacheDir(hub.Speech, speechKey, nil, hub.Storage.PlaceholderCacheDir)
+	var sp speech.Provider
+	if strings.EqualFold(hub.Speech.Adapter, "streaming_ws") {
+		sp = speech.NewStreamingWSProvider(hub.Speech, speechKey, hub.Storage.PlaceholderCacheDir, nil)
+	} else {
+		sp = speech.NewMiMoProviderWithCacheDir(hub.Speech, speechKey, nil, hub.Storage.PlaceholderCacheDir)
+	}
 	memStore := memory.NewSQLiteStore(db, llmClient, hub.Memory)
 	defer func() {
 		if closeErr := memStore.Close(); closeErr != nil {
@@ -162,6 +195,42 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		}
 	})
 
+	// Optional LAN TLS server serving direct_ws (/ws/node) with TLS 1.2+ and optional mTLS.
+	var (
+		lanServer   *http.Server
+		lanListener net.Listener
+	)
+	if hub.LANServer.Enabled {
+		tlsCfg, tlsErr := direct_ws.LoadTLSConfig(hub.LANServer.CertFile, hub.LANServer.KeyFile, hub.LANServer.ClientCAFile)
+		if tlsErr != nil {
+			return fmt.Errorf("configure LAN TLS server: %w", tlsErr)
+		}
+		nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
+		nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
+		dws := direct_ws.NewServer(direct_ws.Deps{
+			Nodes:       nodeMgr,
+			Identity:    idResolver,
+			Brain:       turnEngine,
+			Speech:      sp,
+			Language:    hub.Household.Language,
+			NodeTokens:  nodeTokens,
+			RequireMTLS: hub.LANServer.RequireMTLS,
+		})
+		lanMux := http.NewServeMux()
+		lanMux.Handle("/ws/node", dws.Handler())
+		lanAddr := cmp.Or(opts.LANListenAddr, hub.LANServer.ListenAddr, ":8443")
+		rawLn, lnErr := listenerConfig.Listen(ctx, "tcp", lanAddr)
+		if lnErr != nil {
+			return fmt.Errorf("listen LAN TLS on %q: %w", lanAddr, lnErr)
+		}
+		lanListener = tls.NewListener(rawLn, tlsCfg)
+		lanServer = &http.Server{
+			Handler:           lanMux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		}
+	}
+
 	// Let requests finish during Shutdown; cancel them only if the grace period expires.
 	requestCtx, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
@@ -178,13 +247,33 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		<-workersCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		var errs error
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			cancelRequests()
-			shutdown <- errors.Join(fmt.Errorf("shut down HTTP server: %w", err), server.Close())
-			return
+			errs = errors.Join(errs, fmt.Errorf("shut down HTTP server: %w", err), server.Close())
 		}
-		shutdown <- nil
+		if lanServer != nil {
+			if err := lanServer.Shutdown(shutdownCtx); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("shut down LAN TLS server: %w", err), lanServer.Close())
+			}
+		}
+		shutdown <- errs
 	}()
+
+	lanErrCh := make(chan error, 1)
+	if lanServer != nil {
+		slog.InfoContext(ctx, "family agent LAN TLS server listening", "address", lanListener.Addr().String())
+		go func() {
+			if err := lanServer.Serve(lanListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				lanErrCh <- fmt.Errorf("serve LAN TLS: %w", err)
+				stopWorkers()
+				return
+			}
+			lanErrCh <- nil
+		}()
+	} else {
+		lanErrCh <- nil
+	}
 
 	slog.InfoContext(ctx, "family agent listening", "address", listener.Addr().String())
 	serveErr := server.Serve(listener)
@@ -194,7 +283,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	} else if serveErr != nil {
 		serveErr = fmt.Errorf("serve HTTP: %w", serveErr)
 	}
-	return errors.Join(serveErr, <-shutdown)
+	return errors.Join(serveErr, <-lanErrCh, <-shutdown)
 }
 
 func configureLogging(value string) error {
@@ -256,4 +345,27 @@ func checkPipelineSafety(ctx context.Context, bus homebus.Bus, deniedDomains []s
 		return
 	}
 	slog.InfoContext(ctx, "Assist pipeline safety check passed")
+}
+
+// resolveNodeTokens builds the per-node credential map from explicit config, env vars,
+// and (for single-node households only) the add-on's shared node_token option.
+func resolveNodeTokens(lan config.LANServerConfig, nodes []config.NodeConfig, singleNodeFallback string) map[string]string {
+	out := make(map[string]string, len(lan.NodeTokens)+len(lan.NodeTokenEnvs)+1)
+	for id, tok := range lan.NodeTokens {
+		if strings.TrimSpace(id) != "" && strings.TrimSpace(tok) != "" {
+			out[strings.TrimSpace(id)] = strings.TrimSpace(tok)
+		}
+	}
+	for id, envName := range lan.NodeTokenEnvs {
+		if tok := strings.TrimSpace(os.Getenv(strings.TrimSpace(envName))); tok != "" && strings.TrimSpace(id) != "" {
+			out[strings.TrimSpace(id)] = tok
+		}
+	}
+	if singleNodeFallback != "" && len(nodes) == 1 {
+		soleID := strings.TrimSpace(nodes[0].NodeID)
+		if soleID != "" && out[soleID] == "" {
+			out[soleID] = singleNodeFallback
+		}
+	}
+	return out
 }

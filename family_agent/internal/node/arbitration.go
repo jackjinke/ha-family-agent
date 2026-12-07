@@ -20,13 +20,15 @@ type acousticGroup struct {
 	onlineNodes   int
 	ballot        *wakeBallot
 	lease         wakeLease
+	generation    uint64
 	cooldownUntil time.Time
 }
 
 type wakeLease struct {
-	id        string
-	node      *nodeState
-	expiresAt time.Time
+	id         string
+	node       *nodeState
+	generation uint64
+	expiresAt  time.Time
 }
 
 func (l wakeLease) active(now time.Time) bool {
@@ -207,20 +209,31 @@ func (b *wakeBallot) resultFor(index int) ElectionResult {
 	if index == b.winner {
 		return b.result
 	}
-	return ElectionResult{GroupID: b.result.GroupID, WinnerNodeID: b.result.WinnerNodeID, Reason: "lost_election"}
+	return ElectionResult{
+		GroupID:      b.result.GroupID,
+		WinnerNodeID: b.result.WinnerNodeID,
+		Generation:   b.result.Generation,
+		Reason:       "lost_election",
+	}
 }
 
 func (m *HubManager) awardLease(group *acousticGroup, n *nodeState, now time.Time, reason string) ElectionResult {
 	if group.lease.id != "" {
 		delete(m.leases, group.lease.id)
 	}
-	lease := wakeLease{id: domain.NewID("lease"), node: n, expiresAt: now.Add(group.leaseTTL)}
+	group.generation++
+	lease := wakeLease{
+		id:         domain.NewID("lease"),
+		node:       n,
+		generation: group.generation,
+		expiresAt:  now.Add(group.leaseTTL),
+	}
 	group.lease = lease
 	m.leases[lease.id] = group
 	group.cooldownUntil = now.Add(group.cooldown)
 	return ElectionResult{
 		Won: true, GroupID: group.id, WinnerNodeID: n.profile.NodeID,
-		LeaseID: lease.id, ExpiresAt: lease.expiresAt, Reason: reason,
+		LeaseID: lease.id, Generation: lease.generation, ExpiresAt: lease.expiresAt, Reason: reason,
 	}
 }
 
@@ -266,10 +279,38 @@ func (m *HubManager) LeaseTTL(leaseID string) (time.Duration, bool) {
 	return group.leaseTTL, true
 }
 
+// LeaseGeneration returns the election generation for an active wake lease.
+func (m *HubManager) LeaseGeneration(leaseID string) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	group := m.leases[leaseID]
+	if group == nil {
+		return 0, false
+	}
+	m.expireLeaseLocked(group, m.now())
+	if group.lease.id != leaseID {
+		return 0, false
+	}
+	return group.lease.generation, true
+}
+
+// GroupGeneration returns the latest election generation observed for an acoustic group.
+func (m *HubManager) GroupGeneration(groupID string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	group := m.groups[groupID]
+	if group == nil {
+		return 0
+	}
+	m.expireLeaseLocked(group, m.now())
+	return group.generation
+}
+
 func (m *HubManager) expireLeaseLocked(group *acousticGroup, now time.Time) {
-	if !group.lease.active(now) {
+	if group.lease.id != "" && !group.lease.active(now) {
 		delete(m.leases, group.lease.id)
 		group.lease = wakeLease{}
+		group.generation++
 	}
 }
 
@@ -280,16 +321,20 @@ func (m *HubManager) ReleaseLease(leaseID string) {
 		now := m.now()
 		if group.lease.active(now) {
 			m.releaseLease(group, now)
+		} else {
+			m.expireLeaseLocked(group, now)
 		}
 	}
 }
 
 func (m *HubManager) releaseLease(group *acousticGroup, now time.Time) {
-	delete(m.leases, group.lease.id)
-	group.lease = wakeLease{}
+	if group.lease.id != "" {
+		delete(m.leases, group.lease.id)
+		group.lease = wakeLease{}
+		group.generation++
+	}
 	group.cooldownUntil = now.Add(group.cooldown)
 }
-
 func (m *HubManager) SetNodeOnline(nodeID string, online bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -1,0 +1,835 @@
+package direct_ws
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/brain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/node"
+)
+
+type inboundMessage struct {
+	Type              string   `json:"type"`
+	NodeID            string   `json:"node_id"`
+	FirmwareVersion   string   `json:"firmware_version"`
+	ClaimID           uint32   `json:"claim_id"`
+	ReqID             uint32   `json:"req_id"`
+	WakeWord          string   `json:"wake_word"`
+	SpeechRMSdB       *float64 `json:"speech_rms_db"`
+	RMSdBFS           *float64 `json:"rms_dbfs"`
+	NoiseFloordB      *float64 `json:"noise_floor_db"`
+	SNRdB             *float64 `json:"snr_db"`
+	ClientTSMS        int64    `json:"client_ts_ms"`
+	HubConversationID string   `json:"hub_conversation_id"`
+	LeaseID           string   `json:"lease_id"`
+	Generation        uint64   `json:"generation"`
+	LeaseGeneration   uint64   `json:"lease_generation"`
+	TurnID            string   `json:"turn_id"`
+	Language          string   `json:"language"`
+	Status            string   `json:"status"`
+	Reason            string   `json:"reason"`
+}
+
+type nodeConn struct {
+	server  *Server
+	ws      *websocket.Conn
+	profile domain.NodeProfile
+
+	writeMu sync.Mutex
+
+	mu            sync.Mutex
+	closed        bool
+	claimCancel   context.CancelFunc
+	turnCancel    context.CancelFunc
+	hbCancel      context.CancelFunc
+	expiryCancel  context.CancelFunc
+	activeLeaseID string
+	activeGen     uint64
+	activeTurnID  string
+	activeConvID  string
+	activeFollow  bool
+	awaitingAudio bool
+	audioOverflow bool
+	audioBuf      []byte
+
+	pendingAckTurnID  string
+	pendingAckLeaseID string
+	pendingAckGen     uint64
+	pendingAckConvID  string
+	pendingContinue   bool
+
+	armedTurnID         string
+	armedConvID         string
+	armedLeaseID        string
+	armedGen            uint64
+	priorFollowUpTurnID string
+
+	genMu         sync.Mutex
+	pendingGen    uint64
+	pendingWinner string
+	genNotifyCh   chan struct{}
+}
+
+func newNodeConn(server *Server, ws *websocket.Conn, profile domain.NodeProfile) *nodeConn {
+	return &nodeConn{
+		server:      server,
+		ws:          ws,
+		profile:     profile,
+		genNotifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (c *nodeConn) enqueueGeneration(generation uint64, winnerNodeID string) {
+	c.genMu.Lock()
+	if generation <= c.pendingGen {
+		c.genMu.Unlock()
+		return
+	}
+	c.pendingGen = generation
+	c.pendingWinner = winnerNodeID
+	c.genMu.Unlock()
+	select {
+	case c.genNotifyCh <- struct{}{}:
+	default:
+	}
+}
+func (c *nodeConn) writeJSON(v any) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
+	return c.ws.WriteJSON(v)
+}
+
+func (c *nodeConn) writePing() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait))
+}
+
+func (c *nodeConn) sendError(code, message string) {
+	_ = c.writeJSON(map[string]any{"type": "error", "code": code, "message": message})
+}
+
+func (c *nodeConn) sendTurnError(turnID string, gen uint64, code, message string) {
+	payload := map[string]any{
+		"type":    "error",
+		"code":    code,
+		"message": message,
+	}
+	if turnID != "" {
+		payload["turn_id"] = turnID
+	}
+	if gen > 0 {
+		payload["generation"] = gen
+	}
+	_ = c.writeJSON(payload)
+}
+
+func (c *nodeConn) readLoop(ctx context.Context) {
+	readTimeout := c.server.deps.ReadTimeout
+	c.ws.SetReadLimit(maxWSFrameBytes)
+	_ = c.ws.SetReadDeadline(time.Now().Add(readTimeout))
+	c.ws.SetPongHandler(func(string) error {
+		return c.ws.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	defer cancelPing()
+	go func() {
+		interval := max(50*time.Millisecond, readTimeout/2)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-ticker.C:
+				if err := c.writePing(); err != nil {
+					_ = c.ws.Close()
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		var sentGen uint64
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-c.genNotifyCh:
+				c.genMu.Lock()
+				gen := c.pendingGen
+				winner := c.pendingWinner
+				c.genMu.Unlock()
+				if gen <= sentGen {
+					continue
+				}
+				sentGen = gen
+				_ = c.writeJSON(map[string]any{
+					"type":           "generation_update",
+					"group_id":       c.profile.AcousticGroupID,
+					"generation":     gen,
+					"winner_node_id": winner,
+				})
+			}
+		}
+	}()
+
+	for {
+		_ = c.ws.SetReadDeadline(time.Now().Add(readTimeout))
+		msgType, payload, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		if msgType == websocket.BinaryMessage {
+			c.appendAudio(payload)
+			continue
+		}
+		if msgType != websocket.TextMessage {
+			continue
+		}
+		var msg inboundMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.sendError("invalid_json", "malformed JSON frame")
+			continue
+		}
+		switch msg.Type {
+		case "hello":
+			c.handleHello(msg)
+		case "wake_claim":
+			c.handleWakeClaim(ctx, msg)
+		case "follow_up_start":
+			c.handleFollowUpStart(ctx, msg)
+		case "audio_end":
+			c.handleAudioEnd(ctx, msg)
+		case "turn_cancel":
+			c.handleTurnCancel(msg)
+		case "playback_ack":
+			c.handlePlaybackAck(msg)
+		case "heartbeat":
+			c.handleHeartbeat(msg)
+		default:
+			c.sendError("unknown_type", "unsupported message type")
+		}
+	}
+}
+
+func (c *nodeConn) handleHello(msg inboundMessage) {
+	if msg.NodeID != "" && msg.NodeID != c.profile.NodeID {
+		c.sendError("node_mismatch", "hello node_id does not match authenticated node")
+		return
+	}
+	_ = c.writeJSON(map[string]any{
+		"type":       "hello_ack",
+		"node_id":    c.profile.NodeID,
+		"group_id":   c.profile.AcousticGroupID,
+		"generation": c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID),
+	})
+}
+
+func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage) {
+	if msg.NodeID != "" && msg.NodeID != c.profile.NodeID {
+		c.sendError("node_mismatch", "wake_claim node_id does not match authenticated node")
+		return
+	}
+	// Fresh wake ALWAYS disarms prior follow-up context and cancels any in-flight claim/turn.
+	c.cancelInFlight(true)
+
+	claimCtx, cancel := context.WithCancel(parentCtx)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		cancel()
+		return
+	}
+	c.claimCancel = cancel
+	c.mu.Unlock()
+
+	var speechRMS, noiseFloor float64
+	switch {
+	case msg.SpeechRMSdB != nil && msg.NoiseFloordB != nil:
+		speechRMS, noiseFloor = *msg.SpeechRMSdB, *msg.NoiseFloordB
+	case msg.RMSdBFS != nil && msg.NoiseFloordB != nil:
+		speechRMS, noiseFloor = *msg.RMSdBFS, *msg.NoiseFloordB
+	case msg.SNRdB != nil:
+		speechRMS, noiseFloor = *msg.SNRdB, 0
+	case msg.SpeechRMSdB != nil:
+		speechRMS, noiseFloor = *msg.SpeechRMSdB, 0
+	case msg.RMSdBFS != nil:
+		speechRMS, noiseFloor = *msg.RMSdBFS, 0
+	}
+
+	claim := node.WakeClaim{
+		NodeID:          c.profile.NodeID,
+		AcousticGroupID: c.profile.AcousticGroupID,
+		SpeechRMSdB:     speechRMS,
+		NoiseFloordB:    noiseFloor,
+		ReceivedAt:      c.server.deps.Clock(),
+	}
+
+	go func() {
+		defer cancel()
+		res, err := c.server.deps.Nodes.ClaimWake(claimCtx, claim)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				resp := map[string]any{
+					"type":           "wake_yield",
+					"node_id":        c.profile.NodeID,
+					"group_id":       c.profile.AcousticGroupID,
+					"winner_node_id": "",
+					"generation":     c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID),
+					"reason":         "cancelled",
+				}
+				if msg.ClaimID != 0 {
+					resp["claim_id"] = msg.ClaimID
+				}
+				_ = c.writeJSON(resp)
+				return
+			}
+			c.sendError("wake_claim_failed", err.Error())
+			return
+		}
+		if !res.Won {
+			resp := map[string]any{
+				"type":           "wake_yield",
+				"node_id":        c.profile.NodeID,
+				"group_id":       res.GroupID,
+				"winner_node_id": res.WinnerNodeID,
+				"generation":     res.Generation,
+				"reason":         res.Reason,
+			}
+			if msg.ClaimID != 0 {
+				resp["claim_id"] = msg.ClaimID
+			}
+			_ = c.writeJSON(resp)
+			return
+		}
+
+		// Notify peers asynchronously so slow peer writes never stall the winner's grant.
+		c.server.broadcastGeneration(res.GroupID, res.Generation, res.WinnerNodeID)
+
+		// Validate and refresh the awarded lease right before granting; never invent a fallback TTL.
+		if !c.isLeaseValidForGeneration(res.LeaseID, res.Generation) {
+			resp := map[string]any{
+				"type":           "wake_yield",
+				"node_id":        c.profile.NodeID,
+				"group_id":       res.GroupID,
+				"winner_node_id": "",
+				"generation":     c.server.deps.Nodes.GroupGeneration(res.GroupID),
+				"reason":         "lease_expired",
+			}
+			if msg.ClaimID != 0 {
+				resp["claim_id"] = msg.ClaimID
+			}
+			_ = c.writeJSON(resp)
+			return
+		}
+		ttl, ok := c.server.deps.Nodes.RenewLeaseWithTTL(res.LeaseID)
+		if !ok || !c.isLeaseValidForGeneration(res.LeaseID, res.Generation) {
+			resp := map[string]any{
+				"type":           "wake_yield",
+				"node_id":        c.profile.NodeID,
+				"group_id":       res.GroupID,
+				"winner_node_id": "",
+				"generation":     c.server.deps.Nodes.GroupGeneration(res.GroupID),
+				"reason":         "lease_expired",
+			}
+			if msg.ClaimID != 0 {
+				resp["claim_id"] = msg.ClaimID
+			}
+			_ = c.writeJSON(resp)
+			return
+		}
+
+		turnID := domain.NewID("turn")
+		c.mu.Lock()
+		if c.closed || claimCtx.Err() != nil {
+			c.mu.Unlock()
+			c.releaseLeaseAndBroadcast(res.LeaseID)
+			return
+		}
+		c.activeLeaseID = res.LeaseID
+		c.activeGen = res.Generation
+		c.activeTurnID = turnID
+		c.activeConvID = ""
+		c.activeFollow = false
+		c.awaitingAudio = true
+		c.audioOverflow = false
+		c.audioBuf = c.audioBuf[:0]
+		c.priorFollowUpTurnID = ""
+		c.mu.Unlock()
+
+		resp := map[string]any{
+			"type":       "wake_grant",
+			"node_id":    c.profile.NodeID,
+			"group_id":   res.GroupID,
+			"lease_id":   res.LeaseID,
+			"generation": res.Generation,
+			"ttl_ms":     ttl.Milliseconds(),
+			"turn_id":    turnID,
+		}
+		if msg.ClaimID != 0 {
+			resp["claim_id"] = msg.ClaimID
+		}
+		_ = c.writeJSON(resp)
+	}()
+}
+
+func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
+	if msg.NodeID != "" && msg.NodeID != c.profile.NodeID {
+		c.sendError("node_mismatch", "follow_up_start node_id does not match authenticated node")
+		return
+	}
+	c.mu.Lock()
+	if c.armedConvID == "" || c.armedLeaseID == "" || c.pendingAckTurnID != "" || c.activeTurnID != "" {
+		c.mu.Unlock()
+		c.sendError("follow_up_not_armed", "no armed follow-up conversation on this node")
+		return
+	}
+	if msg.HubConversationID != "" && msg.HubConversationID != c.armedConvID {
+		c.mu.Unlock()
+		c.sendError("follow_up_not_armed", "follow_up_start conversation does not match armed session")
+		return
+	}
+	if msg.LeaseID != "" && msg.LeaseID != c.armedLeaseID {
+		c.mu.Unlock()
+		c.sendError("lease_mismatch", "follow_up_start lease_id does not match armed lease")
+		return
+	}
+	leaseID := c.armedLeaseID
+	convID := c.armedConvID
+	expectedGen := c.armedGen
+	c.mu.Unlock()
+
+	gen, ok := c.server.deps.Nodes.LeaseGeneration(leaseID)
+	if !ok || (expectedGen != 0 && gen != expectedGen) || (msg.Generation != 0 && msg.Generation != gen) {
+		c.sendError("lease_inactive", "wake lease is no longer active for follow-up")
+		return
+	}
+	ttl, ok := c.server.deps.Nodes.RenewLeaseWithTTL(leaseID)
+	if !ok {
+		c.sendError("lease_inactive", "wake lease could not be renewed")
+		return
+	}
+
+	turnID := domain.NewID("turn")
+	c.mu.Lock()
+	if c.closed || c.armedLeaseID != leaseID || c.armedConvID != convID {
+		c.mu.Unlock()
+		c.sendError("follow_up_not_armed", "follow-up state changed before activation")
+		return
+	}
+	c.stopHeartbeatLocked()
+	c.stopExpiryWatchLocked()
+	c.activeLeaseID = leaseID
+	c.activeGen = gen
+	c.activeTurnID = turnID
+	c.activeConvID = convID
+	c.activeFollow = true
+	c.awaitingAudio = true
+	c.audioOverflow = false
+	c.audioBuf = c.audioBuf[:0]
+	// Keep the completed source turn_id accepted for Key1 turn_cancel until audio_end arrives,
+	// because the satellite still holds that turn_id until it processes follow_up_ack.
+	c.priorFollowUpTurnID = c.armedTurnID
+	c.armedTurnID = ""
+	c.armedConvID = ""
+	c.armedLeaseID = ""
+	c.armedGen = 0
+	c.mu.Unlock()
+
+	_ = c.writeJSON(map[string]any{
+		"type":                "follow_up_ack",
+		"turn_id":             turnID,
+		"hub_conversation_id": convID,
+		"lease_id":            leaseID,
+		"generation":          gen,
+		"ttl_ms":              ttl.Milliseconds(),
+	})
+}
+
+func (c *nodeConn) appendAudio(chunk []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.awaitingAudio || len(chunk) == 0 || c.audioOverflow {
+		return
+	}
+	if len(c.audioBuf)+len(chunk) > maxTurnAudioBytes {
+		c.audioOverflow = true
+		c.audioBuf = c.audioBuf[:0]
+		return
+	}
+	c.audioBuf = append(c.audioBuf, chunk...)
+}
+
+func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage) {
+	c.mu.Lock()
+	if !c.awaitingAudio || c.activeTurnID == "" {
+		c.mu.Unlock()
+		c.sendError("no_active_turn", "audio_end received without active granted turn")
+		return
+	}
+	if msg.TurnID != "" && msg.TurnID != c.activeTurnID {
+		c.mu.Unlock()
+		c.sendError("turn_mismatch", "audio_end turn_id does not match active turn")
+		return
+	}
+	turnID := c.activeTurnID
+	leaseID := c.activeLeaseID
+	gen := c.activeGen
+	convID := c.activeConvID
+	isFollowUp := c.activeFollow
+	overflow := c.audioOverflow
+	pcm := make([]byte, len(c.audioBuf))
+	copy(pcm, c.audioBuf)
+	c.audioBuf = c.audioBuf[:0]
+	c.awaitingAudio = false
+	c.audioOverflow = false
+	c.priorFollowUpTurnID = ""
+
+	if overflow {
+		c.activeTurnID = ""
+		c.activeLeaseID = ""
+		c.activeGen = 0
+		c.mu.Unlock()
+		c.sendTurnError(turnID, gen, "audio_too_large", "captured audio exceeded maximum turn limit")
+		c.releaseLeaseAndBroadcast(leaseID)
+		return
+	}
+
+	turnCtx, cancelTurn := context.WithCancel(parentCtx)
+	c.turnCancel = cancelTurn
+	c.mu.Unlock()
+
+	lang := cmp.Or(strings.TrimSpace(msg.Language), c.server.deps.Language)
+	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, pcm, lang)
+}
+
+func (c *nodeConn) isCurrentTurn(turnID string, gen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isCurrentTurnLocked(turnID, gen)
+}
+
+func (c *nodeConn) isCurrentTurnLocked(turnID string, gen uint64) bool {
+	return !c.closed && c.activeTurnID == turnID && c.activeGen == gen
+}
+
+func (c *nodeConn) isLeaseValidForGeneration(leaseID string, gen uint64) bool {
+	if leaseID == "" || gen == 0 {
+		return false
+	}
+	leaseGen, ok := c.server.deps.Nodes.LeaseGeneration(leaseID)
+	if !ok || leaseGen != gen {
+		return false
+	}
+	return c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID) == gen
+}
+
+func (c *nodeConn) releaseLeaseAndBroadcast(leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	c.server.deps.Nodes.ReleaseLease(leaseID)
+	groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID)
+	if groupGen > 0 {
+		c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
+	}
+}
+
+func (c *nodeConn) handleTurnCancel(msg inboundMessage) {
+	c.mu.Lock()
+	if msg.TurnID != "" && msg.TurnID != c.activeTurnID && msg.TurnID != c.pendingAckTurnID &&
+		msg.TurnID != c.armedTurnID && msg.TurnID != c.priorFollowUpTurnID {
+		c.mu.Unlock()
+		c.sendError("turn_mismatch", "turn_cancel turn_id does not belong to this connection")
+		return
+	}
+	if msg.LeaseID != "" && msg.LeaseID != c.activeLeaseID && msg.LeaseID != c.pendingAckLeaseID && msg.LeaseID != c.armedLeaseID {
+		c.mu.Unlock()
+		c.sendError("lease_mismatch", "turn_cancel lease_id does not belong to this connection")
+		return
+	}
+	c.mu.Unlock()
+	// cancelInFlight settles any unacknowledged active/pending turn without modifying an already-confirmed armedTurnID.
+	c.cancelInFlight(true)
+}
+
+func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
+	var status brain.PlaybackStatus
+	switch msg.Status {
+	case string(brain.PlaybackConfirmedCompleted):
+		status = brain.PlaybackConfirmedCompleted
+	case string(brain.PlaybackCancelled):
+		status = brain.PlaybackCancelled
+	case string(brain.PlaybackFailed):
+		status = brain.PlaybackFailed
+	default:
+		c.sendError("invalid_status", "playback_ack status must be confirmed_completed, cancelled, or failed")
+		return
+	}
+
+	ackGen := cmp.Or(msg.LeaseGeneration, msg.Generation)
+	if msg.TurnID == "" || msg.LeaseID == "" || ackGen == 0 {
+		c.sendError("missing_ack_fields", "playback_ack requires turn_id, lease_id, and generation")
+		return
+	}
+
+	c.mu.Lock()
+	if c.pendingAckTurnID == "" {
+		c.mu.Unlock()
+		c.sendError("no_pending_ack", "no turn awaiting playback_ack on this connection")
+		return
+	}
+	if msg.TurnID != c.pendingAckTurnID {
+		c.mu.Unlock()
+		c.sendError("turn_mismatch", "playback_ack turn_id does not match pending turn")
+		return
+	}
+	if msg.LeaseID != c.pendingAckLeaseID {
+		c.mu.Unlock()
+		c.sendError("lease_mismatch", "playback_ack lease_id does not match pending turn lease")
+		return
+	}
+	if ackGen != c.pendingAckGen {
+		c.mu.Unlock()
+		c.sendError("generation_mismatch", "playback_ack generation does not match pending turn")
+		return
+	}
+
+	turnID := c.pendingAckTurnID
+	leaseID := c.pendingAckLeaseID
+	gen := c.pendingAckGen
+	convID := c.pendingAckConvID
+	wantKeep := c.pendingContinue && convID != "" && status == brain.PlaybackConfirmedCompleted
+
+	// Consume the pending ACK strictly once.
+	c.pendingAckTurnID = ""
+	c.pendingAckLeaseID = ""
+	c.pendingAckGen = 0
+	c.pendingAckConvID = ""
+	c.pendingContinue = false
+	c.stopHeartbeatLocked()
+	c.stopExpiryWatchLocked()
+	c.mu.Unlock()
+
+	// Validate that the lease is STILL live for this generation before confirming curation or retaining follow-up.
+	liveLease := c.isLeaseValidForGeneration(leaseID, gen)
+	if !liveLease && status == brain.PlaybackConfirmedCompleted {
+		status = brain.PlaybackCancelled
+		wantKeep = false
+	}
+
+	keepLease := false
+	if wantKeep && liveLease {
+		if _, ok := c.server.deps.Nodes.RenewLeaseWithTTL(leaseID); ok {
+			keepLease = true
+		}
+	}
+
+	c.mu.Lock()
+	if keepLease && !c.closed && c.activeTurnID == "" {
+		c.armedTurnID = turnID
+		c.armedConvID = convID
+		c.armedLeaseID = leaseID
+		c.armedGen = gen
+		c.activeLeaseID = leaseID
+		c.activeGen = gen
+	} else {
+		keepLease = false
+		c.armedTurnID = ""
+		c.armedConvID = ""
+		c.armedLeaseID = ""
+		c.armedGen = 0
+		if c.activeLeaseID == leaseID {
+			c.activeLeaseID = ""
+			c.activeGen = 0
+		}
+	}
+	c.mu.Unlock()
+
+	c.server.deps.Brain.AcknowledgePlayback(turnID, brain.PlaybackOutcome{Status: status})
+	if !keepLease && leaseID != "" {
+		c.releaseLeaseAndBroadcast(leaseID)
+	}
+}
+
+func (c *nodeConn) handleHeartbeat(msg inboundMessage) {
+	c.mu.Lock()
+	expected := cmp.Or(c.activeLeaseID, c.pendingAckLeaseID, c.armedLeaseID)
+	expectedGen := cmp.Or(c.activeGen, c.pendingAckGen, c.armedGen)
+	c.mu.Unlock()
+	if expected == "" {
+		return
+	}
+	if msg.LeaseID != "" && msg.LeaseID != expected {
+		c.sendError("lease_mismatch", "heartbeat lease_id does not belong to this connection")
+		return
+	}
+	ttl, ok := c.server.deps.Nodes.RenewLeaseWithTTL(expected)
+	if !ok || !c.isLeaseValidForGeneration(expected, expectedGen) {
+		// Lease expired or superseded: cancel locally and notify the playback sink immediately.
+		c.cancelInFlight(true)
+		if groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID); groupGen > 0 {
+			c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
+		}
+		return
+	}
+	ack := map[string]any{
+		"type":       "heartbeat_ack",
+		"lease_id":   expected,
+		"generation": expectedGen,
+		"ttl_ms":     ttl.Milliseconds(),
+	}
+	if msg.ReqID != 0 {
+		ack["req_id"] = msg.ReqID
+	}
+	_ = c.writeJSON(ack)
+}
+
+func (c *nodeConn) startTurnHeartbeatLocked(parentCtx context.Context, turnID, leaseID string, gen uint64, ttl time.Duration) {
+	c.stopHeartbeatLocked()
+	interval := max(10*time.Millisecond, ttl/3)
+	hbCtx, cancel := context.WithCancel(parentCtx)
+	c.hbCancel = cancel
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if !c.isLeaseValidForGeneration(leaseID, gen) || !c.server.deps.Nodes.RenewLease(leaseID) {
+					c.mu.Lock()
+					if c.activeTurnID == turnID && c.turnCancel != nil {
+						c.turnCancel()
+					}
+					c.mu.Unlock()
+					if groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID); groupGen > 0 {
+						c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
+					}
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (c *nodeConn) startLeaseExpiryWatchLocked(turnID, leaseID string, gen uint64, ttl time.Duration) {
+	c.stopExpiryWatchLocked()
+	watchCtx, cancel := context.WithCancel(context.Background())
+	c.expiryCancel = cancel
+	interval := max(25*time.Millisecond, min(ttl/2, time.Second))
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if c.isLeaseValidForGeneration(leaseID, gen) {
+					continue
+				}
+				var expiredTurn string
+				c.mu.Lock()
+				if c.pendingAckTurnID == turnID && c.pendingAckLeaseID == leaseID {
+					expiredTurn = c.pendingAckTurnID
+					c.pendingAckTurnID = ""
+					c.pendingAckLeaseID = ""
+					c.pendingAckGen = 0
+					c.pendingAckConvID = ""
+					c.pendingContinue = false
+					if c.activeLeaseID == leaseID {
+						c.activeLeaseID = ""
+						c.activeGen = 0
+					}
+				}
+				c.mu.Unlock()
+				if expiredTurn != "" {
+					c.server.deps.Brain.AcknowledgePlayback(expiredTurn, brain.PlaybackOutcome{Status: brain.PlaybackCancelled})
+					if groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID); groupGen > 0 {
+						c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
+					}
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (c *nodeConn) stopHeartbeatLocked() {
+	if c.hbCancel != nil {
+		c.hbCancel()
+		c.hbCancel = nil
+	}
+}
+
+func (c *nodeConn) stopExpiryWatchLocked() {
+	if c.expiryCancel != nil {
+		c.expiryCancel()
+		c.expiryCancel = nil
+	}
+}
+
+func (c *nodeConn) cancelInFlight(releaseLease bool) {
+	c.mu.Lock()
+	claimCancel := c.claimCancel
+	turnCancel := c.turnCancel
+	unackedTurnID := cmp.Or(c.pendingAckTurnID, c.activeTurnID)
+	leaseID := cmp.Or(c.activeLeaseID, c.pendingAckLeaseID, c.armedLeaseID)
+	c.claimCancel = nil
+	c.turnCancel = nil
+	c.stopHeartbeatLocked()
+	c.stopExpiryWatchLocked()
+	c.awaitingAudio = false
+	c.audioOverflow = false
+	c.audioBuf = c.audioBuf[:0]
+	c.activeTurnID = ""
+	c.activeConvID = ""
+	c.activeFollow = false
+	c.pendingAckTurnID = ""
+	c.pendingAckLeaseID = ""
+	c.pendingAckGen = 0
+	c.pendingAckConvID = ""
+	c.pendingContinue = false
+	c.armedTurnID = ""
+	c.armedConvID = ""
+	c.armedLeaseID = ""
+	c.armedGen = 0
+	c.priorFollowUpTurnID = ""
+	if releaseLease {
+		c.activeLeaseID = ""
+		c.activeGen = 0
+	}
+	c.mu.Unlock()
+
+	if claimCancel != nil {
+		claimCancel()
+	}
+	if turnCancel != nil {
+		turnCancel()
+	}
+	if unackedTurnID != "" {
+		c.server.deps.Brain.AcknowledgePlayback(unackedTurnID, brain.PlaybackOutcome{Status: brain.PlaybackCancelled})
+	}
+	if releaseLease && leaseID != "" {
+		c.releaseLeaseAndBroadcast(leaseID)
+	}
+}
+
+func (c *nodeConn) shutdown() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.cancelInFlight(true)
+}

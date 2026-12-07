@@ -4,11 +4,9 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -47,14 +45,22 @@ type Resolver interface {
 }
 
 type StoreResolver struct {
-	db  *store.DB
-	cfg config.MembersConfig
+	db          *store.DB
+	cfg         config.MembersConfig
+	embedder    VoiceprintEmbedder
+	vpThreshold float64
+	vpMargin    float64
 }
 
 var _ Resolver = (*StoreResolver)(nil)
 
 func NewStoreResolver(db *store.DB, cfg config.MembersConfig) *StoreResolver {
-	return &StoreResolver{db: db, cfg: cfg}
+	return &StoreResolver{
+		db:          db,
+		cfg:         cfg,
+		vpThreshold: defaultVoiceprintThreshold,
+		vpMargin:    defaultVoiceprintMargin,
+	}
 }
 
 func (r *StoreResolver) SeedFromConfig(ctx context.Context) error {
@@ -97,6 +103,9 @@ func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.Sp
 		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
 			slog.WarnContext(ctx, "could not look up authenticated speaker", "error", err)
 		}
+	}
+	if vpCtx, ok := r.resolveByVoiceprint(ctx, in); ok {
+		return vpCtx
 	}
 	return r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
 }
@@ -273,27 +282,6 @@ func (r *StoreResolver) ListMembers(ctx context.Context) ([]MemberRecord, error)
 }
 
 func (r *StoreResolver) EnrollSample(ctx context.Context, memberID string, pcm16k []byte) error {
-	if len(pcm16k) == 0 {
-		return errors.New("enrollment sample must not be empty")
-	}
-
-	// This version records only the input byte count in the vector format,
-	// without retaining raw speech or treating the sample as a verified signal.
-	var embedding [4]byte
-	binary.LittleEndian.PutUint32(embedding[:], math.Float32bits(float32(len(pcm16k))))
-	result, err := r.db.SQL().ExecContext(ctx, `
-		INSERT INTO member_voiceprints (member_id, model_version, embedding, created_at)
-		SELECT member_id, 'pcm_raw_v0', ?, ? FROM members WHERE member_id = ? AND active = 1`,
-		embedding[:], store.FormatTime(time.Now()), memberID)
-	if err != nil {
-		return fmt.Errorf("enroll sample for member %q: %w", memberID, err)
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("count enrolled samples for member %q: %w", memberID, err)
-	}
-	if count == 0 {
-		return fmt.Errorf("cannot enroll sample: no active member %q", memberID)
-	}
-	return nil
+	_, err := r.EnrollSampleWithSource(ctx, memberID, pcm16k, "")
+	return err
 }

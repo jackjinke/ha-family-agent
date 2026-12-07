@@ -13,6 +13,7 @@ type FakeBehavior struct {
 	Latency         time.Duration
 	TranscribeError error
 	SynthesizeError error
+	SynthesizeWAV   []byte
 }
 
 // FakeProvider is an in-memory Provider for tests. Calls count method entries;
@@ -90,6 +91,9 @@ func (p *FakeProvider) SynthesizeWithCacheStatus(ctx context.Context, text, _ st
 	}
 	if behavior.SynthesizeError != nil {
 		return nil, false, behavior.SynthesizeError
+	}
+	if len(behavior.SynthesizeWAV) > 0 {
+		return behavior.SynthesizeWAV, false, nil
 	}
 	return p.wav, false, nil
 }

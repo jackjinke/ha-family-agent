@@ -98,12 +98,28 @@ for p in sorted(root.rglob("*.json")):
         print(f"FAIL: invalid JSON in {p}: {exc}", file=sys.stderr)
         sys.exit(1)
 
+class _ESPHomeSafeLoader(yaml.SafeLoader):
+    pass
+
+for _tag in ("!include", "!secret", "!lambda", "!extend", "!remove", "!force"):
+    _ESPHomeSafeLoader.add_constructor(
+        _tag,
+        lambda loader, node, _t=_tag: (
+            loader.construct_scalar(node)
+            if isinstance(node, yaml.ScalarNode)
+            else loader.construct_sequence(node)
+            if isinstance(node, yaml.SequenceNode)
+            else loader.construct_mapping(node)
+        ),
+    )
+
 for ext in ("*.yaml", "*.yml"):
     for p in sorted(root.rglob(ext)):
         if ".git" in p.parts or ".venv" in p.parts:
             continue
         try:
-            yaml.safe_load(p.read_text(encoding="utf-8"))
+            loader = _ESPHomeSafeLoader if (len(p.parts) > 0 and p.parts[0] == "firmware") else yaml.SafeLoader
+            yaml.load(p.read_text(encoding="utf-8"), Loader=loader)
         except Exception as exc:
             print(f"FAIL: invalid YAML in {p}: {exc}", file=sys.stderr)
             sys.exit(1)

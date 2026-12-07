@@ -20,6 +20,54 @@
       "already_configured": "The HA Family Agent hub is already configured."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Satellite audio collector",
+        "description": "Off by default. If enabled, the collector stores pre-wake uploads and records Assist satellite command audio and interaction details, including transcripts and replies. It does not record phone or browser Assist runs. Choose storage with restricted access.",
+        "data": {
+          "collector_enabled": "Enable satellite recording",
+          "collector_backend": "Storage backend"
+        }
+      },
+      "storage": {
+        "title": "Configure collector storage",
+        "description": "Send satellite uploads to `{upload_path}` with this upload-only bearer token: `{ingest_token}`. Keep the token private. SMB requires the optional `smbprotocol` package in Home Assistant Core; on HAOS, you can also mount an SMB share under `/media` and use Local storage.",
+        "data": {
+          "collector_storage_path": "Directory (absolute for Local, relative to the share for SMB)",
+          "collector_webdav_url": "WebDAV collection URL",
+          "collector_smb_host": "SMB server",
+          "collector_smb_port": "SMB port",
+          "collector_smb_share": "SMB share",
+          "collector_smb_encrypt": "Require SMB encryption",
+          "collector_storage_username": "Storage username",
+          "collector_storage_password": "Storage password"
+        }
+      }
+    },
+    "error": {
+      "cannot_write_storage": "Could not write to storage. Check the address, credentials, and write permissions.",
+      "missing_smb_dependency": "SMB requires the optional smbprotocol package. Install it in Home Assistant Core or choose another backend."
+    }
+  },
+  "selector": {
+    "collector_backend": {
+      "options": {
+        "local": "Local directory",
+        "webdav": "WebDAV",
+        "smb": "SMB"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "collector_wake_uploads": {"name": "Wake clips received"},
+      "collector_near_miss_uploads": {"name": "Near-miss clips received"},
+      "collector_interactions": {"name": "Satellite interactions recorded"},
+      "collector_command_recordings": {"name": "Satellite commands recorded"},
+      "collector_last_storage_error": {"name": "Last collector storage error"}
+    }
+  },
   "issues": {
     "pipeline_safety": {
       "title": "HA Family Agent could not verify Assist safety",

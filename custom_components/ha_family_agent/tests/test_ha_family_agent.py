@@ -325,7 +325,7 @@ def test_translations_cover_config_flow_and_repair_schema(language):
             assert isinstance(value, str) and value.strip()
             assert {key for _, key, _, _ in Formatter().parse(value) if key is not None} == schema
 
-    check_schema(translations, {
+    check_schema({key: translations[key] for key in ("config", "issues")}, {
         "config": {
             "step": {"user": {
                 "title": set(),

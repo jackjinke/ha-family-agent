@@ -20,6 +20,54 @@
       "already_configured": "HA Family Agent 中枢已配置。"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "语音卫星采集器",
+        "description": "默认关闭。启用后，采集器会存储语音卫星上传的唤醒前音频，并记录 Assist 卫星的指令音频、转写和回复等交互详情。不会记录手机或浏览器发起的 Assist 会话。请选择访问受限的存储位置。",
+        "data": {
+          "collector_enabled": "启用语音卫星录音",
+          "collector_backend": "存储方式"
+        }
+      },
+      "storage": {
+        "title": "配置采集器存储",
+        "description": "请将卫星上传地址设为 `{upload_path}`，并使用仅限上传的 Bearer 令牌：`{ingest_token}`。请妥善保管令牌。SMB 需要在 Home Assistant Core 中安装可选的 `smbprotocol` 软件包；在 HAOS 上，也可以将 SMB 共享挂载到 `/media` 下并使用本地存储。",
+        "data": {
+          "collector_storage_path": "目录（本地使用绝对路径，SMB 使用共享内的相对路径）",
+          "collector_webdav_url": "WebDAV 集合地址",
+          "collector_smb_host": "SMB 服务器",
+          "collector_smb_port": "SMB 端口",
+          "collector_smb_share": "SMB 共享名称",
+          "collector_smb_encrypt": "要求 SMB 加密",
+          "collector_storage_username": "存储用户名",
+          "collector_storage_password": "存储密码"
+        }
+      }
+    },
+    "error": {
+      "cannot_write_storage": "无法写入存储位置。请检查地址、凭据和写入权限。",
+      "missing_smb_dependency": "SMB 需要可选的 smbprotocol 软件包。请在 Home Assistant Core 中安装，或选择其他存储方式。"
+    }
+  },
+  "selector": {
+    "collector_backend": {
+      "options": {
+        "local": "本地目录",
+        "webdav": "WebDAV",
+        "smb": "SMB"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "collector_wake_uploads": {"name": "已接收的唤醒录音"},
+      "collector_near_miss_uploads": {"name": "已接收的近阈值录音"},
+      "collector_interactions": {"name": "已记录的卫星交互"},
+      "collector_command_recordings": {"name": "已录制的卫星指令"},
+      "collector_last_storage_error": {"name": "采集器最近一次存储错误"}
+    }
+  },
   "issues": {
     "pipeline_safety": {
       "title": "HA Family Agent 未能确认 Assist 配置安全",

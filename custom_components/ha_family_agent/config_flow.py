@@ -45,14 +45,43 @@ def _normalize_hub_url(value: str) -> str:
 try:
     import voluptuous as vol
 
-    from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+    from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlowWithReload
+    from homeassistant.core import callback
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
-    from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+    from homeassistant.helpers.selector import (
+        SelectSelector,
+        SelectSelectorConfig,
+        TextSelector,
+        TextSelectorConfig,
+        TextSelectorType,
+    )
 except ModuleNotFoundError as err:
     # The connection check is usable without Home Assistant.
     if err.name not in {"homeassistant", "voluptuous"}:
         raise
 else:
+    from secrets import token_urlsafe
+
+    from .collector.const import (
+        BACKENDS,
+        CONF_BACKEND,
+        CONF_ENABLED,
+        CONF_ENCRYPT,
+        CONF_HOST,
+        CONF_INGEST_TOKEN,
+        CONF_PASSWORD,
+        CONF_PATH,
+        CONF_PORT,
+        CONF_SHARE,
+        CONF_URL,
+        CONF_USERNAME,
+        DEFAULT_ENABLED,
+        DEFAULT_LOCAL_PATH,
+        DEFAULT_SMB_PORT,
+        UPLOAD_API_PATH,
+    )
+    from .collector.storage import MissingSmbDependency, StorageError, build_backend
+
     _USER_SCHEMA = vol.Schema({
         vol.Required(CONF_HUB_URL, default=DEFAULT_HUB_URL): str,
         vol.Required(CONF_API_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
@@ -63,6 +92,12 @@ else:
         """Connect Home Assistant to its Family Agent hub."""
 
         VERSION = 1
+
+        @staticmethod
+        @callback
+        def async_get_options_flow(config_entry: ConfigEntry) -> "CollectorOptionsFlow":
+            """Configure the separately opted-in collector."""
+            return CollectorOptionsFlow()
 
         async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
             """Validate the hub address and credentials before registering the entry."""
@@ -89,4 +124,70 @@ else:
                 step_id="user",
                 data_schema=self.add_suggested_values_to_schema(_USER_SCHEMA, user_input or {}),
                 errors=errors,
+            )
+
+    class CollectorOptionsFlow(OptionsFlowWithReload):
+        """Configure and verify the selected collector destination."""
+
+        async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+            options = self.config_entry.options
+            if user_input is not None:
+                if not user_input[CONF_ENABLED]:
+                    return self.async_create_entry(title="", data={**options, CONF_ENABLED: False})
+                self._backend = user_input[CONF_BACKEND]
+                self._token = options.get(CONF_INGEST_TOKEN) or token_urlsafe(32)
+                return await self.async_step_storage()
+
+            schema = vol.Schema({
+                vol.Required(CONF_ENABLED, default=options.get(CONF_ENABLED, DEFAULT_ENABLED)): bool,
+                vol.Required(CONF_BACKEND, default=options.get(CONF_BACKEND, "local")): SelectSelector(
+                    SelectSelectorConfig(options=list(BACKENDS), translation_key=CONF_BACKEND)
+                ),
+            })
+            return self.async_show_form(step_id="init", data_schema=schema)
+
+        async def async_step_storage(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+            options = self.config_entry.options
+            errors = {}
+            if user_input is not None:
+                config = {
+                    **user_input,
+                    CONF_ENABLED: True,
+                    CONF_BACKEND: self._backend,
+                    CONF_INGEST_TOKEN: self._token,
+                }
+                try:
+                    backend = build_backend(config, async_get_clientsession(self.hass))
+                    await backend.async_test_connection()
+                except MissingSmbDependency:
+                    errors["base"] = "missing_smb_dependency"
+                except StorageError:
+                    errors["base"] = "cannot_write_storage"
+                else:
+                    return self.async_create_entry(title="", data=config)
+            password = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+            if self._backend == "local":
+                schema = vol.Schema({vol.Required(CONF_PATH, default=DEFAULT_LOCAL_PATH): str})
+            elif self._backend == "webdav":
+                schema = vol.Schema({
+                    vol.Required(CONF_URL): str,
+                    vol.Optional(CONF_USERNAME): str,
+                    vol.Optional(CONF_PASSWORD): password,
+                })
+            else:
+                schema = vol.Schema({
+                    vol.Required(CONF_HOST): str,
+                    vol.Required(CONF_SHARE): str,
+                    vol.Optional(CONF_PATH): str,
+                    vol.Required(CONF_PORT, default=DEFAULT_SMB_PORT): vol.All(int, vol.Range(min=1, max=65535)),
+                    vol.Required(CONF_ENCRYPT, default=True): bool,
+                    vol.Required(CONF_USERNAME): str,
+                    vol.Required(CONF_PASSWORD): password,
+                })
+            previous = options if options.get(CONF_BACKEND) == self._backend else {}
+            return self.async_show_form(
+                step_id="storage",
+                data_schema=self.add_suggested_values_to_schema(schema, user_input or previous),
+                errors=errors,
+                description_placeholders={"upload_path": UPLOAD_API_PATH, "ingest_token": self._token},
             )

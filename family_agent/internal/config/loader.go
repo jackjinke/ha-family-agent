@@ -43,6 +43,8 @@ func LoadFromFiles(hubPath, nodesPath, membersPath, policyPath string) (*Bundle,
 				CurationQueueSize:    64,
 			},
 			HomeAssistant: HomeAssistantConfig{Mode: "supervisor"},
+			LANServer:     LANServerConfig{ListenAddr: ":8443", NodeTokenEnv: "FAMILY_AGENT_NODE_TOKEN"},
+			Voiceprint:    VoiceprintConfig{Adapter: "spectral", Threshold: 0.80, Margin: 0.08},
 		},
 		Members: MembersConfig{
 			UnenrolledPolicy: UnenrolledPolicyConfig{
@@ -167,6 +169,15 @@ func (c HubConfig) validate() error {
 	}
 	if _, err := time.LoadLocation(zone); err != nil {
 		return fmt.Errorf("household.timezone %q must be an IANA timezone: %w", zone, err)
+	}
+	if c.Voiceprint.Threshold < 0 || c.Voiceprint.Threshold > 1 {
+		return fmt.Errorf("voiceprint.threshold must be between 0 and 1, got %v", c.Voiceprint.Threshold)
+	}
+	if c.Voiceprint.Margin < 0 || c.Voiceprint.Margin >= 1 {
+		return fmt.Errorf("voiceprint.margin must be in [0, 1), got %v", c.Voiceprint.Margin)
+	}
+	if c.LANServer.Enabled && (strings.TrimSpace(c.LANServer.CertFile) == "" || strings.TrimSpace(c.LANServer.KeyFile) == "") {
+		return errors.New("lan_server.enabled requires both cert_file and key_file")
 	}
 	return nonNegative(
 		numericField{"llm.max_tool_rounds", c.LLM.MaxToolRounds},

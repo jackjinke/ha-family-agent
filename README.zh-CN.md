@@ -6,7 +6,7 @@
 
 **HA Family Agent** 是一个面向 **Home Assistant** 的开源、轻量级 **Go** 家庭语音 AI 中心及配套硬件/唤醒词工具箱。它将分布在全屋多个房间的 ESP32-S3 语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
 
-> **项目当前状态**：**Phase 1（Go 核心中心 + HACS 极薄 Bridge 集成）**已完成实现并通过离线全链路测试（`go test -race ./...`、`pytest` 与 `CGO_ENABLED=0` 双架构交叉编译）。下一阶段推进 Phase 2（ESPHome 通用固件包、采集器、`wakeword/` 工具箱与 `direct_ws` 邻近唤醒）。
+> **项目当前状态**：四大支柱均已完成实现并通过离线全链路验证：Go 核心中心（`go test -race ./...` 与 `CGO_ENABLED=0` 双架构交叉编译）、HACS Bridge 集成与可选采集器（`pytest`）、支持内置加密 OTA 与 `direct_ws` 的 Waveshare ESP32-S3 通用固件包（`esphome config`），以及 Recipe 驱动的 `wakeword/` 工具箱（`pytest`）。
 
 ---
 
@@ -16,8 +16,8 @@
 - **多房间与大区多节点就近唤醒**：支持在客厅/餐厅等开放大区放置多个 **节点（Node）** 并编入同一个 **声学邻近组（Acoustic Group）**，按相对本底噪声的最高语音信噪比（SNR，通常即离说话人最近）仅激活单个节点。
 - **多成员扩展与未注册开放唤醒**：支持按表自由扩展家庭 **成员（Member）** 与 **角色（Role：`adult` / `senior` / `child`）**，提供差异化语速、停顿容忍、权限裁剪与个人记忆隔离；同时保证**未注册声音（`Unenrolled`）**只要准确唤醒即可安全使用家庭共享能力，绝不泄露个人隐私记忆。
 - **默认拒绝的 Home Assistant 安全守卫**：所有设备控制必须经过声明式 **守卫策略（Guard Policy：`ha-policy.yaml`）**——默认禁止原始 `lock` / `cover` / `camera` / `alarm_control_panel` 操作，强制参数不变量（如灯光平滑过渡 `transition: 0.5`），并将门窗互锁等敏感动作限定在已批准的受控脚本内。
-- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合快慢路径分流与本地预缓存同音色 **过渡语（Placeholder）** 消除慢工具调用时的等待冷场（Phase 1 接入 HA Assist 流式 TTS 并以实测首字延迟为准；Phase 2 直连 WebSocket 目标 `< 50 ms` 起播）。
-- **闭环唤醒词工具链**：同仓提供通用 ESPHome 节点固件包、可选开启的音频/交互诊断采集器，以及 Recipe 驱动的 `microWakeWord` 训练、验证集校准与物理硬件在环（HIL）评测套件。
+- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合快慢路径分流与本地预缓存同音色 **过渡语（Placeholder）** 消除慢工具调用时的等待冷场（同时支持 HA Assist 流式 TTS 与 `direct_ws` 分块低延迟播报）。
+- **闭环唤醒词与安全固件工作流**：同仓提供通用 Waveshare ESP32-S3 ESPHome 固件包（采用 ESPHome 内置 Noise 加密 OTA、可选零 eFuse RSA-3072 固件签名校验与双分区 `safe_mode` 自动回滚）、可选开启的音频/交互诊断采集器，以及 Recipe 驱动的 `microWakeWord` 训练、验证集校准与物理硬件在环（HIL）评测套件。
 
 ---
 
@@ -42,7 +42,7 @@ flowchart LR
 |---|---|---|---|
 | **家庭 Agent 中心** | `family_agent/` | Go Home Assistant Add-on：6 个深模块、声明式 `haguard`、SQLite L0–L3 记忆、定时调度器、Responses API 循环与内嵌 HA Ingress 管理页 | HAOS 预编译多架构容器（~25–45 MB 内存） |
 | **HA 集成** | `custom_components/ha_family_agent/` | 极薄 HACS 集成：流式 `ConversationEntity`、MiMo/Hub `STT`/`TTS` 代理（含缓存过渡语），以及默认关闭的可选 `collector/`（支持本地 `/media` / SMB / WebDAV） | Home Assistant Core（Python） |
-| **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、Phase 2 `proximity_wake`） | ESP32-S3（ESPHome） |
+| **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、`proximity_wake`） | ESP32-S3（ESPHome） |
 | **唤醒词套件** | `wakeword/` | Recipe 驱动的多人群 TTS 合成、流式 INT8 `microWakeWord` 训练、仅验证集校准与 Fail-closed 物理 HIL 评测/压测平台 | 开发工作站（`uv` Python） |
 
 ## 部署模型（开源引擎 + 私有配置）
@@ -52,8 +52,8 @@ HAOS Add-on 清单（`family_agent/config.yaml`、`Dockerfile`）与 HACS 集成
 
 1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
 2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（按需开启可选音频采集器）。
-3. **配置 Assist 语音管线**：在 Home Assistant Assist 管线中将对话、STT 与 TTS 均选择为 **HA Family Agent**，**关闭「优先本地处理指令」（`prefer_local_intents: false`）**，并避免为受控设备配置冲突的句式触发自动化，确保所有控制指令统一经过 `haguard` 守卫。Phase 1 直接兼容现有 ESPHome 语音卫星，**无需重刷固件**。
-4. **可选自定义唤醒词与 Phase 2 多节点固件**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中）；Phase 2 引入客厅多节点邻近唤醒固件组件。
+3. **配置 Assist 语音管线**：在 Home Assistant Assist 管线中将对话、STT 与 TTS 均选择为 **HA Family Agent**，**关闭「优先本地处理指令」（`prefer_local_intents: false`）**，并避免为受控设备配置冲突的句式触发自动化，确保所有控制指令统一经过 `haguard` 守卫。现有 ESPHome 语音卫星可通过 HACS Bridge 直接接入；刷入 `firmware/` 后还可启用基于 WSS/mTLS 的多节点邻近唤醒。
+4. **可选自定义唤醒词与直连卫星固件**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中），并通过 `firmware/` 部署多节点邻近唤醒与内置加密 OTA。
 
 ---
 
@@ -69,12 +69,13 @@ HAOS Add-on 清单（`family_agent/config.yaml`、`Dockerfile`）与 HACS 集成
 
 ## 仓库自检
 
-在仓库根目录执行完整 Phase 1 验证门槛：
+在仓库根目录执行完整验证门槛：
 
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
 (cd family_agent && go vet ./... && go test -race ./...)
 uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
+(cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
 ```
 
 ---

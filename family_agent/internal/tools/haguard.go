@@ -31,11 +31,11 @@ type HAGuard struct {
 }
 
 type domainRule struct {
-	services []string
-	required map[string]any
-	bounds   map[string]numericBounds
+	services        []string
+	allowedEntities []string
+	required        map[string]any
+	bounds          map[string]numericBounds
 }
-
 type numericBounds struct{ min, max *big.Rat }
 
 type approvedScript struct {
@@ -91,7 +91,12 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 			}
 			bounds[key] = numericBounds{min: min, max: max}
 		}
-		g.domainRules[name] = domainRule{services: slices.Clone(rule.AllowedServices), required: required, bounds: bounds}
+		g.domainRules[name] = domainRule{
+			services:        slices.Clone(rule.AllowedServices),
+			allowedEntities: slices.Clone(rule.AllowedEntities),
+			required:        required,
+			bounds:          bounds,
+		}
 	}
 	for role, override := range policy.RoleOverrides {
 		if override.Scope != "" && override.Scope != "current_room_only" {
@@ -309,6 +314,9 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 		d, name, ok := strings.Cut(id, ".")
 		if !ok || d != req.Domain || !haSlug(name) {
 			return deny("deny.entity_not_exposed", "A target entity is not valid for that service domain.")
+		}
+		if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, id) {
+			return deny("deny.entity_not_allowlisted", "A target entity is outside the explicit domain allowlist.")
 		}
 		if g.bus == nil {
 			return deny("deny.entity_not_exposed", "A target entity is not confirmed exposed to Assist.")

@@ -15,16 +15,21 @@ panel_icon: "mdi:account-voice"
 panel_title: "Family Agent"
 ports:
   "8099/tcp": null
+  "8443/tcp": 8443
+ports_description:
+  "8443/tcp": "LAN TLS server for certificate-authenticated ESPHome OTA and direct_ws satellites"
 map: ["addon_config:ro"]
 options:
   config_dir: "/config"
   log_level: "info"
   api_token: ""
+  node_token: ""
   llm_api_key: ""
   speech_api_key: ""
 schema:
   config_dir: "str"
   log_level: "str"
   api_token: "password?"
+  node_token: "password?"
   llm_api_key: "password?"
   speech_api_key: "password?"

@@ -57,3 +57,17 @@ jobs:
         run: python3 -m pip install --no-cache-dir pytest aiohttp pyyaml
       - name: Run isolated HACS integration tests
         run: pytest -v custom_components/ha_family_agent/tests/
+
+  wakeword-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install wakeword toolkit test dependencies
+        run: python3 -m pip install --no-cache-dir pytest pyyaml
+      - name: Run wakeword toolkit tests
+        working-directory: wakeword
+        run: PYTHONPATH=src pytest -v tests/

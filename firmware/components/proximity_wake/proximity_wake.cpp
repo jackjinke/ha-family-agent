@@ -1,0 +1,621 @@
+#include "proximity_wake.h"
+
+#ifdef USE_PROXIMITY_WAKE_WS
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string_view>
+#include <utility>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+#include "mbedtls/base64.h"
+
+namespace esphome::proximity_wake {
+
+static constexpr char TAG[] = "proximity_wake";
+static constexpr unsigned WINDOW_SAMPLES = 320;  // 20 ms at 16 kHz.
+static constexpr unsigned START_SILENCE_WINDOWS = 200;
+static constexpr unsigned END_SILENCE_WINDOWS = 43;
+static constexpr unsigned MAX_CAPTURE_WINDOWS = 600;
+static constexpr uint32_t DECISION_TIMEOUT_MS = 2500;
+static constexpr uint32_t CAPTURE_TIMEOUT_MS = 13000;
+static constexpr size_t MAX_PLAYBACK_BYTES = 1024 * 1024;
+static constexpr size_t MAX_PLAYBACK_CHUNKS = 128;
+
+namespace {
+
+uint16_t le16(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+uint32_t le32(const uint8_t *p) { return uint32_t(le16(p)) | (uint32_t(le16(p + 2)) << 16); }
+
+bool pcm_bounds(const uint8_t *wav, size_t size, size_t &begin, size_t &end) {
+  if (size < 12 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0 ||
+      le32(wav + 4) != size - 8) {
+    return false;
+  }
+  bool pcm = false;
+  for (size_t offset = 12; offset + 8 <= size;) {
+    const auto *header = wav + offset;
+    const size_t length = le32(header + 4);
+    offset += 8;
+    if (length > size - offset) {
+      return false;
+    }
+    if (memcmp(header, "fmt ", 4) == 0) {
+      const auto *format = wav + offset;
+      pcm = length >= 16 && le16(format) == 1 && le16(format + 2) == 1 &&
+            le32(format + 4) == 16000 && le16(format + 12) == 2 && le16(format + 14) == 16;
+    } else if (memcmp(header, "data", 4) == 0) {
+      begin = offset;
+      end = offset + length;
+      return pcm && length != 0 && (length & 1U) == 0;
+    }
+    offset += length + (length & 1U);
+  }
+  return false;
+}
+
+}  // namespace
+
+void ProximityWake::setup() {
+  this->socket_started_ = this->socket_.start(this->url_.c_str(), this->ca_certificate_, this->token_,
+                                            this->client_certificate_, this->client_key_);
+  if (!this->socket_started_) {
+    ESP_LOGE(TAG, "Could not initialize direct_ws");
+    this->mark_failed();
+  }
+}
+
+void ProximityWake::dump_config() {
+  ESP_LOGCONFIG(TAG, "Proximity wake: %s (node %s)", this->socket_started_ ? "configured" : "unavailable",
+                this->node_id_.c_str());
+}
+
+bool ProximityWake::ws_connected() const {
+  return this->hello_acked_ && this->connection_ == this->socket_.connection();
+}
+
+bool ProximityWake::send_(const char *type, const json::json_build_t &fields, uint32_t flush_capture) {
+  return this->socket_.send(json::build_json([&](JsonObject root) {
+    root["type"] = type;
+    fields(root);
+  }), flush_capture);
+}
+
+bool ProximityWake::claim_wake(const std::string &phrase) {
+  if (this->is_active()) {
+    this->on_cancel("fresh_wake");
+  }
+  if (!this->ws_connected()) {
+    return false;
+  }
+  if (++this->next_claim_id_ == 0) {
+    ++this->next_claim_id_;
+  }
+  this->claim_id_ = this->next_claim_id_;
+  this->phase_ = Phase::CLAIMING;
+  this->claim_sent_at_ = millis();
+  const float rms = this->published_rms_.load(std::memory_order_relaxed);
+  const float noise = this->published_noise_.load(std::memory_order_relaxed);
+  if (!this->send_("wake_claim", [&](JsonObject root) {
+        root["node_id"] = this->node_id_;
+        root["wake_word"] = phrase;
+        root["speech_rms_db"] = rms;
+        root["rms_dbfs"] = rms;
+        root["noise_floor_db"] = noise;
+        root["snr_db"] = rms - noise;
+        root["client_ts_ms"] = this->claim_sent_at_;
+        root["claim_id"] = this->claim_id_;
+      })) {
+    this->clear_turn_();
+    return false;
+  }
+  return true;
+}
+
+bool ProximityWake::start_follow_up() {
+  if (!this->follow_up_armed()) {
+    return false;
+  }
+  if (this->expire_lease_(millis())) {
+    return false;
+  }
+  if (!this->ws_connected()) {
+    this->clear_turn_();
+    return false;
+  }
+  this->phase_ = Phase::FOLLOW_UP_PENDING;
+  this->follow_up_sent_at_ = millis();
+  if (!this->send_("follow_up_start", [&](JsonObject root) {
+        root["node_id"] = this->node_id_;
+        root["hub_conversation_id"] = this->hub_conversation_id_;
+        root["lease_id"] = this->lease_id_;
+        root["generation"] = this->active_generation_;
+      })) {
+    this->clear_turn_();
+    return false;
+  }
+  return true;
+}
+
+void ProximityWake::on_cancel(const char *reason) {
+  const bool had_turn = this->is_active();
+  this->phase_ = Phase::IDLE;
+  this->stop_capture_();
+  this->socket_.set_capture(0);
+  if (had_turn && this->ws_connected()) {
+    this->send_("turn_cancel", [&](JsonObject root) {
+      root["turn_id"] = this->turn_id_;
+      root["lease_id"] = this->lease_id_;
+      root["reason"] = reason;
+    });
+  }
+  this->clear_turn_();
+}
+
+void ProximityWake::clear_turn_() {
+  this->phase_ = Phase::IDLE;
+  this->claim_id_ = 0;
+  this->active_generation_ = 0;
+  this->lease_id_.clear();
+  this->turn_id_.clear();
+  this->hub_conversation_id_.clear();
+  this->lease_deadline_ms_ = 0;
+  this->lease_ttl_ms_ = 30000;
+  this->heartbeat_due_at_ = 0;
+  for (auto &hb : this->pending_heartbeats_) {
+    hb = {};
+  }
+  this->stop_capture_();
+  this->socket_.set_capture(0);
+  this->stop_playback_();
+}
+
+bool ProximityWake::renew_lease_(uint32_t sent_at, uint32_t ttl_ms) {
+  const bool first_grant = (this->lease_deadline_ms_ == 0);
+  // Signed tick comparisons are unambiguous only within half the rollover period.
+  this->lease_ttl_ms_ = ttl_ms <= uint32_t(INT32_MAX) ? ttl_ms : 0;
+  // The hub cannot have granted the lease before our request was sent.
+  uint32_t candidate = sent_at + this->lease_ttl_ms_;
+  if (candidate == 0) {
+    --candidate;  // Keep zero reserved for an absent lease.
+  }
+  if (first_grant || static_cast<int32_t>(candidate - this->lease_deadline_ms_) > 0) {
+    this->lease_deadline_ms_ = candidate;
+  }
+  this->heartbeat_interval_ = std::max<uint32_t>(100, this->lease_ttl_ms_ / 3);
+  const uint32_t next_due = sent_at + this->heartbeat_interval_;
+  if (first_grant || static_cast<int32_t>(next_due - this->heartbeat_due_at_) > 0) {
+    this->heartbeat_due_at_ = next_due;
+  }
+  return !this->expire_lease_(millis());
+}
+bool ProximityWake::expire_lease_(uint32_t now) {
+  if (this->lease_deadline_ms_ == 0 || static_cast<int32_t>(now - this->lease_deadline_ms_) < 0) {
+    return false;
+  }
+  ESP_LOGW(TAG, "Wake lease expired");
+  this->clear_turn_();
+  this->wake_yield_.trigger();
+  return true;
+}
+
+void ProximityWake::fail_turn_(const char *reason) {
+  ESP_LOGW(TAG, "Direct turn ended: %s", reason);
+  this->on_cancel(reason);
+  this->wake_yield_.trigger();
+}
+
+void ProximityWake::start_capture_(const char *turn_id) {
+  if (turn_id == nullptr || *turn_id == '\0') {
+    this->fail_turn_("missing_turn_id");
+    return;
+  }
+  this->turn_id_ = turn_id;
+  this->phase_ = Phase::CAPTURING;
+  this->capture_started_at_ = millis();
+  this->arm_capture_();
+  // Acquire an RX listener before the board releases the wake detector's one.
+  this->microphone_->start();
+  this->wake_grant_.trigger();
+}
+
+void ProximityWake::arm_capture_() {
+  if (++this->next_capture_ == 0) {
+    ++this->next_capture_;
+  }
+  this->vad_.store(Vad::QUIET);
+  this->socket_.set_capture(this->next_capture_);
+  this->capture_.store(this->next_capture_);
+}
+
+uint32_t ProximityWake::stop_capture_() {
+  const auto capture = this->capture_.exchange(0);
+  if (capture != 0) {
+    this->microphone_->stop();
+  }
+  return capture;
+}
+
+void ProximityWake::finish_capture_() {
+  const auto capture = this->stop_capture_();
+  this->phase_ = Phase::PROCESSING;
+  if (this->send_("audio_end", [&](JsonObject root) {
+        root["turn_id"] = this->turn_id_;
+        root["language"] = this->language_;
+      }, capture)) {
+    this->capture_end_.trigger();
+  } else {
+    this->fail_turn_("audio_end_failed");
+  }
+}
+
+void ProximityWake::feed_audio(const uint8_t *data, size_t size) {
+  if (!this->socket_started_) {
+    return;
+  }
+  size &= ~size_t(1);
+  const auto capture = this->capture_.load();
+  if (capture != 0) {
+    const auto vad = this->vad_.load(std::memory_order_relaxed);
+    if (vad == Vad::END || vad == Vad::NO_SPEECH || vad == Vad::OVERFLOW) {
+      return;
+    }
+    if (!this->socket_.push_audio(capture, data, size)) {
+      this->vad_.store(Vad::OVERFLOW);
+      return;
+    }
+  }
+  this->observe_audio_(data, size, capture);
+}
+
+void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t capture) {
+  if (capture != this->observed_capture_) {
+    this->observed_capture_ = capture;
+    this->sample_squares_ = 0;
+    this->sample_count_ = 0;
+    this->capture_windows_ = 0;
+    this->quiet_windows_ = 0;
+    this->heard_speech_ = false;
+  }
+  for (size_t i = 0; i < size; i += 2) {
+    const int32_t sample = static_cast<int16_t>(le16(data + i));
+    this->sample_squares_ += sample * sample;
+    if (++this->sample_count_ != WINDOW_SAMPLES) {
+      continue;
+    }
+    const float energy = static_cast<float>(this->sample_squares_) / (WINDOW_SAMPLES * 32768.0f * 32768.0f);
+    const float dbfs = 10.0f * log10f(std::max(energy, 1e-9f));
+    this->sample_squares_ = 0;
+    this->sample_count_ = 0;
+    if (capture == 0) {
+      // Fast attack retains the wake syllable; a slow upward floor rejects it.
+      const float rate = dbfs < this->noise_floor_ ? 0.025f : 0.002f;
+      this->noise_floor_ += rate * (dbfs - this->noise_floor_);
+      this->speech_rms_ += (dbfs > this->speech_rms_ ? 0.55f : 0.10f) * (dbfs - this->speech_rms_);
+      this->published_noise_.store(this->noise_floor_, std::memory_order_relaxed);
+      this->published_rms_.store(this->speech_rms_, std::memory_order_relaxed);
+      continue;
+    }
+    ++this->capture_windows_;
+    if (dbfs >= std::max(this->noise_floor_ + 10.0f, -62.0f)) {
+      this->quiet_windows_ = 0;
+      this->heard_speech_ = true;
+    } else {
+      ++this->quiet_windows_;
+    }
+    Vad vad = this->heard_speech_ ? Vad::SPEECH : Vad::QUIET;
+    if (this->heard_speech_ && (this->quiet_windows_ >= END_SILENCE_WINDOWS ||
+                                this->capture_windows_ >= MAX_CAPTURE_WINDOWS)) {
+      vad = Vad::END;
+    } else if (!this->heard_speech_ && this->capture_windows_ >= START_SILENCE_WINDOWS) {
+      vad = Vad::NO_SPEECH;
+    }
+    if (this->capture_.load() != capture) {
+      return;
+    }
+    this->vad_.store(vad);
+    if (vad == Vad::END || vad == Vad::NO_SPEECH) {
+      return;
+    }
+  }
+}
+
+void ProximityWake::handle_message_(JsonObject root) {
+  const std::string_view type = root["type"] | "";
+  const uint32_t generation = root["generation"] | 0U;
+  if (type == "hello_ack") {
+    if (this->node_id_ != (root["node_id"] | "")) {
+      this->socket_.restart();
+      return;
+    }
+    this->group_generation_ = generation;
+    this->hello_acked_ = true;
+    this->ready_.trigger();
+    return;
+  }
+  if (!this->ws_connected()) {
+    return;
+  }
+  this->expire_lease_(millis());
+  if (type == "wake_grant" || type == "wake_yield") {
+    if (this->phase_ != Phase::CLAIMING || (root["claim_id"] | 0U) != this->claim_id_) {
+      return;
+    }
+    if (type == "wake_yield") {
+      ESP_LOGD(TAG, "Wake yielded: %s", root["reason"] | "unspecified");
+      this->clear_turn_();
+      this->wake_yield_.trigger();
+      return;
+    }
+    const char *lease = root["lease_id"] | "";
+    if (*lease == '\0' || generation == 0 || generation < this->group_generation_) {
+      this->fail_turn_("invalid_wake_grant");
+      return;
+    }
+    this->group_generation_ = generation;
+    this->active_generation_ = generation;
+    this->lease_id_ = lease;
+    if (this->renew_lease_(this->claim_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
+      this->start_capture_(root["turn_id"] | "");
+    }
+    return;
+  }
+  if (type == "generation_update") {
+    if (generation > this->group_generation_) {
+      this->group_generation_ = generation;
+      if (this->active_generation_ != 0 && generation != this->active_generation_) {
+        this->clear_turn_();
+        this->wake_yield_.trigger();
+      }
+    }
+    return;
+  }
+  if (type == "error") {
+    const char *turn = root["turn_id"] | "";
+    if ((*turn != '\0' && this->turn_id_ != turn) ||
+        (!root["generation"].isNull() && generation != this->active_generation_)) {
+      return;
+    }
+    if (this->is_active()) {
+      this->fail_turn_(root["code"] | "hub_error");
+    } else {
+      ESP_LOGW(TAG, "Hub error: %s", root["code"] | "unspecified");
+    }
+    return;
+  }
+  if (this->active_generation_ == 0 || generation != this->active_generation_) {
+    return;
+  }
+  if (type == "heartbeat_ack") {
+    const uint32_t req_id = root["req_id"] | uint32_t{0};
+    if (req_id != 0 && this->lease_id_ == (root["lease_id"] | "") && root["ttl_ms"].is<uint32_t>()) {
+      for (auto &hb : this->pending_heartbeats_) {
+        if (hb.req_id == req_id) {
+          const uint32_t sent_at = hb.sent_at;
+          hb = {};
+          this->renew_lease_(sent_at, root["ttl_ms"].as<uint32_t>());
+          break;
+        }
+      }
+    }
+    return;
+  }
+  if (type == "follow_up_ack") {
+    if (this->phase_ == Phase::FOLLOW_UP_PENDING && this->lease_id_ == (root["lease_id"] | "") &&
+        this->hub_conversation_id_ == (root["hub_conversation_id"] | "")) {
+      if (this->renew_lease_(this->follow_up_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
+        this->start_capture_(root["turn_id"] | "");
+      }
+    }
+    return;
+  }
+  if (this->phase_ != Phase::PROCESSING || this->turn_id_ != (root["turn_id"] | "")) {
+    return;
+  }
+  if (type == "audio_frame" && !this->turn_done_) {
+    this->queue_playback_(root, generation);
+  } else if (type == "turn_done") {
+    this->turn_done_ = true;
+    this->hub_conversation_id_ = root["hub_conversation_id"] | "";
+    this->continue_conversation_ = (root["continue_conversation"] | false) && !this->hub_conversation_id_.empty();
+  }
+}
+
+void ProximityWake::queue_playback_(JsonObject root, uint32_t generation) {
+  const char *encoded = root["audio_b64"] | "";
+  const size_t encoded_size = strlen(encoded);
+  const size_t capacity = (encoded_size / 4) * 3;
+  if (strcmp(root["format"] | "", "wav") != 0 || (root["sample_rate"] | 0U) != 16000 ||
+      capacity == 0 || capacity > MAX_PLAYBACK_BYTES - this->playback_bytes_ ||
+      this->playback_.size() >= MAX_PLAYBACK_CHUNKS) {
+    this->on_playback_done("failed");
+    return;
+  }
+  AudioBytes wave(static_cast<uint8_t *>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  size_t decoded = 0;
+  size_t begin = 0;
+  size_t end = 0;
+  if (!wave || mbedtls_base64_decode(wave.get(), capacity, &decoded,
+                                     reinterpret_cast<const uint8_t *>(encoded), encoded_size) != 0 ||
+      !pcm_bounds(wave.get(), decoded, begin, end)) {
+    this->on_playback_done("failed");
+    return;
+  }
+  this->playback_bytes_ += capacity;
+  this->playback_.push_back(PlaybackChunk{std::move(wave), begin, end, capacity, generation});
+}
+
+void ProximityWake::pump_playback_() {
+  while (!this->playback_.empty()) {
+    auto &chunk = this->playback_.front();
+    if (chunk.generation != this->active_generation_) {
+      this->playback_bytes_ -= chunk.capacity;
+      this->playback_.pop_front();
+      continue;
+    }
+    if (!this->microphone_->is_stopped()) {
+      return;
+    }
+    const uint32_t now = millis();
+    if (this->expire_lease_(now)) {
+      return;
+    }
+    if (!this->playback_open_) {
+      this->playback_open_ = true;
+      this->playback_started_at_ = now;
+      this->speaker_->set_audio_stream_info(audio::AudioStreamInfo(16, 1, 16000));
+      this->speaker_->start();
+      this->playback_start_.trigger();
+      return;
+    }
+    if (!this->speaker_->is_running() || this->speaker_->get_pause_state()) {
+      if (now - this->playback_started_at_ > 2500) {
+        this->on_playback_done("failed");
+      } else if (this->speaker_->is_stopped()) {
+        this->speaker_->start();
+      }
+      return;
+    }
+    // Copy only as much as DMA can currently consume, after checking the lease
+    // at the sink as well as on receipt. Never wait on the ESPHome main loop.
+    const size_t written = this->speaker_->play(chunk.wav.get() + chunk.offset, chunk.end - chunk.offset, 0);
+    chunk.offset += written;
+    this->played_audio_ |= written != 0;
+    if (chunk.offset != chunk.end) {
+      return;
+    }
+    this->playback_bytes_ -= chunk.capacity;
+    this->playback_.pop_front();
+  }
+  if (this->expire_lease_(millis())) {
+    return;
+  }
+  if (!this->turn_done_) {
+    return;
+  }
+  if (!this->speaker_->is_stopped()) {
+    if (!this->draining_) {
+      this->speaker_->finish();
+      this->draining_ = true;
+    }
+    return;
+  }
+  this->on_playback_done(this->played_audio_ && this->draining_ ? "confirmed_completed" : "failed");
+}
+
+void ProximityWake::stop_playback_() {
+  this->playback_.clear();
+  this->playback_bytes_ = 0;
+  this->turn_done_ = false;
+  this->continue_conversation_ = false;
+  this->played_audio_ = false;
+  this->draining_ = false;
+  if (this->playback_open_) {
+    this->playback_open_ = false;
+    this->speaker_->stop();
+    this->playback_stop_.trigger();
+  }
+}
+
+void ProximityWake::on_playback_done(const char *status) {
+  if (this->phase_ != Phase::PROCESSING) {
+    return;
+  }
+  const bool sent = this->ws_connected() && this->send_("playback_ack", [&](JsonObject root) {
+    root["turn_id"] = this->turn_id_;
+    root["lease_id"] = this->lease_id_;
+    root["status"] = status;
+    root["generation"] = this->active_generation_;
+    root["lease_generation"] = this->active_generation_;
+  });
+  if (sent && strcmp(status, "confirmed_completed") == 0 && this->continue_conversation_) {
+    this->phase_ = Phase::FOLLOW_UP_ARMED;
+    this->stop_playback_();
+  } else if (!this->turn_done_) {
+    this->on_cancel("playback_failed");
+  } else {
+    this->clear_turn_();
+  }
+  this->turn_idle_.trigger();
+}
+
+void ProximityWake::loop() {
+  const uint32_t connection = this->socket_.connection();
+  if (this->connection_ != connection) {
+    const bool was_active = this->is_active();
+    this->connection_ = connection;
+    this->hello_acked_ = false;
+    this->group_generation_ = 0;
+    this->clear_turn_();
+    if (was_active) {
+      this->wake_yield_.trigger();
+    }
+    if ((connection & 1U) != 0) {
+      this->send_("hello", [&](JsonObject root) {
+        root["node_id"] = this->node_id_;
+        root["firmware_version"] = this->firmware_version_;
+      });
+    }
+  }
+  if (this->expire_lease_(millis())) {
+    return;
+  }
+
+  AudioBytes message;
+  size_t size;
+  while (this->socket_.receive(message, size, connection)) {
+    if (this->socket_.connection() != connection) {
+      return;
+    }
+    if (!json::parse_json(message.get(), size, [&](JsonObject root) {
+          this->handle_message_(root);
+          return true;
+        })) {
+      this->socket_.restart();
+      return;
+    }
+  }
+  if (this->socket_.connection() != connection || !this->is_active()) {
+    return;
+  }
+  const uint32_t now = millis();
+  if (this->expire_lease_(now)) {
+    return;
+  }
+  if ((this->phase_ == Phase::CLAIMING && now - this->claim_sent_at_ > DECISION_TIMEOUT_MS) ||
+      (this->phase_ == Phase::FOLLOW_UP_PENDING && now - this->follow_up_sent_at_ > DECISION_TIMEOUT_MS)) {
+    this->fail_turn_("decision_timeout");
+    return;
+  }
+  if (!this->lease_id_.empty() && static_cast<int32_t>(now - this->heartbeat_due_at_) >= 0) {
+    if (++this->heartbeat_seq_ == 0) {
+      ++this->heartbeat_seq_;
+    }
+    const uint32_t req_id = this->heartbeat_seq_;
+    this->heartbeat_due_at_ = now + this->heartbeat_interval_;
+    auto &slot = this->pending_heartbeats_[req_id % MAX_PENDING_HEARTBEATS];
+    slot = PendingHeartbeat{req_id, now};
+    if (!this->send_("heartbeat", [&](JsonObject root) {
+          root["lease_id"] = this->lease_id_;
+          root["req_id"] = req_id;
+        })) {
+      slot = {};
+    }
+  }
+  if (this->phase_ == Phase::CAPTURING) {
+    const auto vad = this->vad_.load();
+    if (vad == Vad::OVERFLOW || vad == Vad::NO_SPEECH || now - this->capture_started_at_ > CAPTURE_TIMEOUT_MS) {
+      this->fail_turn_(vad == Vad::OVERFLOW ? "audio_overflow" : "capture_timeout");
+    } else if (vad == Vad::END) {
+      this->finish_capture_();
+    }
+  } else if (this->phase_ == Phase::PROCESSING) {
+    this->pump_playback_();
+  }
+}
+
+}  // namespace esphome::proximity_wake
+
+#endif

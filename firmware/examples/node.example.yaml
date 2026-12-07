@@ -1,0 +1,38 @@
+# Copy to a private overlay and keep all credentials and model files there.
+substitutions:
+  device_name: living-room-satellite
+  friendly_name: Living Room Satellite
+  node_id: living_room_satellite
+  project_name: ha_family_agent.satellite
+  firmware_version: '0.1.0'
+  wifi_ssid: !secret wifi_ssid
+  wifi_password: !secret wifi_password
+  # The board's native OTA encryption reuses this API key.
+  api_encryption_key: !secret api_encryption_key
+
+  direct_ws_ca_cert_path: certs/lan-ca.crt
+  direct_ws_url: 'wss://192.0.2.10:8443/ws/node'
+  direct_ws_token: !secret direct_ws_token
+  # For mutual TLS, replace the bearer token with both client credential paths.
+  # direct_ws_client_cert_path: certs/node-client.crt
+  # direct_ws_client_key_path: certs/node-client-private
+  wake_phrase_label: hey_family
+  wake_model_path: models/hey_family.json
+  # Wake audio uploads are optional and disabled by default.
+  # wake_upload_url: 'https://example.invalid/api/ha_family_agent/collector/upload'
+  # wake_upload_token: !secret wake_upload_token
+  # wake_upload_ca_cert_path: certs/lan-ca.crt
+  # nearmiss_model_path: models/near_miss.json
+
+packages:
+  waveshare_board: !include ../boards/waveshare-esp32-s3-audio.yaml
+
+# Optional: omit this esp32 block if not using signed OTA images.
+esp32:
+  framework:
+    advanced:
+      # Software-only checks; no Secure Boot eFuse programming.
+      signed_ota_verification:
+        signing_scheme: rsa3072
+        verification_keys:
+          - certs/ota-signing-public.crt

@@ -48,7 +48,6 @@ type Deps struct {
 	IngressUI            http.Handler
 	IsTrustedIngressPeer func(remoteAddr string) bool
 }
-
 type Server struct {
 	deps    Deps
 	handler http.Handler
@@ -69,6 +68,9 @@ func NewServer(deps Deps) *Server {
 	api.HandleFunc("GET /api/v1/nodes", s.listNodes)
 	api.HandleFunc("GET /api/v1/members", s.listMembers)
 	api.HandleFunc("POST /api/v1/members", s.upsertMember)
+	api.HandleFunc("GET /api/v1/voiceprints", s.listVoiceprints)
+	api.HandleFunc("POST /api/v1/members/{member_id}/voiceprints", s.enrollVoiceprint)
+	api.HandleFunc("DELETE /api/v1/voiceprints/{id}", s.deleteVoiceprint)
 	api.HandleFunc("GET /api/v1/memories", s.listMemories)
 	api.HandleFunc("GET /api/v1/schedules", s.listSchedules)
 	api.HandleFunc("GET /api/v1/audit", s.listAudit)
@@ -106,12 +108,24 @@ func (s *Server) authorized(r *http.Request) bool {
 		return false
 	}
 	// Ingress may manage the hub, but cannot submit turns that assert HA user IDs.
-	switch r.URL.Path {
-	case "/api/v1/members":
+	switch {
+	case r.URL.Path == "/api/v1/members":
 		if !read && r.Method != http.MethodPost {
 			return false
 		}
-	case "/api/v1/nodes", "/api/v1/memories", "/api/v1/schedules", "/api/v1/audit":
+	case r.URL.Path == "/api/v1/voiceprints":
+		if !read {
+			return false
+		}
+	case strings.HasPrefix(r.URL.Path, "/api/v1/voiceprints/"):
+		if r.Method != http.MethodDelete {
+			return false
+		}
+	case strings.HasPrefix(r.URL.Path, "/api/v1/members/") && strings.HasSuffix(r.URL.Path, "/voiceprints"):
+		if r.Method != http.MethodPost {
+			return false
+		}
+	case r.URL.Path == "/api/v1/nodes", r.URL.Path == "/api/v1/memories", r.URL.Path == "/api/v1/schedules", r.URL.Path == "/api/v1/audit":
 		if !read {
 			return false
 		}
@@ -360,7 +374,14 @@ func writeEvent(w http.ResponseWriter, event brain.TurnEvent, supportsContinuati
 		if event.Audit == nil {
 			return errors.New("generation_done is missing its audit")
 		}
-		data = map[string]string{"turn_id": event.Audit.TurnID, "hub_conversation_id": event.Audit.HubConversationID, "status": string(event.Audit.GenerationStatus)}
+		data = map[string]string{
+			"turn_id":             event.Audit.TurnID,
+			"hub_conversation_id": event.Audit.HubConversationID,
+			"status":              string(event.Audit.GenerationStatus),
+			"node_id":             event.Audit.NodeID,
+			"room_id":             event.Audit.RoomID,
+			"speaker_kind":        string(event.Audit.SpeakerKind),
+		}
 	case brain.EventError:
 		data = map[string]string{"error": event.Err.Error()}
 	default:
@@ -547,6 +568,86 @@ func (s *Server) upsertMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type voiceprintManager interface {
+	EnrollSampleWithSource(ctx context.Context, memberID string, pcm16k []byte, sourceArtifact string) (identity.VoiceprintRecord, error)
+	ListVoiceprints(ctx context.Context) ([]identity.VoiceprintRecord, error)
+	DeleteVoiceprint(ctx context.Context, id int64) (bool, error)
+}
+
+func (s *Server) listVoiceprints(w http.ResponseWriter, r *http.Request) {
+	vp, ok := s.deps.Identity.(voiceprintManager)
+	if !ok {
+		writeJSON(w, http.StatusOK, []identity.VoiceprintRecord{})
+		return
+	}
+	records, err := vp.ListVoiceprints(r.Context())
+	if err != nil {
+		requestFailure(w, r, http.StatusInternalServerError, "list voiceprints", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, jsonList(records))
+}
+
+func (s *Server) enrollVoiceprint(w http.ResponseWriter, r *http.Request) {
+	vp, ok := s.deps.Identity.(voiceprintManager)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "voiceprint enrollment unavailable")
+		return
+	}
+	memberID := r.PathValue("member_id")
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSTTBytes+1))
+	if err != nil {
+		requestFailure(w, r, http.StatusBadRequest, "read voiceprint sample", err)
+		return
+	}
+	if len(raw) > maxSTTBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "voiceprint sample exceeds maximum size")
+		return
+	}
+	pcm := raw
+	if speech.IsWAV(raw) {
+		normalized, nerr := speech.NormalizeWAVTo16kMonoPCM16(raw)
+		if nerr != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid WAV sample: %v", nerr))
+			return
+		}
+		pcm, err = speech.StripWAVHeader(normalized)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("strip WAV header: %v", err))
+			return
+		}
+	}
+	rec, err := vp.EnrollSampleWithSource(r.Context(), memberID, pcm, r.Header.Get("X-Source-Artifact"))
+	if err != nil {
+		requestFailure(w, r, http.StatusBadRequest, "enroll voiceprint", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}
+
+func (s *Server) deleteVoiceprint(w http.ResponseWriter, r *http.Request) {
+	vp, ok := s.deps.Identity.(voiceprintManager)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "voiceprint management unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid voiceprint id")
+		return
+	}
+	deleted, err := vp.DeleteVoiceprint(r.Context(), id)
+	if err != nil {
+		requestFailure(w, r, http.StatusInternalServerError, "delete voiceprint", err)
+		return
+	}
+	if !deleted {
+		writeError(w, http.StatusNotFound, "voiceprint not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {

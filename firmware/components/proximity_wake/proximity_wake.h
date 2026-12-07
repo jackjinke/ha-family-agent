@@ -1,0 +1,170 @@
+#pragma once
+
+#include <string>
+
+#include "esphome/core/automation.h"
+#include "esphome/core/component.h"
+#include "proximity_socket.h"
+
+#ifdef USE_PROXIMITY_WAKE_WS
+#include <deque>
+
+#include "esphome/components/json/json_util.h"
+#include "esphome/components/microphone/microphone.h"
+#include "esphome/components/speaker/speaker.h"
+#endif
+
+namespace esphome::proximity_wake {
+
+class ProximityWake : public Component {
+ public:
+  Trigger<> *get_on_wake_grant_trigger() { return &this->wake_grant_; }
+  Trigger<> *get_on_ready_trigger() { return &this->ready_; }
+  Trigger<> *get_on_wake_yield_trigger() { return &this->wake_yield_; }
+  Trigger<> *get_on_capture_end_trigger() { return &this->capture_end_; }
+  Trigger<> *get_on_playback_start_trigger() { return &this->playback_start_; }
+  Trigger<> *get_on_playback_stop_trigger() { return &this->playback_stop_; }
+  Trigger<> *get_on_turn_idle_trigger() { return &this->turn_idle_; }
+
+#ifdef USE_PROXIMITY_WAKE_WS
+  void set_url(const std::string &url) { this->url_ = url; }
+  void set_token(const std::string &token) { this->token_ = token; }
+  void set_node_id(const std::string &node_id) { this->node_id_ = node_id; }
+  void set_ca_certificate(const char *ca) { this->ca_certificate_ = ca; }
+  void set_client_credentials(const char *certificate, const char *key) {
+    this->client_certificate_ = certificate;
+    this->client_key_ = key;
+  }
+  void set_firmware_version(const std::string &version) { this->firmware_version_ = version; }
+  void set_language(const std::string &language) { this->language_ = language; }
+  void set_microphone(microphone::Microphone *mic) { this->microphone_ = mic; }
+  void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
+
+  void setup() override;
+  void loop() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+
+  // I2S worker only. Bounded, non-blocking, and does not allocate.
+  void feed_audio(const uint8_t *data, size_t size);
+
+  // Main loop only. False means no claim was sent.
+  bool claim_wake(const std::string &phrase);
+  bool start_follow_up();
+  void on_cancel(const char *reason = "key1_cancel");
+  void on_playback_done(const char *status);
+  bool ws_connected() const;
+  bool is_configured() const { return true; }
+  bool is_active() const { return this->phase_ != Phase::IDLE; }
+  bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
+  bool permits_rearm() const { return !this->is_active() || this->follow_up_armed(); }
+
+ private:
+  enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED };
+  enum class Vad : uint8_t { QUIET, SPEECH, END, NO_SPEECH, OVERFLOW };
+
+  struct PlaybackChunk {
+    AudioBytes wav;
+    size_t offset;
+    size_t end;
+    size_t capacity;
+    uint32_t generation;
+  };
+
+  void handle_message_(JsonObject root);
+  void start_capture_(const char *turn_id);
+  void arm_capture_();
+  uint32_t stop_capture_();
+  void finish_capture_();
+  void observe_audio_(const uint8_t *data, size_t size, uint32_t capture);
+  void queue_playback_(JsonObject root, uint32_t generation);
+  void pump_playback_();
+  void stop_playback_();
+  void clear_turn_();
+  bool renew_lease_(uint32_t sent_at, uint32_t ttl_ms);
+  bool expire_lease_(uint32_t now);
+  void fail_turn_(const char *reason);
+  bool send_(const char *type, const json::json_build_t &fields, uint32_t flush_capture = 0);
+
+  ProximitySocket socket_;
+  std::string url_;
+  std::string token_;
+  std::string node_id_;
+  std::string firmware_version_;
+  std::string language_;
+  const char *ca_certificate_{nullptr};
+  const char *client_certificate_{nullptr};
+  const char *client_key_{nullptr};
+  microphone::Microphone *microphone_{nullptr};
+  speaker::Speaker *speaker_{nullptr};
+  bool socket_started_{false};
+  uint32_t connection_{0};
+  bool hello_acked_{false};
+  uint32_t next_claim_id_{0};
+  uint32_t claim_id_{0};
+  uint32_t group_generation_{0};
+  uint32_t active_generation_{0};
+  std::string lease_id_;
+  std::string turn_id_;
+  std::string hub_conversation_id_;
+  Phase phase_{Phase::IDLE};
+  uint32_t claim_sent_at_{0};
+  uint32_t follow_up_sent_at_{0};
+  uint32_t capture_started_at_{0};
+  uint32_t lease_deadline_ms_{0};
+  uint32_t lease_ttl_ms_{30000};
+  uint32_t heartbeat_interval_{0};
+  uint32_t heartbeat_due_at_{0};
+  struct PendingHeartbeat {
+    uint32_t req_id{0};
+    uint32_t sent_at{0};
+  };
+  static constexpr size_t MAX_PENDING_HEARTBEATS = 4;
+  PendingHeartbeat pending_heartbeats_[MAX_PENDING_HEARTBEATS]{};
+  uint32_t heartbeat_seq_{0};
+  std::atomic<uint32_t> capture_{0};
+  std::atomic<Vad> vad_{Vad::QUIET};
+  uint32_t next_capture_{0};
+  uint32_t observed_capture_{0};
+  unsigned capture_windows_{0};
+  unsigned quiet_windows_{0};
+  bool heard_speech_{false};
+  uint64_t sample_squares_{0};
+  unsigned sample_count_{0};
+  float noise_floor_{-60.0f};
+  float speech_rms_{-90.0f};
+  std::atomic<float> published_noise_{-60.0f};
+  std::atomic<float> published_rms_{-90.0f};
+
+  std::deque<PlaybackChunk> playback_;
+  size_t playback_bytes_{0};
+  uint32_t playback_started_at_{0};
+  bool playback_open_{false};
+  bool draining_{false};
+  bool turn_done_{false};
+  bool continue_conversation_{false};
+  bool played_audio_{false};
+#else
+  void feed_audio(const uint8_t *, size_t) {}
+  bool claim_wake(const std::string &) { return false; }
+  bool start_follow_up() { return false; }
+  void on_cancel(const char * = "key1_cancel") {}
+  void on_playback_done(const char *) {}
+  bool ws_connected() const { return false; }
+  bool is_configured() const { return false; }
+  bool is_active() const { return false; }
+  bool follow_up_armed() const { return false; }
+  bool permits_rearm() const { return true; }
+
+ private:
+#endif
+  Trigger<> wake_grant_;
+  Trigger<> ready_;
+  Trigger<> wake_yield_;
+  Trigger<> capture_end_;
+  Trigger<> playback_start_;
+  Trigger<> playback_stop_;
+  Trigger<> turn_idle_;
+};
+
+}  // namespace esphome::proximity_wake

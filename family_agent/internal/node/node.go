@@ -38,6 +38,7 @@ type ElectionResult struct {
 	GroupID      string
 	WinnerNodeID string
 	LeaseID      string
+	Generation   uint64
 	ExpiresAt    time.Time
 	Reason       string
 }
@@ -54,6 +55,8 @@ type Manager interface {
 	RenewLeaseWithTTL(leaseID string) (time.Duration, bool)
 	IsLeaseActive(leaseID string) bool
 	LeaseTTL(leaseID string) (time.Duration, bool)
+	LeaseGeneration(leaseID string) (uint64, bool)
+	GroupGeneration(groupID string) uint64
 	ReleaseLease(leaseID string)
 	Profile(nodeID string) (domain.NodeProfile, bool)
 	ProfileByAssistEntity(assistEntityID string) (domain.NodeProfile, bool)

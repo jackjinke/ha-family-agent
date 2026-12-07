@@ -9,7 +9,6 @@ household:
 storage:
   sqlite_path: "/data/family_agent.db"
   placeholder_cache_dir: "/data/placeholders"
-
 llm:
   adapter: "responses"
   base_url: "https://api.example.invalid/v1"
@@ -55,3 +54,25 @@ mcp:
   #   transport: "http"
   #   url: "http://192.0.2.20:8080/mcp"
   #   optional: true
+
+lan_server:
+  enabled: false
+  listen_addr: ":8443"
+  cert_file: "/config/certs/server.crt"
+  key_file: "/config/certs/server.key"
+  # Optional mTLS CA: verifies client certs signed by this CA when presented.
+  # Set require_mtls: true to reject token-only nodes and enforce client certs.
+  # client_ca_file: "/config/certs/ca.crt"
+  require_mtls: false
+  # Single-node households may use node_token_env; multi-node households should
+  # assign per-node secrets via node_token_envs (or mTLS client certs with CN == node_id).
+  node_token_env: "FAMILY_AGENT_NODE_TOKEN"
+  # node_token_envs:
+  #   living_room_sofa: "FAMILY_AGENT_NODE_TOKEN_SOFA"
+  #   living_room_dining: "FAMILY_AGENT_NODE_TOKEN_DINING"
+
+voiceprint:
+  enabled: false
+  adapter: "spectral"
+  threshold: 0.80
+  margin: 0.08

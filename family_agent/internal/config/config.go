@@ -23,6 +23,8 @@ type HubConfig struct {
 	Memory        MemoryConfig        `yaml:"memory"`
 	HomeAssistant HomeAssistantConfig `yaml:"homeassistant"`
 	MCP           MCPConfig           `yaml:"mcp"`
+	LANServer     LANServerConfig     `yaml:"lan_server"`
+	Voiceprint    VoiceprintConfig    `yaml:"voiceprint"`
 }
 
 type HouseholdConfig struct {
@@ -35,7 +37,6 @@ type StorageConfig struct {
 	SQLitePath          string `yaml:"sqlite_path"`
 	PlaceholderCacheDir string `yaml:"placeholder_cache_dir"`
 }
-
 type LLMConfig struct {
 	Adapter        string `yaml:"adapter"`
 	BaseURL        string `yaml:"base_url"`
@@ -89,6 +90,28 @@ type MCPServerConfig struct {
 	Transport string `yaml:"transport"`
 	URL       string `yaml:"url"`
 	Optional  bool   `yaml:"optional"`
+}
+
+type LANServerConfig struct {
+	Enabled       bool              `yaml:"enabled"`
+	ListenAddr    string            `yaml:"listen_addr"`
+	CertFile      string            `yaml:"cert_file"`
+	KeyFile       string            `yaml:"key_file"`
+	ClientCAFile  string            `yaml:"client_ca_file"`
+	RequireMTLS   bool              `yaml:"require_mtls"`
+	NodeTokenEnv  string            `yaml:"node_token_env"`
+	NodeTokens    map[string]string `yaml:"node_tokens"`
+	NodeTokenEnvs map[string]string `yaml:"node_token_envs"`
+}
+
+type VoiceprintConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	Adapter      string   `yaml:"adapter"`
+	ModelVersion string   `yaml:"model_version"`
+	Command      string   `yaml:"command"`
+	Args         []string `yaml:"args"`
+	Threshold    float64  `yaml:"threshold"`
+	Margin       float64  `yaml:"margin"`
 }
 
 type NodesConfig struct {
@@ -182,6 +205,7 @@ type HAPolicyConfig struct {
 
 type DomainRuleConfig struct {
 	AllowedServices []string                     `yaml:"allowed_services"`
+	AllowedEntities []string                     `yaml:"allowed_entities"`
 	RequiredParams  map[string]any               `yaml:"required_params"`
 	ParamBounds     map[string]ParamBoundsConfig `yaml:"param_bounds"`
 }
@@ -214,11 +238,13 @@ type RoleOverrideConfig struct {
 
 // SupervisorOptions holds overrides from the add-on's /data/options.json file.
 type SupervisorOptions struct {
-	ConfigDir    string `json:"config_dir"`
-	LogLevel     string `json:"log_level"`
-	APIToken     string `json:"api_token"`
-	LLMApiKey    string `json:"llm_api_key"`
-	SpeechApiKey string `json:"speech_api_key"`
-	HAUrl        string `json:"ha_url"`
-	HAToken      string `json:"ha_token"`
+	ConfigDir     string `json:"config_dir"`
+	LogLevel      string `json:"log_level"`
+	APIToken      string `json:"api_token"`
+	NodeToken     string `json:"node_token"`
+	LLMApiKey     string `json:"llm_api_key"`
+	SpeechApiKey  string `json:"speech_api_key"`
+	HAUrl         string `json:"ha_url"`
+	HAToken       string `json:"ha_token"`
+	LANListenAddr string `json:"lan_listen_addr"`
 }

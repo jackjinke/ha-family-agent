@@ -260,6 +260,16 @@
       </div>
     </section>
 
+    <section class="panel" aria-labelledby="vp-title">
+      <header class="panel-header"><h2 id="vp-title">Enrolled Member Voiceprints</h2></header>
+      <div class="table-scroll" role="region" aria-labelledby="vp-title" tabindex="0">
+        <table id="vp-table" aria-labelledby="vp-title">
+          <thead><tr><th scope="col">ID</th><th scope="col">Member</th><th scope="col">Model</th><th scope="col">Dim</th><th scope="col">Source</th><th scope="col">Created</th></tr></thead>
+          <tbody id="vp-rows"><tr><td class="empty" colspan="6">Loading voiceprints…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel" aria-labelledby="audit-title">
       <header class="panel-header section-tools">
         <div>
@@ -604,6 +614,18 @@
       }
     }
 
+    async function loadVoiceprints() {
+      try {
+        const vps = await readJSON('./api/v1/voiceprints');
+        renderRows('vp-rows', vps, 6, 'No enrolled voiceprints.', vp => [
+          metric(vp.id), recordID(vp.member_id), recordID(vp.model_version),
+          metric(vp.dim), vp.source_artifact || '—', dateCell(vp.created_at)
+        ]);
+      } catch (error) {
+        notice('vp-rows', 6, `Could not load voiceprints (${error.message}).`, true);
+      }
+    }
+
     auditRefresh.addEventListener('click', loadAudit);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) loadAudit(); });
     setInterval(() => { if (!document.hidden) loadAudit(); }, 5000);
@@ -613,6 +635,7 @@
     loadMembers();
     loadMemories();
     loadSchedules();
+    loadVoiceprints();
     loadAudit();
   </script>
 </body>

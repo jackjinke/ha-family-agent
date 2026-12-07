@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **HA Family Agent** is an open-source, lightweight **Go** voice-agent hub and hardware/training toolkit for **Home Assistant**. It turns multiple ESP32-S3 voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
 
-> **Project Status**: **Phase 1 (Go Hub Core + HACS Bridge)** is implemented and verified with offline end-to-end tests (`go test -race ./...`, `pytest`, and cross-arch `CGO_ENABLED=0` builds). Phase 2 (ESPHome firmware packages, collector, `wakeword/` toolkit, and `direct_ws` proximity wake) is next.
+> **Project Status**: Implemented and verified with offline end-to-end tests across all four pillars: Go Hub (`go test -race ./...` and dual-arch `CGO_ENABLED=0` builds), HACS Bridge + Opt-In Collector (`pytest`), generic Waveshare ESP32-S3 ESPHome Firmware with encrypted OTA & `direct_ws` (`esphome config`), and recipe-driven `wakeword/` Toolkit (`pytest`).
 
 ---
 
@@ -16,8 +16,8 @@ English | [简体中文](./README.zh-CN.md)
 - **Multi-node rooms & proximity wake**: Supports multiple **Nodes** inside large open spaces (such as a living/dining room) grouped into an **Acoustic Group**, electing the single **Node** with the strongest speech SNR above local noise floor (typically nearest the speaker).
 - **Multi-member & open-wake friendly**: Supports extensible **Member** rosters (`adult`, `senior`, `child`) with tailored pacing, tool permissions, and isolated personal memory—while ensuring **Unenrolled** voices can always wake and interact safely under shared **Household** scope.
 - **Fail-closed Home Assistant safety**: All device mutations pass through a declarative **Guard Policy** (`ha-policy.yaml`) that denies sensitive domains (`lock`, `cover`, `camera`, `alarm_control_panel`) by default, enforces service parameter invariants (such as lighting transitions), and maps approved safe interlock scripts.
-- **Natural low-latency voice UX**: Uses OpenAI's **Responses API** (`/v1/responses`) streaming loop with fast/slow path separation and pre-cached same-voice **Placeholder** WAV clips to bridge slow tool calls (Phase 1 integrates via HA Assist streaming TTS; Phase 2 direct-WS targets `< 50 ms` placeholder start).
-- **Closed-loop wake-word workflow**: Ships generic ESPHome firmware packages, an opt-in diagnostic audio/interaction collector, and a recipe-driven `microWakeWord` training and physical hardware-in-the-loop (HIL) evaluation toolkit.
+- **Natural low-latency voice UX**: Uses OpenAI's **Responses API** (`/v1/responses`) streaming loop with fast/slow path separation and pre-cached same-voice **Placeholder** WAV clips to bridge slow tool calls (works over both HA Assist streaming TTS and `direct_ws` chunked playback).
+- **Closed-loop wake-word & encrypted firmware workflow**: Ships generic Waveshare ESP32-S3 ESPHome firmware using built-in Noise-encrypted OTA (plus optional zero-eFuse RSA-3072 signature verification and dual-slot `safe_mode` rollback), an opt-in diagnostic audio/interaction collector, and a recipe-driven `microWakeWord` training and physical hardware-in-the-loop (HIL) evaluation toolkit.
 
 ---
 
@@ -42,7 +42,7 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 |---|---|---|---|
 | **Family Agent Hub** | `family_agent/` | Go Home Assistant Local Add-on: 6 deep core modules, declarative `haguard`, SQLite L0–L3 memory, scheduler, Responses API loop, and embedded HA Ingress UI | Prebuilt multi-arch Go container on HAOS (~25–45 MB RAM) |
 | **HA Integration** | `custom_components/ha_family_agent/` | Thin HACS integration: streaming `ConversationEntity`, MiMo/hub `STT`/`TTS` proxies (with cached placeholders), and opt-in `collector/` (local / SMB / WebDAV) | Home Assistant Core (Python) |
-| **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, Phase 2 `proximity_wake`) | ESP32-S3 (`ESPHome`) |
+| **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, `proximity_wake`) | ESP32-S3 (`ESPHome`) |
 | **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
 
 ## Deployment Model (Public Engine + Private Config)
@@ -52,8 +52,8 @@ Keep this repository completely generic and household-agnostic. Deploy your own 
 
 1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, and `ha-policy.yaml` (see [`family_agent/examples/`](./family_agent/examples/)).
 2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (plus optional audio/interaction collector).
-3. **Configure the Assist Pipeline**: Select **HA Family Agent** for the pipeline's conversation, STT, and TTS entities, disable **Prefer handling commands locally** (`prefer_local_intents: false`), and avoid conflicting sentence-trigger automations so every device command passes through `haguard`. Existing ESPHome voice satellites work in Phase 1 with zero firmware changes.
-4. **Optional Custom Wake Word & Phase 2 Proximity Nodes**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private); Phase 2 adds multi-node proximity wake firmware.
+3. **Configure the Assist Pipeline**: Select **HA Family Agent** for the pipeline's conversation, STT, and TTS entities, disable **Prefer handling commands locally** (`prefer_local_intents: false`), and avoid conflicting sentence-trigger automations so every device command passes through `haguard`. Existing ESPHome voice satellites work immediately over the HACS bridge, and `direct_ws` firmware adds multi-node proximity wake over WSS/mTLS.
+4. **Optional Custom Wake Word & Direct-WS Satellites**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private), and flash `firmware/` for multi-node proximity wake with built-in Noise-encrypted ESPHome OTA.
 
 ---
 
@@ -69,12 +69,13 @@ Keep this repository completely generic and household-agnostic. Deploy your own 
 
 ## Verification
 
-Run all Phase 1 verification gates from the repository root:
+Run all verification gates from the repository root:
 
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
 (cd family_agent && go vet ./... && go test -race ./...)
 uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
+(cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
 ```
 
 ---

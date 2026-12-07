@@ -1,0 +1,41 @@
+phrase: "hey family"
+language: en
+author: Local model trainer
+positive_ratio: 0.4
+negative_ratio: 0.6
+personas:
+  adult_male: 0.25
+  adult_female: 0.25
+  senior: 0.25
+  child: 0.25
+confusables:
+  - "hey friendly"
+  - "hi family"
+  - "hey finally"
+hardware:
+  profile: es7210_37.5db
+  mic_gain_db: 37.5
+  sample_rate_hz: 16000
+  feature_step_size_ms: 10
+  inference_stride: 3
+  tensor_arena_size: 30000
+  minimum_esphome_version: "2024.7.0"
+calibration:
+  q_min: 128
+  q_max: 254
+  w_min: 2
+  w_max: 8
+acceptance:
+  min_persona_recall: 0.85
+  max_ambient_fa_per_hour: 1.0
+  max_confusable_fa_rate: 0.05
+hil:
+  serial_port: /dev/serial/by-id/example_voice_node
+  serial_baud: 115200
+  node_id: living_room_satellite
+  playback_host: "192.0.2.10"
+  playback_device_id: example_playback_device
+  mic_cadence_ms: 500
+  max_gap_ms: 3000
+  min_soak_seconds: 3600
+  max_poisson_fa_per_hour: 3.5
