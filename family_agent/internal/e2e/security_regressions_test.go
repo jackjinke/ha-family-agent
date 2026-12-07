@@ -352,9 +352,10 @@ func TestMiMoChatCompletionsProtocolAndWAVNormalization(t *testing.T) {
 			t.Fatalf("unexpected MiMo request #%d: %+v; wanted body %s", i+1, got, want)
 		}
 	}
-	// Simulate a preexisting disk cache: warming it must use no network and
-	// normalize cached playback to the same format as the fresh completion.
-	must(t, os.WriteFile(filepath.Join(cache, placeholderKey+".wav"), providerWAV, 0o600))
+	// Simulate a preexisting content-addressed disk cache: warming it must use no
+	// network and normalize cached playback to the same format as the fresh completion.
+	cacheFile := speech.PlaceholderCacheFilename(placeholderKey, "mimo-v2.5-tts", "mimo_default", phrase)
+	must(t, os.WriteFile(filepath.Join(cache, cacheFile), providerWAV, 0o600))
 	must(t, provider.WarmPlaceholders(ctx))
 	cached, hit, err := provider.SynthesizeWithCacheStatus(ctx, phrase, "normal")
 	must(t, err)
@@ -363,6 +364,10 @@ func TestMiMoChatCompletionsProtocolAndWAVNormalization(t *testing.T) {
 	results["normalized_pcm_bytes"] = len(pcm)
 	if !hit || !bytes.Equal(cached, cold) || calls.Load() != 2 {
 		t.Fatalf("warmed phrase did not serve identical normalized audio offline: hit=%t calls=%d", hit, calls.Load())
+	}
+	// Changing the phrase text must invalidate the old filename on disk (no stale replay).
+	if gotFile := speech.PlaceholderCacheFilename(placeholderKey, "mimo-v2.5-tts", "mimo_default", "新的提示语"); gotFile == cacheFile {
+		t.Fatalf("expected changed placeholder phrase to produce a distinct cache filename, both were %q", gotFile)
 	}
 }
 

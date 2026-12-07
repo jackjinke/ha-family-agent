@@ -539,8 +539,22 @@ func (s *Server) releaseWake(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) listNodes(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, jsonList(s.deps.Nodes.ListProfiles()))
+func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
+	profiles := s.deps.Nodes.ListProfiles()
+	type snapshotBus interface {
+		HomeSnapshot(context.Context, time.Duration) (*homebus.HomeSnapshot, error)
+	}
+	if sb, ok := s.deps.Bus.(snapshotBus); ok {
+		if snap, err := sb.HomeSnapshot(r.Context(), 15*time.Second); err == nil && snap != nil {
+			for i := range profiles {
+				if area := snap.ResolveNodeArea(profiles[i].NodeID, profiles[i].AssistEntityID, profiles[i].HAAreaID); area.AreaID != "" {
+					profiles[i].HAAreaID = area.AreaID
+					profiles[i].RoomID = area.AreaID
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, jsonList(profiles))
 }
 
 func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {

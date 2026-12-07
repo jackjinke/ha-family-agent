@@ -418,7 +418,7 @@ func (r *turnRun) run(ctx context.Context) {
 	// Cancellation must not prevent the terminal audit update, or let a
 	// blocked audit hold the voice stream open indefinitely.
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), turnAuditTimeout)
-	auditErr := e.db.FinishTurnAuditGeneration(auditCtx, in.TurnID, assistant, r.audit.PlaceholderKey,
+	auditErr := e.db.FinishTurnAuditGeneration(auditCtx, in.TurnID, r.audit.RoomID, assistant, r.audit.PlaceholderKey,
 		r.audit.TTFAMS, r.audit.TotalMS, string(r.audit.GenerationStatus), errorText(err), finishedAt)
 	cancel()
 	if auditErr != nil {
@@ -527,25 +527,36 @@ func (r *turnRun) canFollowUp() bool {
 }
 
 func (r *turnRun) generate(ctx context.Context) error {
-	in, e := r.in, r.engine
-	packet, err := e.mem.Assemble(ctx, in.Node, in.Speaker, in.HubConversationID, in.Transcript)
-	if err != nil {
-		return err
-	}
-	r.touchedPrivate = packet.ReadPrivate || explicitPrivateRequest(in.Transcript)
-
+	e := r.engine
 	var snap *homebus.HomeSnapshot
 	if sp, ok := e.reg.(interface {
 		HomeSnapshot(context.Context, time.Duration) *homebus.HomeSnapshot
 	}); ok {
 		snap = sp.HomeSnapshot(ctx, 15*time.Second)
 	}
+	if snap != nil && r.in.Node.NodeID != "" {
+		if area := snap.ResolveNodeArea(r.in.Node.NodeID, r.in.Node.AssistEntityID, r.in.Node.HAAreaID); area.AreaID != "" {
+			prevRoom := r.in.Node.RoomID
+			r.in.Node.HAAreaID = area.AreaID
+			r.in.Node.RoomID = area.AreaID
+			r.audit.RoomID = area.AreaID
+			if prevRoom != "" && prevRoom != area.AreaID {
+				r.in.Speaker.Policy.AllowedReadScopes = remapRoomScope(r.in.Speaker.Policy.AllowedReadScopes, prevRoom, area.AreaID)
+				r.in.Speaker.Policy.WriteAuthority.AllowedWriteScopes = remapRoomScope(r.in.Speaker.Policy.WriteAuthority.AllowedWriteScopes, prevRoom, area.AreaID)
+			}
+		}
+	}
+	in := r.in
+	packet, err := e.mem.Assemble(ctx, in.Node, in.Speaker, in.HubConversationID, in.Transcript)
+	if err != nil {
+		return err
+	}
+	r.touchedPrivate = packet.ReadPrivate || explicitPrivateRequest(in.Transcript)
 
 	data := buildPromptData(e.household, in.Node, in.Speaker.Role, packet, snap, r.canFollowUp())
-	if data.CurrentArea.AreaID != "" {
+	if data.CurrentArea.AreaID != "" && r.in.Node.NodeID != "" {
 		r.audit.RoomID = data.CurrentArea.AreaID
 	}
-
 	var prevSigs map[string]string
 	var prevExtra string
 	if in.TurnIndex > 0 && in.HubConversationID != "" {
@@ -867,4 +878,18 @@ func (r *turnRun) emitPlaceholderByKey(ctx context.Context, key string) error {
 	}
 	r.audit.PlaceholderKey = key
 	return nil
+}
+
+func remapRoomScope(targets []domain.ScopeTarget, oldRoom, newRoom string) []domain.ScopeTarget {
+	if len(targets) == 0 || oldRoom == newRoom {
+		return targets
+	}
+	out := make([]domain.ScopeTarget, len(targets))
+	for i, t := range targets {
+		if t.Scope == domain.ScopeRoom && t.OwnerID == oldRoom {
+			t.OwnerID = newRoom
+		}
+		out[i] = t
+	}
+	return out
 }

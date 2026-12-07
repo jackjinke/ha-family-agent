@@ -492,8 +492,17 @@ script:
           lambda: |-
             return !id(assist).is_running() && id(proximity).permits_rearm()
                 && id(board_speaker).is_stopped() && !id(announcement_active);
-      # Wait for reverberation after playback before re-opening the microphone.
-      - delay: 500ms
+      - switch.turn_off: amplifier
+      - if:
+          condition:
+            lambda: return id(proximity).follow_up_armed();
+          then:
+            # Follow-up capture needs only brief acoustic settle so immediate answers aren't clipped.
+            - lambda: id(assist_phase) = 1;
+            - delay: 120ms
+          else:
+            # Wait for reverberation after playback before re-opening micro_wake_word.
+            - delay: 450ms
       - if:
           condition:
             lambda: |-
@@ -513,7 +522,6 @@ script:
                     id(wake_detector).start();
                   }
                 }
-
   - id: show_error
     mode: restart
     then:

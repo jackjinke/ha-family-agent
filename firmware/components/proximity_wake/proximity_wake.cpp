@@ -17,7 +17,9 @@ namespace esphome::proximity_wake {
 static constexpr char TAG[] = "proximity_wake";
 static constexpr unsigned WINDOW_SAMPLES = 320;                   // 20 ms at 16 kHz.
 static constexpr unsigned WAKE_TAIL_GUARD_WINDOWS = 6;            // 120 ms ignore wake tail/click.
-static constexpr unsigned SPEECH_ONSET_WINDOWS = 3;               // 60 ms consecutive speech to latch.
+static constexpr unsigned FOLLOW_UP_GUARD_WINDOWS = 2;            // 40 ms ignore ES7210 RX startup transient.
+static constexpr unsigned SPEECH_ONSET_WINDOWS = 3;               // 60 ms consecutive speech after wake.
+static constexpr unsigned FOLLOW_UP_ONSET_WINDOWS = 2;            // 40 ms consecutive speech on follow-up.
 static constexpr unsigned WAKE_PAUSE_WINDOWS = 38;                // 0.76 s silence after wake -> "我在".
 static constexpr unsigned START_SILENCE_WINDOWS_FOLLOW_UP = 375;  // 7.50 s wait during follow-up.
 static constexpr unsigned DEFAULT_END_SILENCE_WINDOWS = 55;       // 1.10 s default end-of-speech.
@@ -248,6 +250,10 @@ uint32_t ProximityWake::stop_capture_() {
 
 void ProximityWake::finish_capture_(bool wake_only) {
   const auto capture = this->stop_capture_();
+  ESP_LOGI(TAG, "Capture finished (wake_only=%d follow_up=%d floor=%.1f peak=%.1f)",
+           wake_only ? 1 : 0, this->capture_is_follow_up_.load(std::memory_order_relaxed) ? 1 : 0,
+           this->published_noise_.load(std::memory_order_relaxed),
+           this->published_capture_peak_.load(std::memory_order_relaxed));
   this->phase_ = Phase::PROCESSING;
   this->playback_queued_at_ = 0;
   if (this->send_("audio_end", [&](JsonObject root) {
@@ -291,6 +297,8 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     this->onset_windows_ = 0;
     this->quiet_windows_ = 0;
     this->heard_speech_ = false;
+    this->capture_peak_dbfs_ = -90.0f;
+    this->published_capture_peak_.store(-90.0f, std::memory_order_relaxed);
   }
   for (size_t i = 0; i < size; i += 2) {
     const int32_t sample = static_cast<int16_t>(le16(data + i));
@@ -312,13 +320,21 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       continue;
     }
     ++this->capture_windows_;
+    if (dbfs > this->capture_peak_dbfs_) {
+      this->capture_peak_dbfs_ = dbfs;
+      this->published_capture_peak_.store(dbfs, std::memory_order_relaxed);
+    }
     const bool is_follow_up = this->capture_is_follow_up_.load(std::memory_order_relaxed);
     const unsigned end_windows = this->end_silence_windows_.load(std::memory_order_relaxed);
+    const unsigned guard_windows = is_follow_up ? FOLLOW_UP_GUARD_WINDOWS : WAKE_TAIL_GUARD_WINDOWS;
+    const unsigned onset_needed = is_follow_up ? FOLLOW_UP_ONSET_WINDOWS : SPEECH_ONSET_WINDOWS;
+    const float onset_threshold = is_follow_up
+        ? std::max(this->noise_floor_ + 4.5f, -59.5f)
+        : std::max(this->noise_floor_ + 6.0f, -58.0f);
     if (!this->heard_speech_) {
       // Ignore initial wake-word tail / mic switch transient before latching speech onset.
-      if (this->capture_windows_ > WAKE_TAIL_GUARD_WINDOWS &&
-          dbfs >= std::max(this->noise_floor_ + 6.0f, -58.0f)) {
-        if (++this->onset_windows_ >= SPEECH_ONSET_WINDOWS) {
+      if (this->capture_windows_ > guard_windows && dbfs >= onset_threshold) {
+        if (++this->onset_windows_ >= onset_needed) {
           this->heard_speech_ = true;
           this->quiet_windows_ = 0;
         }

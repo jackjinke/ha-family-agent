@@ -1005,3 +1005,49 @@ func TestFollowUpTrailingSentenceAndSameNodeRewakeContinuity(t *testing.T) {
 		t.Fatalf("same-node re-wake missed prior turn history: %+v", reqs[1].Input)
 	}
 }
+
+func TestDynamicSatelliteAreaPersistedToAuditAndMemory(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		rounds: []llm.ScriptedRound{textRound("好的，主卧灯已关。")},
+	})
+	// Seed a room fact under study; sofa is statically configured as living_room,
+	// then reassigned dynamically to study via Home Assistant's live HomeSnapshot.
+	h.seedFact(t, study, adult, memory.MemoryWrite{
+		Scope: domain.ScopeRoom, OwnerID: "study",
+		Sensitivity: domain.SensitivityNormal, Content: "study_unique_room_note",
+	})
+	h.home.SetSnapshot(&homebus.HomeSnapshot{
+		CapturedAt: time.Now(),
+		Areas:      []homebus.AreaInfo{{AreaID: "study", Name: "书房"}},
+		SatelliteAreas: map[string]homebus.AreaInfo{
+			sofa: {AreaID: "study", Name: "书房"},
+		},
+	})
+	turn := h.run(t, h.directInput(t, sofa, adult, "把灯关了", ""))
+	if turn.audit.RoomID != "study" {
+		t.Fatalf("expected TurnAudit.RoomID=study, got %+v", turn.audit)
+	}
+	audits, err := h.db.ListTurnAudits(h.ctx, 5)
+	must(t, err)
+	if len(audits) == 0 || audits[0].RoomID != "study" {
+		t.Fatalf("expected persisted turn_audit.room_id=study, got %+v", audits)
+	}
+	if gotRoom := sqlValue[string](t, h, `SELECT room_id FROM session_turns ORDER BY id DESC LIMIT 1`); gotRoom != "study" {
+		t.Fatalf("expected session_turns.room_id=study, got %q", gotRoom)
+	}
+	reqs := h.model.Requests()
+	if len(reqs) != 1 || !strings.Contains(reqs[0].Instructions, "study_unique_room_note") {
+		t.Fatalf("expected dynamic room memory from study in prompt instructions: %+v", reqs)
+	}
+	if !strings.Contains(reqs[0].Input[0].Content, "study") {
+		t.Fatalf("expected dynamic current area in user header: %q", reqs[0].Input[0].Content)
+	}
+	// Verify /api/v1/nodes overlays the live HA area too.
+	server := h.httpServer(t)
+	res := request(t, server, http.MethodGet, "/api/v1/nodes", nil, true, false)
+	var profiles []domain.NodeProfile
+	must(t, json.Unmarshal(readBody(t, res, http.StatusOK), &profiles))
+	if !slices.ContainsFunc(profiles, func(p domain.NodeProfile) bool { return p.NodeID == sofa && p.RoomID == "study" }) {
+		t.Fatalf("expected /api/v1/nodes to overlay live HA area study for %s: %+v", sofa, profiles)
+	}
+}

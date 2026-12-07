@@ -141,8 +141,10 @@ class ProximityWake : public Component {
   unsigned sample_count_{0};
   float noise_floor_{-60.0f};
   float speech_rms_{-90.0f};
+  float capture_peak_dbfs_{-90.0f};
   std::atomic<float> published_noise_{-60.0f};
   std::atomic<float> published_rms_{-90.0f};
+  std::atomic<float> published_capture_peak_{-90.0f};
 
   std::deque<PlaybackChunk> playback_;
   size_t playback_bytes_{0};

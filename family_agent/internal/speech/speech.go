@@ -3,8 +3,12 @@ package speech
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -114,4 +118,31 @@ func (c *placeholderCache) store(key string, wav []byte) {
 	defer c.mu.Unlock()
 	c.byKey[key] = wav
 	c.byText[text] = wav
+}
+
+// PlaceholderCacheFilename returns a content-addressed WAV filename for a
+// placeholder key so changes to phrase text, TTS model, or voice invalidate
+// stale disk audio automatically.
+func PlaceholderCacheFilename(key, model, voice, text string) string {
+	sum := sha256.Sum256([]byte(model + "\x00" + voice + "\x00" + strings.TrimSpace(text)))
+	return key + "-" + hex.EncodeToString(sum[:6]) + ".wav"
+}
+
+func cleanStalePlaceholderWAVs(dir, key, keepFilename string) {
+	if dir == "" {
+		return
+	}
+	legacy := key + ".wav"
+	if legacy != keepFilename {
+		_ = os.Remove(filepath.Join(dir, legacy))
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, key+"-*.wav"))
+	if err != nil {
+		return
+	}
+	for _, match := range matches {
+		if filepath.Base(match) != keepFilename {
+			_ = os.Remove(match)
+		}
+	}
 }

@@ -356,9 +356,12 @@ func (p *MiMoProvider) WarmPlaceholders(ctx context.Context) error {
 	}
 
 	var missing []string
-	for key := range p.cache.phrases {
+	for key, phrase := range p.cache.phrases {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if strings.TrimSpace(phrase) == "" {
+			continue
 		}
 		if _, _, ok := p.cache.cached(key); ok {
 			continue
@@ -366,7 +369,8 @@ func (p *MiMoProvider) WarmPlaceholders(ctx context.Context) error {
 		if !filepath.IsLocal(key) || filepath.Base(key) != key {
 			return fmt.Errorf("invalid Placeholder cache key %q", key)
 		}
-		wav, err := os.ReadFile(filepath.Join(p.cacheDir, key+".wav"))
+		filename := PlaceholderCacheFilename(key, p.ttsModel, p.ttsVoice, phrase)
+		wav, err := os.ReadFile(filepath.Join(p.cacheDir, filename))
 		if errors.Is(err, os.ErrNotExist) {
 			if p.apiKey != "" {
 				missing = append(missing, key)
@@ -401,9 +405,11 @@ func (p *MiMoProvider) WarmPlaceholders(ctx context.Context) error {
 				return fmt.Errorf("synthesize Placeholder %q: %w", key, err)
 			}
 		}
-		if err := writePlaceholderWAV(ctx, filepath.Join(p.cacheDir, key+".wav"), wav); err != nil {
+		filename := PlaceholderCacheFilename(key, p.ttsModel, p.ttsVoice, text)
+		if err := writePlaceholderWAV(ctx, filepath.Join(p.cacheDir, filename), wav); err != nil {
 			return fmt.Errorf("save Placeholder %q: %w", key, err)
 		}
+		cleanStalePlaceholderWAVs(p.cacheDir, key, filename)
 		p.cache.store(key, wav)
 	}
 	return ctx.Err()

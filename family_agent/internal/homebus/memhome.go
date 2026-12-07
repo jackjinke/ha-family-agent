@@ -47,6 +47,7 @@ type MemHome struct {
 	announcements []Announcement
 	notifications []Notification
 	subs          map[*memSubscription]struct{}
+	snapshot      *HomeSnapshot
 }
 
 func NewMemHome() *MemHome { return &MemHome{} }
@@ -67,6 +68,20 @@ func (m *MemHome) SetPipelines(pipelines []PipelineInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pipelines = slices.Clone(pipelines)
+}
+
+// SetSnapshot configures a static HomeSnapshot returned by HomeSnapshot in offline tests.
+func (m *MemHome) SetSnapshot(snap *HomeSnapshot) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshot = snap
+}
+
+// HomeSnapshot returns the configured test snapshot, if any.
+func (m *MemHome) HomeSnapshot(_ context.Context, _ time.Duration) (*HomeSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshot, nil
 }
 
 // SetServiceHook changes the hook for subsequent CallService attempts. Hooks

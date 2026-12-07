@@ -251,8 +251,9 @@ func (p *StreamingWSProvider) WarmPlaceholders(ctx context.Context) error {
 		if !filepath.IsLocal(key) || filepath.Base(key) != key {
 			return fmt.Errorf("invalid Placeholder cache key %q", key)
 		}
+		filename := PlaceholderCacheFilename(key, p.ttsModel, p.ttsVoice, phrase)
 		if p.cacheDir != "" {
-			if raw, err := os.ReadFile(filepath.Join(p.cacheDir, key+".wav")); err == nil {
+			if raw, err := os.ReadFile(filepath.Join(p.cacheDir, filename)); err == nil {
 				if wav, nerr := NormalizeWAVTo16kMonoPCM16(raw); nerr == nil {
 					p.cache.store(key, wav)
 					continue
@@ -265,7 +266,9 @@ func (p *StreamingWSProvider) WarmPlaceholders(ctx context.Context) error {
 		}
 		if p.cacheDir != "" {
 			if err := os.MkdirAll(p.cacheDir, 0o700); err == nil {
-				_ = writePlaceholderWAV(ctx, filepath.Join(p.cacheDir, key+".wav"), wav)
+				if err := writePlaceholderWAV(ctx, filepath.Join(p.cacheDir, filename), wav); err == nil {
+					cleanStalePlaceholderWAVs(p.cacheDir, key, filename)
+				}
 			}
 		}
 		p.cache.store(key, wav)

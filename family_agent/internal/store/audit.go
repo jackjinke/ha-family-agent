@@ -59,14 +59,15 @@ func (db *DB) InsertTurnAuditStart(ctx context.Context, rec TurnAuditRecord) err
 	return nil
 }
 
-// FinishTurnAuditGeneration updates generation fields without changing playback status.
-func (db *DB) FinishTurnAuditGeneration(ctx context.Context, turnID, responseText, placeholderKey string, ttfaMS, totalMS int64, genStatus, errText string, finishedAt time.Time) error {
+// FinishTurnAuditGeneration updates generation fields (and any live-resolved room_id) without changing playback status.
+func (db *DB) FinishTurnAuditGeneration(ctx context.Context, turnID, roomID, responseText, placeholderKey string, ttfaMS, totalMS int64, genStatus, errText string, finishedAt time.Time) error {
 	err := db.updateTurnAudit(ctx, `
 		UPDATE turn_audit
-		SET response_text = ?, placeholder_key = NULLIF(?, ''), ttfa_ms = ?, total_ms = ?,
+		SET room_id = COALESCE(NULLIF(?, ''), room_id),
+			response_text = ?, placeholder_key = NULLIF(?, ''), ttfa_ms = ?, total_ms = ?,
 			generation_status = ?, error_text = COALESCE(NULLIF(?, ''), error_text), finished_at = ?
 		WHERE turn_id = ?`,
-		responseText, placeholderKey, ttfaMS, totalMS, genStatus, errText, FormatTime(finishedAt), turnID,
+		roomID, responseText, placeholderKey, ttfaMS, totalMS, genStatus, errText, FormatTime(finishedAt), turnID,
 	)
 	if err != nil {
 		return fmt.Errorf("finish turn audit generation: %w", err)
