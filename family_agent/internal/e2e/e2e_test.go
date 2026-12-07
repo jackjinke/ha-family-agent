@@ -978,3 +978,30 @@ func TestHABridgeHTTPSSESecurityWAVAndIngressUI(t *testing.T) {
 	}
 	results["ui_status"] = ui.StatusCode
 }
+
+func TestFollowUpTrailingSentenceAndSameNodeRewakeContinuity(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			cfg.Hub.Memory.SameNodeWindowSeconds = 120
+		},
+		rounds: []llm.ScriptedRound{
+			textRound("除了主卧，还开着的有书房风扇灯和客厅射灯。"),
+			textRound("您是想关掉书房的灯，还是都关了？说一声我就办。"),
+		},
+	})
+	// First wake: statement (no follow-up).
+	first := h.run(t, h.directInput(t, sofa, "", "除了主卧，还有哪个灯开着？", ""))
+	first.continued(t, false)
+
+	// Immediate second wake on the same satellite (fresh conv_id): must receive prior turn context,
+	// AND a reply containing "？" followed by a reassuring sentence must still arm follow-up.
+	second := h.run(t, h.directInput(t, sofa, "", "把他们都关了。", ""))
+	second.continued(t, true)
+	reqs := h.model.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 LLM requests, got %d", len(reqs))
+	}
+	if len(reqs[1].Input) != 3 || reqs[1].Input[0].Content != "除了主卧，还有哪个灯开着？" {
+		t.Fatalf("same-node re-wake missed prior turn history: %+v", reqs[1].Input)
+	}
+}

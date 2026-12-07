@@ -62,7 +62,7 @@ class ProximityWake : public Component {
   bool has_recent_voice() const {
     const float rms = this->published_rms_.load(std::memory_order_relaxed);
     const float floor = this->published_noise_.load(std::memory_order_relaxed);
-    return rms >= std::max(floor + 4.0f, -56.0f);
+    return rms >= std::max(floor + 3.0f, -58.0f);
   }
 
  private:

@@ -67,9 +67,10 @@ type PlaceholderConfig struct {
 }
 
 type MemoryConfig struct {
-	TokenBudgets         TokenBudgetsConfig `yaml:"token_budgets"`
-	SessionWindowMinutes int                `yaml:"session_window_minutes"`
-	CurationQueueSize    int                `yaml:"curation_queue_size"`
+	TokenBudgets          TokenBudgetsConfig `yaml:"token_budgets"`
+	SessionWindowMinutes  int                `yaml:"session_window_minutes"`
+	SameNodeWindowSeconds int                `yaml:"same_node_window_seconds"`
+	CurationQueueSize     int                `yaml:"curation_queue_size"`
 }
 
 type TokenBudgetsConfig struct {

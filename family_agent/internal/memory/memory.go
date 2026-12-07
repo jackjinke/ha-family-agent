@@ -90,10 +90,11 @@ type Store interface {
 }
 
 type SQLiteStore struct {
-	db            *store.DB
-	budgets       config.TokenBudgetsConfig
-	sessionWindow time.Duration
-	curator       *curator
+	db             *store.DB
+	budgets        config.TokenBudgetsConfig
+	sessionWindow  time.Duration
+	sameNodeWindow time.Duration
+	curator        *curator
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -112,12 +113,14 @@ func NewSQLiteStore(db *store.DB, llmClient llm.Client, cfg config.MemoryConfig)
 	if cfg.SessionWindowMinutes > 0 {
 		s.sessionWindow = time.Duration(cfg.SessionWindowMinutes) * time.Minute
 	}
+	if cfg.SameNodeWindowSeconds > 0 {
+		s.sameNodeWindow = time.Duration(cfg.SameNodeWindowSeconds) * time.Second
+	}
 	if llmClient != nil {
 		s.curator = startCurator(db, llmClient, cfg.CurationQueueSize)
 	}
 	return s
 }
-
 func tokenBudget(configured, ceiling int) int {
 	if configured <= 0 {
 		return ceiling
@@ -159,7 +162,7 @@ func memoryTargetPredicate(targets []domain.ScopeTarget, includePrivate bool) (s
 	return filter.String(), args
 }
 
-func (s *SQLiteStore) Assemble(ctx context.Context, _ domain.NodeProfile, speaker domain.SpeakerContext, hubConversationID string, query string) (MemoryPacket, error) {
+func (s *SQLiteStore) Assemble(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, hubConversationID string, query string) (MemoryPacket, error) {
 	var packet MemoryPacket
 	ftsQuery := BuildFTSQuery(query)
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -191,7 +194,7 @@ func (s *SQLiteStore) Assemble(ctx context.Context, _ domain.NodeProfile, speake
 		if !speaker.Policy.HasReadScope(domain.ScopeSession, "") {
 			return nil
 		}
-		turns, err := s.readSession(ctx, tx, speaker, hubConversationID, query)
+		turns, err := s.readSession(ctx, tx, node, speaker, hubConversationID, query)
 		if err != nil {
 			return fmt.Errorf("read session turns: %w", err)
 		}
@@ -271,7 +274,7 @@ func isExplicitHandoffQuery(query string) bool {
 	return explicitHandoff.MatchString(query)
 }
 
-func (s *SQLiteStore) readSession(ctx context.Context, tx *sql.Tx, speaker domain.SpeakerContext, conversationID, query string) ([]SessionTurn, error) {
+func (s *SQLiteStore) readSession(ctx context.Context, tx *sql.Tx, node domain.NodeProfile, speaker domain.SpeakerContext, conversationID, query string) ([]SessionTurn, error) {
 	if conversationID == "" {
 		return nil, nil
 	}
@@ -285,8 +288,42 @@ func (s *SQLiteStore) readSession(ctx context.Context, tx *sql.Tx, speaker domai
 	}
 	turns, err := sessionTurns(ctx, tx, s.budgets.Session,
 		`SELECT `+sessionColumns+` FROM session_turns WHERE hub_conversation_id = ? AND `+owner+` AND `+visibility+` ORDER BY turn_index DESC`, args...)
-	if err != nil || len(turns) != 0 || !identified || !isExplicitHandoffQuery(query) {
+	if err != nil || len(turns) != 0 {
 		return turns, err
+	}
+
+	// Same-node immediate continuation: carry normal-sensitivity turns from the most recent
+	// conversation on this exact satellite within sameNodeWindow, strictly fenced by speaker owner.
+	if s.sameNodeWindow > 0 && node.NodeID != "" {
+		cutoff := time.Now().UTC().Add(-s.sameNodeWindow)
+		sameOwner := "member_id IS NULL"
+		queryArgs := []any{
+			sql.Named("node", node.NodeID),
+			sql.Named("current", conversationID),
+			sql.Named("cutoff_second", cutoff.Format("2006-01-02T15:04:05")),
+			sql.Named("cutoff", strings.TrimSuffix(store.FormatTime(cutoff), "Z")),
+		}
+		if identified {
+			sameOwner = "(member_id IS NULL OR member_id = @member)"
+			queryArgs = append(queryArgs, sql.Named("member", speaker.MemberID))
+		}
+		eligibleSameNode := `node_id = @node AND sensitivity = 'normal' AND ` + sameOwner + `
+			AND created_at >= @cutoff_second AND rtrim(created_at, 'Z') >= @cutoff`
+		sameTurns, sameErr := sessionTurns(ctx, tx, s.budgets.Session, `WITH latest AS (
+			SELECT hub_conversation_id FROM session_turns WHERE `+eligibleSameNode+`
+			AND NOT EXISTS (SELECT 1 FROM session_turns WHERE hub_conversation_id = @current)
+			ORDER BY rtrim(created_at, 'Z') DESC, id DESC LIMIT 1
+		)
+		SELECT `+sessionColumns+` FROM session_turns
+		WHERE hub_conversation_id = (SELECT hub_conversation_id FROM latest) AND `+eligibleSameNode+`
+		ORDER BY turn_index DESC`, queryArgs...)
+		if sameErr != nil || len(sameTurns) != 0 {
+			return sameTurns, sameErr
+		}
+	}
+
+	if !identified || !isExplicitHandoffQuery(query) {
+		return nil, nil
 	}
 
 	// A conversation with existing but invisible turns is not an empty conversation.

@@ -412,7 +412,7 @@ func explicitPrivateRequest(transcript string) bool {
 
 func wantsFollowUp(assistantText string) bool {
 	text := strings.TrimRight(strings.TrimSpace(assistantText), `"'”’」』)]）】`)
-	if strings.HasSuffix(text, "?") || strings.HasSuffix(text, "？") {
+	if strings.ContainsAny(text, "?？") {
 		return true
 	}
 	// Only consider the trailing prompt: earlier instructions may be ordinary

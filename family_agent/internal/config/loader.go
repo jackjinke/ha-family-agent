@@ -192,6 +192,7 @@ func (c HubConfig) validate() error {
 		numericField{"speech.placeholder.grace_ms", c.Speech.Placeholder.GraceMS},
 		numericField{"speech.placeholder.thinking_grace_ms", c.Speech.Placeholder.ThinkingGraceMS},
 		numericField{"memory.session_window_minutes", c.Memory.SessionWindowMinutes},
+		numericField{"memory.same_node_window_seconds", c.Memory.SameNodeWindowSeconds},
 		numericField{"memory.curation_queue_size", c.Memory.CurationQueueSize},
 		numericField{"memory.token_budgets.room", c.Memory.TokenBudgets.Room},
 		numericField{"memory.token_budgets.household", c.Memory.TokenBudgets.Household},
