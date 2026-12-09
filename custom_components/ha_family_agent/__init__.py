@@ -12,6 +12,7 @@ from .const import (
 )
 from .health import async_check_and_warn, async_clear_safety_issue
 from .hub_client import HubClient
+from .ws_api import async_register_ws
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,6 +34,7 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
         entry.data.get(CONF_API_TOKEN, ""),
         entry.data.get(CONF_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
     )
+    async_register_ws(hass)
     platforms, collector_config = _entry_platforms(entry)
     if collector_config is not None:
         from .collector import async_stop_collector, start_collector

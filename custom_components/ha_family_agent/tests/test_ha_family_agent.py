@@ -22,6 +22,10 @@ with pytest.MonkeyPatch.context() as import_path:
     from custom_components.ha_family_agent.hub_client import HubClient, HubError, iter_sse_events
     from custom_components.ha_family_agent.stt import async_transcribe_stream
     from custom_components.ha_family_agent.tts import async_stream_wav, async_synthesize_text
+    from custom_components.ha_family_agent.ws_api import (
+        async_build_user_profile,
+        async_enroll_user_voiceprint,
+    )
 
 _PLACEHOLDER = "Let me check."
 _ANSWER = "The weather is clear."
@@ -375,5 +379,93 @@ def test_hub_client_mcp_servers_crud():
             assert await client.list_mcp_servers() == []
         assert ("POST", "weather", "http://127.0.0.1:9000/mcp") in seen
         assert ("DELETE", "weather") in seen
+
+    asyncio.run(exercise())
+
+
+def test_user_scoped_profile_and_voiceprint_isolation():
+    async def exercise():
+        app = web.Application()
+        enrolled = []
+
+        async def members(_req):
+            return web.json_response([
+                {
+                    "MemberID": "member_a",
+                    "DisplayName": "Alice",
+                    "Role": "adult",
+                    "HAUserID": "ha-user-a",
+                    "RoomPresenceEntity": "person.alice",
+                    "FallbackNotifyService": "notify.mobile_app_alice_phone",
+                    "Active": True,
+                },
+                {
+                    "MemberID": "member_b",
+                    "DisplayName": "Bob",
+                    "Role": "adult",
+                    "HAUserID": "ha-user-b",
+                    "Active": True,
+                },
+            ])
+
+        async def voiceprints(_req):
+            return web.json_response([
+                {"ID": 10, "MemberID": "member_a", "ModelVersion": "spectral-v1", "CreatedAt": "2026-12-09T00:00:00Z"},
+                {"ID": 11, "MemberID": "member_b", "ModelVersion": "spectral-v1", "CreatedAt": "2026-12-09T00:00:00Z"},
+            ] + enrolled)
+
+        async def memories(req):
+            scope = req.query.get("scope")
+            owner = req.query.get("owner_id")
+            if scope == "member" and owner == "member_a":
+                return web.json_response([{"ID": 1, "Scope": "member", "Sensitivity": "private", "Content": "Alice pref"}])
+            if scope == "household":
+                return web.json_response([{"ID": 2, "Scope": "household", "Sensitivity": "normal", "Content": "Shared rule"}])
+            return web.json_response([])
+
+        async def schedules(_req):
+            return web.json_response([
+                {"ID": 1, "Kind": "one_shot", "Title": "Alice call", "Message": "Join meeting", "TargetScope": "member_presence", "TargetID": "member_a", "CreatedBy": "member_a", "Status": "active"},
+                {"ID": 2, "Kind": "one_shot", "Title": "Bob private", "Message": "Secret", "TargetScope": "member_presence", "TargetID": "member_b", "CreatedBy": "member_b", "Status": "active"},
+                {"ID": 3, "Kind": "cron", "Title": "Trash", "Message": "Take out trash", "TargetScope": "household", "TargetID": "household", "CreatedBy": "member_b", "Status": "active"},
+            ])
+
+        async def nodes(_req):
+            return web.json_response([{"NodeID": "sat-1", "RoomID": "bedroom", "HAAreaID": "bedroom", "AssistEntityID": "assist_satellite.sat_1"}])
+
+        async def enroll(req):
+            mid = req.match_info["member_id"]
+            body = await req.read()
+            assert len(body) > 10
+            rec = {"ID": 12, "MemberID": mid, "ModelVersion": "spectral-v1", "CreatedAt": "2026-12-09T01:00:00Z"}
+            enrolled.append(rec)
+            return web.json_response(rec, status=201)
+
+        app.add_routes([
+            web.get("/api/v1/members", members),
+            web.get("/api/v1/voiceprints", voiceprints),
+            web.get("/api/v1/memories", memories),
+            web.get("/api/v1/schedules", schedules),
+            web.get("/api/v1/nodes", nodes),
+            web.post("/api/v1/members/{member_id}/voiceprints", enroll),
+        ])
+        async with TestServer(app) as server, ClientSession() as session:
+            client = HubClient(session, str(server.make_url("")), "tok")
+            unbound = await async_build_user_profile(client, "unknown-ha-user")
+            assert unbound == {"bound": False}
+
+            prof = await async_build_user_profile(client, "ha-user-a")
+            assert prof["bound"] is True
+            assert prof["member"]["member_id"] == "member_a"
+            assert prof["member"]["fallback_notify_service"] == "notify.mobile_app_alice_phone"
+            assert prof["voiceprints"]["count"] == 1
+            assert [m["content"] for m in prof["memories"]["personal"]] == ["Alice pref"]
+            assert [m["content"] for m in prof["memories"]["household"]] == ["Shared rule"]
+            assert [s["title"] for s in prof["schedules"]] == ["Alice call", "Trash"]
+
+            res = await async_enroll_user_voiceprint(client, "ha-user-a", _make_wav(_ANSWER_FRAMES))
+            assert res["member_id"] == "member_a" and res["id"] == 12
+            prof2 = await async_build_user_profile(client, "ha-user-a")
+            assert prof2["voiceprints"]["count"] == 2
 
     asyncio.run(exercise())

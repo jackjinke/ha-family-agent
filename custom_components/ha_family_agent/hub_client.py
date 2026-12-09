@@ -81,6 +81,16 @@ async def _json_object(response: ClientResponse) -> dict[str, Any]:
         raise HubClientError("Hub response must be a JSON object")
     return data
 
+async def _json_list(response: ClientResponse) -> list[dict[str, Any]]:
+    try:
+        data = await response.json(content_type=None)
+    except (ClientError, ValueError) as err:
+        raise HubError("Hub returned invalid JSON") from err
+    if not isinstance(data, list):
+        raise HubError("Hub returned a non-list JSON body")
+    return [item for item in data if isinstance(item, dict)]
+
+
 
 class HubClient:
     """Use Home Assistant's shared HTTP session without owning its lifetime."""
@@ -204,3 +214,52 @@ class HubClient:
 
         async with self._request("DELETE", f"/api/v1/mcp/servers/{quote(name.strip(), safe='')}"):
             return
+
+    async def list_members(self) -> list[dict[str, Any]]:
+        """Return enrolled household member profiles from the hub."""
+        async with self._request("GET", "/api/v1/members") as response:
+            return await _json_list(response)
+
+    async def list_voiceprints(self) -> list[dict[str, Any]]:
+        """Return enrolled voiceprint metadata records from the hub."""
+        async with self._request("GET", "/api/v1/voiceprints") as response:
+            return await _json_list(response)
+
+    async def list_memories(
+        self, scope: str = "household", owner_id: str = "household", include_private: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return active memory entries for the given scope and owner."""
+        params = {
+            "scope": scope,
+            "owner_id": owner_id,
+            "include_private": "true" if include_private else "false",
+        }
+        async with self._request("GET", "/api/v1/memories", params=params) as response:
+            return await _json_list(response)
+
+    async def list_schedules(self) -> list[dict[str, Any]]:
+        """Return scheduled reminders and tasks from the hub."""
+        async with self._request("GET", "/api/v1/schedules") as response:
+            return await _json_list(response)
+
+    async def list_nodes(self) -> list[dict[str, Any]]:
+        """Return configured voice satellite nodes from the hub."""
+        async with self._request("GET", "/api/v1/nodes") as response:
+            return await _json_list(response)
+
+    async def enroll_voiceprint(
+        self, member_id: str, wav_bytes: bytes, source_artifact: str = "ha-dashboard"
+    ) -> dict[str, Any]:
+        """Enroll a WAV/PCM16k voiceprint sample for a specific member."""
+        from urllib.parse import quote
+
+        async with self._request(
+            "POST",
+            f"/api/v1/members/{quote(member_id.strip(), safe='')}/voiceprints",
+            data=wav_bytes,
+            headers={
+                "Content-Type": "audio/wav",
+                "X-Source-Artifact": source_artifact,
+            },
+        ) as response:
+            return await _json_object(response)
