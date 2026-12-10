@@ -11,7 +11,7 @@ Put the four required YAML files in `/addon_configs/<slug>/` on your Home Assist
 | `hub.yaml` | Household language/timezone, optional Go prompt/state templates, LLM & speech/placeholder settings, LAN TLS, and voiceprint |
 | `nodes.yaml` | Voice satellites, acoustic groups, fallback room/area IDs, quiet hours, and default VAD silence |
 | `members.yaml` | Household members and the policy for unenrolled voices |
-| `ha-policy.yaml` | Which Home Assistant actions, parameter invariants, and approved scripts the hub may use |
+| `ha-policy.yaml` | Which Home Assistant domains, entities (`entity_rules`), room/node-scoped allowlists (`scope`, `allowed_rooms`, `allowed_nodes`), parameter invariants, and approved scripts the hub may use |
 | `prompt.tmpl` / `state.tmpl` | Optional Go `text/template` files for custom household instructions and extra state lines |
 
 Start from the [example files](https://github.com/jackjinke/ha-family-agent/tree/main/family_agent/examples), removing `.example` from each filename. Every example uses neutral placeholders (`Example Home`, `living_room`, `192.0.2.x`, `example.invalid`)—replace them with your own settings and keep your overlays private. See [`docs/DEPLOYMENT.md`](https://github.com/jackjinke/ha-family-agent/blob/main/docs/DEPLOYMENT.md) for the complete end-to-end guide.

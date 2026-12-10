@@ -39,8 +39,25 @@ domain_rules:
 
   media_player:
     allowed_services: ["media_play", "media_pause", "media_stop", "volume_up", "volume_down"]
+    scope: "current_room_only" # Media players can only be controlled from the room they are in
 
-# Approved custom HA scripts for safety-interlocked actuators (e.g., windows/curtains).
+  number:
+    allowed_services: ["set_value"]
+    allowed_entities:
+      - number.living_humidifier_target
+      - number.bedroom_bed_head_angle
+
+# Optional per-entity policy narrowing (location/node allowlists, service subsets, and bounds).
+# Entity rules always intersect with domain_rules and never grant access to denied domains.
+entity_rules:
+  number.bedroom_bed_head_angle:
+    scope: "current_room_only"
+    allowed_rooms: ["master_bedroom"]
+    param_bounds:
+      value: { min: 0, max: 60 }
+
+# Approved custom HA scripts for safety-interlocked actuators (e.g., windows/curtains)
+# or room-scoped device controllers (e.g., a bedroom TV power/art-mode script).
 # Each script's `parameters` MUST be a valid JSON Schema object with `additionalProperties: false`.
 approved_scripts:
   operate_interlocked_cover:
@@ -59,6 +76,19 @@ approved_scripts:
       required: ["subject_key", "action"]
       additionalProperties: false
 
+  operate_bedroom_tv:
+    ha_service: "script.bedroom_tv_power"
+    description: "Turn the master bedroom TV on, off, or into ambient mode."
+    allowed_roles: ["adult", "senior", "unenrolled"]
+    allowed_rooms: ["master_bedroom"]
+    parameters:
+      type: "object"
+      properties:
+        operation:
+          type: "string"
+          enum: ["on", "off", "ambient", "toggle"]
+      required: ["operation"]
+      additionalProperties: false
 # Role-based actuation narrowing:
 # - Unrestricted roles (`adult`, `senior`) inherit global `domain_rules` unless explicitly overridden.
 # - Restricted roles (`child`, `unenrolled`) intersect with `domain_rules` and room privacy;

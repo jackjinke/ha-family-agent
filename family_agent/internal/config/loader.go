@@ -333,10 +333,50 @@ func (c HAPolicyConfig) validate() error {
 		return fmt.Errorf("unsupported policy version %d; expected 1", c.Version)
 	}
 	for name, rule := range c.DomainRules {
-		for param, bounds := range rule.ParamBounds {
-			if math.IsNaN(bounds.Min) || math.IsNaN(bounds.Max) || math.IsInf(bounds.Min, 0) || math.IsInf(bounds.Max, 0) || bounds.Min < 0 || bounds.Max < bounds.Min {
-				return fmt.Errorf("domain_rules[%q].param_bounds[%q]: expected finite bounds with 0 <= min <= max", name, param)
+		if err := validatePolicyScope(fmt.Sprintf("domain_rules[%q]", name), rule.Scope); err != nil {
+			return err
+		}
+		if err := validateNonBlankList(fmt.Sprintf("domain_rules[%q].allowed_rooms", name), rule.AllowedRooms); err != nil {
+			return err
+		}
+		if err := validateNonBlankList(fmt.Sprintf("domain_rules[%q].allowed_nodes", name), rule.AllowedNodes); err != nil {
+			return err
+		}
+		if err := validateParamBounds(fmt.Sprintf("domain_rules[%q]", name), rule.ParamBounds); err != nil {
+			return err
+		}
+	}
+	for entityID, rule := range c.EntityRules {
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !validHASlug(dom) || !validHASlug(ent) {
+			return fmt.Errorf("entity_rules[%q]: expected a valid domain.entity identifier", entityID)
+		}
+		if isDeniedDomain(c.DeniedDomains, dom) {
+			return fmt.Errorf("entity_rules[%q]: domain %q is denied", entityID, dom)
+		}
+		domRule, exists := c.DomainRules[dom]
+		if !exists {
+			return fmt.Errorf("entity_rules[%q]: domain %q is not configured in domain_rules", entityID, dom)
+		}
+		if domRule.AllowedEntities != nil && !slices.Contains(domRule.AllowedEntities, entityID) {
+			return fmt.Errorf("entity_rules[%q]: entity is not listed in domain_rules[%q].allowed_entities", entityID, dom)
+		}
+		for _, svc := range rule.AllowedServices {
+			if !slices.Contains(domRule.AllowedServices, svc) {
+				return fmt.Errorf("entity_rules[%q].allowed_services: service %q is not allowed by domain_rules[%q]", entityID, svc, dom)
 			}
+		}
+		if err := validatePolicyScope(fmt.Sprintf("entity_rules[%q]", entityID), rule.Scope); err != nil {
+			return err
+		}
+		if err := validateNonBlankList(fmt.Sprintf("entity_rules[%q].allowed_rooms", entityID), rule.AllowedRooms); err != nil {
+			return err
+		}
+		if err := validateNonBlankList(fmt.Sprintf("entity_rules[%q].allowed_nodes", entityID), rule.AllowedNodes); err != nil {
+			return err
+		}
+		if err := validateParamBounds(fmt.Sprintf("entity_rules[%q]", entityID), rule.ParamBounds); err != nil {
+			return err
 		}
 	}
 	for name, script := range c.ApprovedScripts {
@@ -345,13 +385,19 @@ func (c HAPolicyConfig) validate() error {
 				return fmt.Errorf("approved_scripts[%q].allowed_roles: invalid role %q", name, role)
 			}
 		}
+		if err := validateNonBlankList(fmt.Sprintf("approved_scripts[%q].allowed_rooms", name), script.AllowedRooms); err != nil {
+			return err
+		}
+		if err := validateNonBlankList(fmt.Sprintf("approved_scripts[%q].allowed_nodes", name), script.AllowedNodes); err != nil {
+			return err
+		}
 	}
 	for role, override := range c.RoleOverrides {
 		if !validRole(role) {
 			return fmt.Errorf("role_overrides: invalid role %q", role)
 		}
-		if override.Scope != "" && override.Scope != "current_room_only" {
-			return fmt.Errorf("role_overrides[%q]: invalid scope %q", role, override.Scope)
+		if err := validatePolicyScope(fmt.Sprintf("role_overrides[%q]", role), override.Scope); err != nil {
+			return err
 		}
 		for _, privacy := range override.AllowedRoomPrivacy {
 			if !validPrivacy(privacy) {
@@ -360,6 +406,52 @@ func (c HAPolicyConfig) validate() error {
 		}
 	}
 	return nil
+}
+
+func validatePolicyScope(prefix, scope string) error {
+	if scope != "" && scope != "current_room_only" {
+		return fmt.Errorf("%s: invalid scope %q", prefix, scope)
+	}
+	return nil
+}
+
+func validateNonBlankList(field string, values []string) error {
+	for _, v := range values {
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%s: entries must not be empty", field)
+		}
+	}
+	return nil
+}
+
+func validateParamBounds(prefix string, bounds map[string]ParamBoundsConfig) error {
+	for param, b := range bounds {
+		if math.IsNaN(b.Min) || math.IsNaN(b.Max) || math.IsInf(b.Min, 0) || math.IsInf(b.Max, 0) || b.Min < 0 || b.Max < b.Min {
+			return fmt.Errorf("%s.param_bounds[%q]: expected finite bounds with 0 <= min <= max", prefix, param)
+		}
+	}
+	return nil
+}
+
+func isDeniedDomain(configured []string, dom string) bool {
+	switch dom {
+	case "lock", "cover", "camera", "alarm_control_panel", "hassio", "update":
+		return true
+	}
+	return slices.Contains(configured, dom)
+}
+
+func validHASlug(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func addID(seen map[string]struct{}, field, id string) error {

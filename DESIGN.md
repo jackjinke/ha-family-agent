@@ -459,7 +459,7 @@ type ToolResult struct {
 }
 
 type Registry interface {
-    Definitions(policy domain.Policy) []ToolDef
+    Definitions(node domain.NodeProfile, policy domain.Policy) []ToolDef
     Execute(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, call ToolCall) ToolResult
 }
 ```
@@ -540,10 +540,9 @@ Required deployment invariants:
    - **Unrestricted household roles (`adult`, `senior`)**: an absent `role_overrides[role]` inherits the full global `domain_rules` (still bounded by `denied_domains`, exposure, parameter invariants, and `approved_scripts`); if explicitly configured, it narrows via intersection.
    - **Restricted roles (`child`, `unenrolled`)**: an absent `role_overrides[role]` fails closed to an **empty actuation permission set** (never inheriting global `domain_rules`; open wake and conversation remain unaffected). When present, `effective_services = domain_rules[domain].allowed_services ∩ role_overrides[role].allowed_services`.
    - Enforce `role_overrides[role].allowed_room_privacy` against `node.PrivacyLevel` and `scope: "current_room_only"` against `node.HAAreaID`. Room restrictions always **intersect** with `ToolRole`—never substitute one role for another.
-4. **Exposure & room resolution**: Confirm every target entity is explicitly allowlisted/exposed; resolve relative room requests ("turn off the lights") to `node.HAAreaID` first.
-5. **Domain parameter invariants**: Enforce `required_params` (e.g., `light.*` requires `transition: 0.5`) and numeric/enum bounds (`brightness_pct: 0..100`).
-6. **Approved custom script allowlist**: Sensitive actuators (such as interlocked window/curtain movements) are exposed solely via `approved_scripts`. At policy load time, `haguard` compiles each script's `parameters` as a **strict JSON Schema object** (`type: "object"`, explicit `properties`, `required`, and `additionalProperties: false`); malformed script schemas fail hub startup.
-
+4. **Exposure, entity & room/node location scoping**: Confirm every target entity is explicitly allowlisted/exposed; resolve relative room requests ("turn off the lights") to `node.HAAreaID` first; enforce optional `scope: "current_room_only"`, `allowed_rooms`, and `allowed_nodes` constraints configured on `domain_rules`, per-entity `entity_rules`, and `approved_scripts` fail-closed (both in `haguard` enforcement and in per-node prompt/tool visibility, so unlocated UI clients and satellites in other rooms cannot view or actuate room-locked devices).
+5. **Domain & entity parameter invariants**: Enforce `required_params` (e.g., `light.*` requires `transition: 0.5`) and numeric/enum bounds (`brightness_pct: 0..100`, plus per-entity `entity_rules.<id>.param_bounds`).
+6. **Approved custom script allowlist**: Sensitive actuators (such as interlocked window/curtain movements or room-scoped TV/bed scripts) are exposed solely via `approved_scripts`, optionally scoped via `allowed_rooms` / `allowed_nodes`. At policy load time, `haguard` compiles each script's `parameters` as a **strict JSON Schema object** (`type: "object"`, explicit `properties`, `required`, and `additionalProperties: false`); malformed script schemas fail hub startup.
 Every evaluation—allowed or denied—is persisted synchronously to `tool_audit` with its `rule_id` and decision before HA execution returns or generation completes.
 
 ---

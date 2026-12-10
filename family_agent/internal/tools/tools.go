@@ -31,6 +31,6 @@ type ToolResult struct {
 }
 
 type Registry interface {
-	Definitions(policy domain.Policy) []ToolDef
+	Definitions(node domain.NodeProfile, policy domain.Policy) []ToolDef
 	Execute(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, call ToolCall) ToolResult
 }

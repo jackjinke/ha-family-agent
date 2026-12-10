@@ -548,6 +548,13 @@ func (r *turnRun) generate(ctx context.Context) error {
 			}
 		}
 	}
+	if snap != nil {
+		if nf, ok := e.reg.(interface {
+			FilterHomeSnapshotForNode(domain.NodeProfile, *homebus.HomeSnapshot) *homebus.HomeSnapshot
+		}); ok {
+			snap = nf.FilterHomeSnapshotForNode(r.in.Node, snap)
+		}
+	}
 	in := r.in
 	packet, err := e.mem.Assemble(ctx, in.Node, in.Speaker, in.HubConversationID, in.Transcript)
 	if err != nil {
@@ -590,7 +597,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	workingInput = append(workingInput, llm.NewUserMessage(userMsg))
 
-	defs := e.reg.Definitions(in.Speaker.Policy)
+	defs := e.reg.Definitions(in.Node, in.Speaker.Policy)
 	var specs []llm.ToolSpec
 	if len(defs) > 0 {
 		specs = make([]llm.ToolSpec, 0, len(defs))

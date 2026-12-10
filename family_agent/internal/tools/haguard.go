@@ -26,6 +26,7 @@ type HAGuard struct {
 	bus         homebus.Bus
 	denied      map[string]struct{}
 	domainRules map[string]domainRule
+	entityRules map[string]entityRule
 	roleRules   map[domain.Role]config.RoleOverrideConfig
 	scripts     map[string]approvedScript
 }
@@ -33,17 +34,32 @@ type HAGuard struct {
 type domainRule struct {
 	services        []string
 	allowedEntities []string
+	scope           string
+	allowedRooms    []string
+	allowedNodes    []string
 	required        map[string]any
 	bounds          map[string]numericBounds
 }
+
+type entityRule struct {
+	services     []string
+	scope        string
+	allowedRooms []string
+	allowedNodes []string
+	required     map[string]any
+	bounds       map[string]numericBounds
+}
+
 type numericBounds struct{ min, max *big.Rat }
 
 type approvedScript struct {
-	service     string
-	description string
-	parameters  json.RawMessage
-	roles       []domain.Role
-	schema      *jsonschema.Schema
+	service      string
+	description  string
+	parameters   json.RawMessage
+	roles        []domain.Role
+	allowedRooms []string
+	allowedNodes []string
+	schema       *jsonschema.Schema
 }
 
 type GuardDecision struct {
@@ -53,11 +69,59 @@ type GuardDecision struct {
 	Reason  string
 }
 
+func parseRequiredParams(prefix string, rawParams map[string]any) (map[string]any, error) {
+	if len(rawParams) == 0 {
+		return nil, nil
+	}
+	var required map[string]any
+	raw, err := json.Marshal(rawParams)
+	if err == nil {
+		err = decodeObject(raw, &required)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s.required_params: %w", prefix, err)
+	}
+	for key := range required {
+		if targetDataKey(key) {
+			return nil, fmt.Errorf("%s.required_params: %q may not set a target", prefix, key)
+		}
+	}
+	return required, nil
+}
+
+func parseParamBounds(prefix string, rawBounds map[string]config.ParamBoundsConfig) (map[string]numericBounds, error) {
+	bounds := make(map[string]numericBounds, len(rawBounds))
+	for key, bound := range rawBounds {
+		min, max := jsonNumber(bound.Min), jsonNumber(bound.Max)
+		if min == nil || max == nil || min.Cmp(max) > 0 {
+			return nil, fmt.Errorf("%s.param_bounds[%q]: expected finite bounds with min <= max", prefix, key)
+		}
+		bounds[key] = numericBounds{min: min, max: max}
+	}
+	return bounds, nil
+}
+
+func cloneLocationList(field string, values []string) ([]string, error) {
+	if values == nil {
+		return nil, nil
+	}
+	out := make([]string, len(values))
+	for i, v := range values {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s: entries must not be empty", field)
+		}
+		out[i] = trimmed
+	}
+	return out, nil
+}
+
 func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error) {
 	g := &HAGuard{
 		bus:         bus,
 		denied:      make(map[string]struct{}, len(policy.DeniedDomains)+6),
 		domainRules: make(map[string]domainRule, len(policy.DomainRules)),
+		entityRules: make(map[string]entityRule, len(policy.EntityRules)),
 		roleRules:   make(map[domain.Role]config.RoleOverrideConfig, len(policy.RoleOverrides)),
 		scripts:     make(map[string]approvedScript, len(policy.ApprovedScripts)),
 	}
@@ -68,34 +132,88 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 		g.denied[d] = struct{}{}
 	}
 	for name, rule := range policy.DomainRules {
-		var required map[string]any
-		if len(rule.RequiredParams) != 0 {
-			raw, err := json.Marshal(rule.RequiredParams)
-			if err == nil {
-				err = decodeObject(raw, &required)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("domain_rules[%q].required_params: %w", name, err)
-			}
-			for key := range required {
-				if targetDataKey(key) {
-					return nil, fmt.Errorf("domain_rules[%q].required_params: %q may not set a target", name, key)
-				}
-			}
+		prefix := fmt.Sprintf("domain_rules[%q]", name)
+		if rule.Scope != "" && rule.Scope != "current_room_only" {
+			return nil, fmt.Errorf("%s.scope: unknown scope %q", prefix, rule.Scope)
 		}
-		bounds := make(map[string]numericBounds, len(rule.ParamBounds))
-		for key, bound := range rule.ParamBounds {
-			min, max := jsonNumber(bound.Min), jsonNumber(bound.Max)
-			if min == nil || max == nil || min.Cmp(max) > 0 {
-				return nil, fmt.Errorf("domain_rules[%q].param_bounds[%q]: expected finite bounds with min <= max", name, key)
-			}
-			bounds[key] = numericBounds{min: min, max: max}
+		allowedRooms, err := cloneLocationList(prefix+".allowed_rooms", rule.AllowedRooms)
+		if err != nil {
+			return nil, err
+		}
+		allowedNodes, err := cloneLocationList(prefix+".allowed_nodes", rule.AllowedNodes)
+		if err != nil {
+			return nil, err
+		}
+		required, err := parseRequiredParams(prefix, rule.RequiredParams)
+		if err != nil {
+			return nil, err
+		}
+		bounds, err := parseParamBounds(prefix, rule.ParamBounds)
+		if err != nil {
+			return nil, err
 		}
 		g.domainRules[name] = domainRule{
 			services:        slices.Clone(rule.AllowedServices),
 			allowedEntities: slices.Clone(rule.AllowedEntities),
+			scope:           rule.Scope,
+			allowedRooms:    allowedRooms,
+			allowedNodes:    allowedNodes,
 			required:        required,
 			bounds:          bounds,
+		}
+	}
+	for entityID, rule := range policy.EntityRules {
+		prefix := fmt.Sprintf("entity_rules[%q]", entityID)
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !haSlug(dom) || !haSlug(ent) {
+			return nil, fmt.Errorf("%s: expected a valid domain.entity identifier", prefix)
+		}
+		if g.deniesDomain(dom) {
+			return nil, fmt.Errorf("%s: domain %q is denied", prefix, dom)
+		}
+		domRule, exists := g.domainRules[dom]
+		if !exists {
+			return nil, fmt.Errorf("%s: domain %q is not configured in domain_rules", prefix, dom)
+		}
+		if domRule.allowedEntities != nil && !slices.Contains(domRule.allowedEntities, entityID) {
+			return nil, fmt.Errorf("%s: entity is not listed in domain_rules[%q].allowed_entities", prefix, dom)
+		}
+		if rule.Scope != "" && rule.Scope != "current_room_only" {
+			return nil, fmt.Errorf("%s.scope: unknown scope %q", prefix, rule.Scope)
+		}
+		for _, svc := range rule.AllowedServices {
+			if !slices.Contains(domRule.services, svc) {
+				return nil, fmt.Errorf("%s.allowed_services: service %q is not allowed by domain_rules[%q]", prefix, svc, dom)
+			}
+		}
+		allowedRooms, err := cloneLocationList(prefix+".allowed_rooms", rule.AllowedRooms)
+		if err != nil {
+			return nil, err
+		}
+		allowedNodes, err := cloneLocationList(prefix+".allowed_nodes", rule.AllowedNodes)
+		if err != nil {
+			return nil, err
+		}
+		required, err := parseRequiredParams(prefix, rule.RequiredParams)
+		if err != nil {
+			return nil, err
+		}
+		for key, val := range required {
+			if domVal, conflict := domRule.required[key]; conflict && !equalJSONValue(val, domVal) {
+				return nil, fmt.Errorf("%s.required_params[%q]: conflicts with domain_rules[%q].required_params", prefix, key, dom)
+			}
+		}
+		bounds, err := parseParamBounds(prefix, rule.ParamBounds)
+		if err != nil {
+			return nil, err
+		}
+		g.entityRules[entityID] = entityRule{
+			services:     slices.Clone(rule.AllowedServices),
+			scope:        rule.Scope,
+			allowedRooms: allowedRooms,
+			allowedNodes: allowedNodes,
+			required:     required,
+			bounds:       bounds,
 		}
 	}
 	for role, override := range policy.RoleOverrides {
@@ -110,21 +228,31 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 		g.roleRules[role] = override
 	}
 	for name, script := range policy.ApprovedScripts {
+		prefix := fmt.Sprintf("approved_scripts[%q]", name)
 		raw, err := script.ParametersJSON()
 		if err != nil {
-			return nil, fmt.Errorf("approved_scripts[%q].parameters: %w", name, err)
+			return nil, fmt.Errorf("%s.parameters: %w", prefix, err)
 		}
 		schema, err := compileScriptSchema(raw)
 		if err != nil {
-			return nil, fmt.Errorf("approved_scripts[%q].parameters: %w", name, err)
+			return nil, fmt.Errorf("%s.parameters: %w", prefix, err)
 		}
 		d, service, ok := strings.Cut(script.HAService, ".")
 		if !ok || d != "script" || !haSlug(service) || slices.Contains([]string{"turn_on", "turn_off", "toggle", "reload"}, service) {
-			return nil, fmt.Errorf("approved_scripts[%q].ha_service: expected a named script service, got %q", name, script.HAService)
+			return nil, fmt.Errorf("%s.ha_service: expected a named script service, got %q", prefix, script.HAService)
+		}
+		allowedRooms, err := cloneLocationList(prefix+".allowed_rooms", script.AllowedRooms)
+		if err != nil {
+			return nil, err
+		}
+		allowedNodes, err := cloneLocationList(prefix+".allowed_nodes", script.AllowedNodes)
+		if err != nil {
+			return nil, err
 		}
 		g.scripts[name] = approvedScript{
 			service: service, description: script.Description, parameters: raw,
-			roles: slices.Clone(script.AllowedRoles), schema: schema,
+			roles: slices.Clone(script.AllowedRoles), allowedRooms: allowedRooms,
+			allowedNodes: allowedNodes, schema: schema,
 		}
 	}
 	return g, nil
@@ -226,14 +354,45 @@ func serviceAllowed(services map[string][]string, inherit bool, domain, service 
 	return (inherit && services == nil) || slices.Contains(services[domain], service)
 }
 
-func (g *HAGuard) hasServiceCalls(role domain.Role) bool {
+func nodeRoomID(node domain.NodeProfile) string {
+	if id := strings.TrimSpace(node.HAAreaID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(node.RoomID)
+}
+
+func checkNodeLocation(node domain.NodeProfile, allowedRooms, allowedNodes []string) GuardDecision {
+	if allowedRooms != nil {
+		room := nodeRoomID(node)
+		if room == "" || !slices.Contains(allowedRooms, room) {
+			return deny("deny.room_not_allowed", "This Home Assistant target cannot be actuated from the current room.")
+		}
+	}
+	if allowedNodes != nil {
+		nodeID := strings.TrimSpace(node.NodeID)
+		if nodeID == "" || !slices.Contains(allowedNodes, nodeID) {
+			return deny("deny.node_not_allowed", "This Home Assistant target cannot be actuated from this node.")
+		}
+	}
+	return GuardDecision{}
+}
+
+func (g *HAGuard) hasServiceCalls(node domain.NodeProfile, role domain.Role) bool {
 	override := g.roleRules[role]
 	if !hasActuationRooms(role, override) {
 		return false
 	}
+	if node.PrivacyLevel != "" {
+		if _, dec := g.roomRole(node, role); dec.RuleID != "" {
+			return false
+		}
+	}
 	inherit := unrestrictedRole(role)
 	for d, rule := range g.domainRules {
 		if d == "script" || g.deniesDomain(d) {
+			continue
+		}
+		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
 			continue
 		}
 		for _, service := range rule.services {
@@ -243,6 +402,68 @@ func (g *HAGuard) hasServiceCalls(role domain.Role) bool {
 		}
 	}
 	return false
+}
+
+// AllowsSnapshotEntity reports whether an exposed controllable entity should be
+// visible to the given node in HomeSnapshot prompt assembly.
+func (g *HAGuard) AllowsSnapshotEntity(node domain.NodeProfile, entityID, entityAreaID string) bool {
+	if g.deniesEntity(entityID) {
+		return false
+	}
+	dom, _, _ := strings.Cut(entityID, ".")
+	room := nodeRoomID(node)
+	if rule, exists := g.domainRules[dom]; exists {
+		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
+			return false
+		}
+		if rule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
+			return false
+		}
+	}
+	if entRule, exists := g.entityRules[entityID]; exists {
+		if checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes).RuleID != "" {
+			return false
+		}
+		if entRule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *HAGuard) allowsStateRead(ctx context.Context, node domain.NodeProfile, entityID, entityAreaID string, area *areaMembership) bool {
+	if g.deniesEntity(entityID) {
+		return false
+	}
+	dom, _, _ := strings.Cut(entityID, ".")
+	requireCurrentRoom := false
+	if rule, exists := g.domainRules[dom]; exists {
+		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
+			return false
+		}
+		if rule.scope == "current_room_only" {
+			requireCurrentRoom = true
+		}
+	}
+	if entRule, exists := g.entityRules[entityID]; exists {
+		if checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes).RuleID != "" {
+			return false
+		}
+		if entRule.scope == "current_room_only" {
+			requireCurrentRoom = true
+		}
+	}
+	if !requireCurrentRoom {
+		return true
+	}
+	room := nodeRoomID(node)
+	if room == "" {
+		return false
+	}
+	if entityAreaID != "" {
+		return entityAreaID == room
+	}
+	return area != nil && area.contains(ctx, entityID)
 }
 
 type areaMembership struct {
@@ -309,7 +530,10 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 	if !serviceAllowed(override.AllowedServices, unrestrictedRole(role), req.Domain, req.Service) {
 		return deny("deny.role_service_not_allowed", "This role cannot use that Home Assistant service.")
 	}
-	area := areaMembership{bus: g.bus, id: node.HAAreaID}
+	if dec := checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes); dec.RuleID != "" {
+		return dec
+	}
+	area := areaMembership{bus: g.bus, id: nodeRoomID(node)}
 	for _, id := range req.EntityIDs {
 		d, name, ok := strings.Cut(id, ".")
 		if !ok || d != req.Domain || !haSlug(name) {
@@ -325,40 +549,72 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 		if err != nil || !exposed {
 			return deny("deny.entity_not_exposed", "A target entity is not confirmed exposed to Assist.")
 		}
-		if override.Scope == "current_room_only" && !area.contains(ctx, id) {
+		entRule, hasEntRule := g.entityRules[id]
+		if hasEntRule {
+			if entRule.services != nil && !slices.Contains(entRule.services, req.Service) {
+				return deny("deny.entity_service_not_allowed", "This service is not allowed for the target entity.")
+			}
+			if dec := checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes); dec.RuleID != "" {
+				return dec
+			}
+		}
+		requireCurrentRoom := override.Scope == "current_room_only" || rule.scope == "current_room_only" || (hasEntRule && entRule.scope == "current_room_only")
+		if requireCurrentRoom && !area.contains(ctx, id) {
 			return deny("deny.outside_current_room", "A target entity is not confirmed to be in the current room.")
 		}
 	}
 	copied := false
-	for name, required := range rule.required {
-		if value, exists := req.Data[name]; exists {
-			if !equalJSONValue(value, required) {
-				return deny("deny.required_param_mismatch", fmt.Sprintf("Parameter %q must match the guard policy.", name))
+	applyRequired := func(requiredMap map[string]any) GuardDecision {
+		for name, required := range requiredMap {
+			if value, exists := req.Data[name]; exists {
+				if !equalJSONValue(value, required) {
+					return deny("deny.required_param_mismatch", fmt.Sprintf("Parameter %q must match the guard policy.", name))
+				}
+				continue
 			}
-			continue
-		}
-		if !copied {
-			if req.Data == nil {
-				req.Data = make(map[string]any, len(rule.required))
-			} else {
-				req.Data = maps.Clone(req.Data)
+			if !copied {
+				if req.Data == nil {
+					req.Data = make(map[string]any, len(requiredMap))
+				} else {
+					req.Data = maps.Clone(req.Data)
+				}
+				copied = true
 			}
-			copied = true
+			req.Data[name] = copyJSONValue(required)
 		}
-		req.Data[name] = copyJSONValue(required)
+		return GuardDecision{}
 	}
-	for name, bounds := range rule.bounds {
-		if value, exists := req.Data[name]; exists {
-			n := jsonNumber(value)
-			if n == nil || n.Cmp(bounds.min) < 0 || n.Cmp(bounds.max) > 0 {
-				return deny("deny.param_out_of_bounds", fmt.Sprintf("Parameter %q is outside the guard policy bounds.", name))
+	checkBounds := func(boundsMap map[string]numericBounds) GuardDecision {
+		for name, bounds := range boundsMap {
+			if value, exists := req.Data[name]; exists {
+				n := jsonNumber(value)
+				if n == nil || n.Cmp(bounds.min) < 0 || n.Cmp(bounds.max) > 0 {
+					return deny("deny.param_out_of_bounds", fmt.Sprintf("Parameter %q is outside the guard policy bounds.", name))
+				}
+			}
+		}
+		return GuardDecision{}
+	}
+	if dec := applyRequired(rule.required); dec.RuleID != "" {
+		return dec
+	}
+	if dec := checkBounds(rule.bounds); dec.RuleID != "" {
+		return dec
+	}
+	for _, id := range req.EntityIDs {
+		if entRule, ok := g.entityRules[id]; ok {
+			if dec := applyRequired(entRule.required); dec.RuleID != "" {
+				return dec
+			}
+			if dec := checkBounds(entRule.bounds); dec.RuleID != "" {
+				return dec
 			}
 		}
 	}
 	return allow("allow.service_call", req)
 }
 
-func (g *HAGuard) availableScripts(role domain.Role) []string {
+func (g *HAGuard) availableScripts(node domain.NodeProfile, role domain.Role) []string {
 	if g.deniesDomain("script") {
 		return nil
 	}
@@ -366,11 +622,20 @@ func (g *HAGuard) availableScripts(role domain.Role) []string {
 	if override.Scope == "current_room_only" || !hasActuationRooms(role, override) {
 		return nil
 	}
+	if node.PrivacyLevel != "" {
+		if _, dec := g.roomRole(node, role); dec.RuleID != "" {
+			return nil
+		}
+	}
 	var names []string
 	for name, script := range g.scripts {
-		if slices.Contains(script.roles, role) && serviceAllowed(override.AllowedServices, true, "script", script.service) {
-			names = append(names, name)
+		if !slices.Contains(script.roles, role) || !serviceAllowed(override.AllowedServices, true, "script", script.service) {
+			continue
 		}
+		if checkNodeLocation(node, script.allowedRooms, script.allowedNodes).RuleID != "" {
+			continue
+		}
+		names = append(names, name)
 	}
 	slices.Sort(names)
 	return names
@@ -398,6 +663,9 @@ func (g *HAGuard) EvaluateApprovedScript(_ context.Context, node domain.NodeProf
 	// An opaque script has no entity target whose room the guard can verify.
 	if override.Scope == "current_room_only" {
 		return deny("deny.outside_current_room", "The script's targets cannot be confirmed to be in the current room.")
+	}
+	if dec := checkNodeLocation(node, script.allowedRooms, script.allowedNodes); dec.RuleID != "" {
+		return dec
 	}
 	var args map[string]any
 	if err := decodeObject(rawArgs, &args); err != nil {

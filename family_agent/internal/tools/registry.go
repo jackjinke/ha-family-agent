@@ -163,7 +163,30 @@ func (r *DefaultRegistry) HomeSnapshot(ctx context.Context, maxAge time.Duration
 	}
 	return filtered
 }
-func (r *DefaultRegistry) Definitions(policy domain.Policy) []ToolDef {
+
+// FilterHomeSnapshotForNode narrows a HomeSnapshot's controllable catalog to
+// entities permitted for the resolved node location under HAGuard policy.
+func (r *DefaultRegistry) FilterHomeSnapshotForNode(node domain.NodeProfile, snap *homebus.HomeSnapshot) *homebus.HomeSnapshot {
+	if snap == nil || r.guard == nil {
+		return snap
+	}
+	filtered := make([]homebus.EntitySnapshot, 0, len(snap.Controllable))
+	changed := false
+	for _, e := range snap.Controllable {
+		if r.guard.AllowsSnapshotEntity(node, e.EntityID, e.AreaID) {
+			filtered = append(filtered, e)
+		} else {
+			changed = true
+		}
+	}
+	if !changed {
+		return snap
+	}
+	clone := *snap
+	clone.Controllable = filtered
+	return &clone
+}
+func (r *DefaultRegistry) Definitions(node domain.NodeProfile, policy domain.Policy) []ToolDef {
 	defs := make([]ToolDef, 0, len(builtinDefs))
 	for _, def := range builtinDefs {
 		switch def.Name {
@@ -172,14 +195,14 @@ func (r *DefaultRegistry) Definitions(policy domain.Policy) []ToolDef {
 				continue
 			}
 		case toolCallService:
-			if r.bus == nil || r.guard == nil || !r.guard.hasServiceCalls(policy.ToolRole) {
+			if r.bus == nil || r.guard == nil || !r.guard.hasServiceCalls(node, policy.ToolRole) {
 				continue
 			}
 		case toolRunScript:
 			if r.bus == nil || r.guard == nil {
 				continue
 			}
-			names := r.guard.availableScripts(policy.ToolRole)
+			names := r.guard.availableScripts(node, policy.ToolRole)
 			if len(names) == 0 {
 				continue
 			}
@@ -502,6 +525,7 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	if err := optionalObject(raw, &args); err != nil {
 		return invalidArgs(err)
 	}
+	area := areaMembership{bus: r.bus, id: nodeRoomID(node)}
 	if args.EntityID != "" {
 		if args.AreaID != "" {
 			return invalidArgs(errors.New("specify entity_id or area_id, not both"))
@@ -523,6 +547,9 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 		if !found || state.EntityID != args.EntityID {
 			return deniedResult("deny.entity_not_exposed", "This entity is not available.")
 		}
+		if !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
+			return deniedResult("deny.room_not_allowed", "This entity is not available from the current room.")
+		}
 		return jsonResult("allow.ha_get_state", state)
 	}
 	if args.AreaID == "" {
@@ -543,7 +570,7 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	}
 	out := make([]homebus.EntityState, 0, len(states))
 	for _, state := range states {
-		if r.guard.deniesEntity(state.EntityID) {
+		if !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
 			continue
 		}
 		var exposed bool

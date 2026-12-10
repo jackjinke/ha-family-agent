@@ -129,8 +129,8 @@ func TestHAGuardHonorsExplicitEmptyOverrides(t *testing.T) {
 	h.entity("fan.living_main", "living_room", "off", true)
 	h.entity("media_player.living_main", "living_room", "playing", true)
 	for _, who := range []struct{ member, rule string }{{adult, "deny.role_service_not_allowed"}, {senior, "deny.room_privacy_mismatch"}} {
-		_, speaker := h.actor(t, sofa, who.member, "")
-		defs := h.registry.Definitions(speaker.Policy)
+		profile, speaker := h.actor(t, sofa, who.member, "")
+		defs := h.registry.Definitions(profile, speaker.Policy)
 		if slices.ContainsFunc(defs, func(d tools.ToolDef) bool { return d.Name == "ha_call_service" }) {
 			t.Fatalf("empty override still advertised ha_call_service for %s", who.member)
 		}
@@ -635,5 +635,216 @@ func TestTurnAdmissionRenewsLeaseBeforeFirstHeartbeat(t *testing.T) {
 	results["generation"] = done
 	if o.Expired || o.Samples < 2 || o.ElapsedMS < slowTool.Milliseconds() {
 		t.Fatalf("admission did not keep the lease alive through its original deadline: %+v", o)
+	}
+}
+
+func TestLocationScopedPolicyEnforcesRoomAndNodeAllowlists(t *testing.T) {
+	results := writeArtifact(t, "domain_rules, entity_rules, and approved_scripts enforce room/node allowlists and per-entity bounds fail-closed", map[string]any{
+		"bedroom_node": study, "living_node": sofa,
+		"room_locked_number": "number.study_desk_height",
+		"whole_home_number":  "number.living_humidifier_target",
+		"room_locked_media":  "media_player.study_display",
+		"room_locked_script": "operate_study_display",
+	})
+	h := newTestHub(t, hubOptions{configure: func(cfg *config.Bundle) {
+		cfg.HAPolicy.DomainRules["number"] = config.DomainRuleConfig{
+			AllowedServices: []string{"set_value"},
+			AllowedEntities: []string{"number.study_desk_height", "number.living_humidifier_target"},
+		}
+		cfg.HAPolicy.DomainRules["media_player"] = config.DomainRuleConfig{
+			AllowedServices: []string{"media_pause", "volume_up"},
+			Scope:           "current_room_only",
+		}
+		cfg.HAPolicy.EntityRules = map[string]config.EntityRuleConfig{
+			"number.study_desk_height": {
+				Scope:        "current_room_only",
+				AllowedRooms: []string{"study"},
+				ParamBounds: map[string]config.ParamBoundsConfig{
+					"value": {Min: 0, Max: 60},
+				},
+			},
+		}
+		cfg.HAPolicy.ApprovedScripts["operate_study_display"] = config.ApprovedScriptConfig{
+			HAService:    "script.study_display_power",
+			Description:  "Toggle the study display power.",
+			AllowedRoles: []domain.Role{domain.RoleAdult, domain.RoleSenior, domain.RoleUnenrolled},
+			AllowedRooms: []string{"study"},
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"operation": map[string]any{"type": "string", "enum": []string{"on", "off"}},
+				},
+				"required":             []string{"operation"},
+				"additionalProperties": false,
+			},
+		}
+		cfg.HAPolicy.ApprovedScripts["node_pinned_script"] = config.ApprovedScriptConfig{
+			HAService:    "script.study_node_only",
+			Description:  "Run only from the study node.",
+			AllowedRoles: []domain.Role{domain.RoleAdult},
+			AllowedNodes: []string{study},
+			Parameters: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"required":             []string{},
+				"additionalProperties": false,
+			},
+		}
+	}})
+	h.entity("number.study_desk_height", "study", "0", true)
+	h.entity("number.living_humidifier_target", "living_room", "50", true)
+	h.entity("media_player.study_display", "study", "playing", true)
+
+	// 1. Definitions hide room/node-restricted scripts outside their allowed room/node.
+	studyProfile, studyAdult := h.actor(t, study, adult, "")
+	sofaProfile, sofaAdult := h.actor(t, sofa, adult, "")
+	studyDefs := h.registry.Definitions(studyProfile, studyAdult.Policy)
+	sofaDefs := h.registry.Definitions(sofaProfile, sofaAdult.Policy)
+	uiProfile := domain.NodeProfile{PrivacyLevel: domain.PrivacyPublic}
+	uiDefs := h.registry.Definitions(uiProfile, sofaAdult.Policy)
+	scriptDesc := func(defs []tools.ToolDef) string {
+		for _, d := range defs {
+			if d.Name == "ha_run_approved_script" {
+				return d.Description
+			}
+		}
+		return ""
+	}
+	if !strings.Contains(scriptDesc(studyDefs), "operate_study_display") || !strings.Contains(scriptDesc(studyDefs), "node_pinned_script") {
+		t.Fatalf("study node did not advertise its room/node-scoped scripts: %s", scriptDesc(studyDefs))
+	}
+	if strings.Contains(scriptDesc(sofaDefs), "operate_study_display") || strings.Contains(scriptDesc(sofaDefs), "node_pinned_script") {
+		t.Fatalf("living room node unexpectedly advertised study-scoped scripts: %s", scriptDesc(sofaDefs))
+	}
+	if strings.Contains(scriptDesc(uiDefs), "operate_study_display") || strings.Contains(scriptDesc(uiDefs), "node_pinned_script") {
+		t.Fatalf("unlocated UI node unexpectedly advertised study-scoped scripts: %s", scriptDesc(uiDefs))
+	}
+
+	// 2. Entity rule: allowed from study within bounds, denied out of bounds, denied from living room & unlocated UI.
+	okNumberCall := tools.ToolCall{CallID: "study-num-ok", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"number","service":"set_value","entity_ids":["number.study_desk_height"],"data":{"value":30}}`)}
+	res, calls, _ := h.executeAudited(t, study, adult, okNumberCall)
+	if res.IsError || res.Denied || len(calls) != 1 {
+		t.Fatalf("study node failed to actuate study-scoped number: res=%+v calls=%+v", res, calls)
+	}
+	overBoundsCall := tools.ToolCall{CallID: "study-num-bounds", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"number","service":"set_value","entity_ids":["number.study_desk_height"],"data":{"value":75}}`)}
+	res, calls, _ = h.executeAudited(t, study, adult, overBoundsCall)
+	if !res.Denied || res.RuleID != "deny.param_out_of_bounds" || len(calls) != 0 {
+		t.Fatalf("expected deny.param_out_of_bounds for value=75: res=%+v calls=%+v", res, calls)
+	}
+	wrongRoomCall := tools.ToolCall{CallID: "sofa-num-deny", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"number","service":"set_value","entity_ids":["number.study_desk_height"],"data":{"value":30}}`)}
+	res, calls, _ = h.executeAudited(t, sofa, adult, wrongRoomCall)
+	if !res.Denied || res.RuleID != "deny.room_not_allowed" || len(calls) != 0 {
+		t.Fatalf("expected deny.room_not_allowed from living room: res=%+v calls=%+v", res, calls)
+	}
+	// Whole-home number entity in the same domain remains accessible from study.
+	wholeHomeCall := tools.ToolCall{CallID: "study-humid-ok", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"number","service":"set_value","entity_ids":["number.living_humidifier_target"],"data":{"value":55}}`)}
+	res, calls, _ = h.executeAudited(t, study, adult, wholeHomeCall)
+	if res.IsError || res.Denied || len(calls) != 1 {
+		t.Fatalf("whole-home number should remain accessible across rooms: res=%+v calls=%+v", res, calls)
+	}
+
+	// 3. Domain-level scope: current_room_only on media_player allows same-room, denies cross-room.
+	okMediaCall := tools.ToolCall{CallID: "study-media-ok", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"media_player","service":"media_pause","entity_ids":["media_player.study_display"]}`)}
+	res, calls, _ = h.executeAudited(t, study, adult, okMediaCall)
+	if res.IsError || res.Denied || len(calls) != 1 {
+		t.Fatalf("same-room media_player call should succeed: res=%+v calls=%+v", res, calls)
+	}
+	crossMediaCall := tools.ToolCall{CallID: "sofa-media-deny", Name: "ha_call_service", Arguments: json.RawMessage(`{"domain":"media_player","service":"media_pause","entity_ids":["media_player.study_display"]}`)}
+	res, calls, _ = h.executeAudited(t, sofa, adult, crossMediaCall)
+	if !res.Denied || res.RuleID != "deny.outside_current_room" || len(calls) != 0 {
+		t.Fatalf("cross-room media_player call should fail with deny.outside_current_room: res=%+v calls=%+v", res, calls)
+	}
+
+	// 4. Approved scripts: allowed from study, denied from living room (room_not_allowed / node_not_allowed).
+	okScript := tools.ToolCall{CallID: "study-script-ok", Name: "ha_run_approved_script", Arguments: json.RawMessage(`{"script_name":"operate_study_display","arguments":{"operation":"on"}}`)}
+	res, calls, _ = h.executeAudited(t, study, adult, okScript)
+	if res.IsError || res.Denied || len(calls) != 1 {
+		t.Fatalf("study-scoped script should succeed from study: res=%+v calls=%+v", res, calls)
+	}
+	denyScriptRoom := tools.ToolCall{CallID: "sofa-script-room-deny", Name: "ha_run_approved_script", Arguments: json.RawMessage(`{"script_name":"operate_study_display","arguments":{"operation":"on"}}`)}
+	res, calls, _ = h.executeAudited(t, sofa, adult, denyScriptRoom)
+	if !res.Denied || res.RuleID != "deny.room_not_allowed" || len(calls) != 0 {
+		t.Fatalf("expected deny.room_not_allowed for study script from living room: res=%+v calls=%+v", res, calls)
+	}
+	denyScriptNode := tools.ToolCall{CallID: "sofa-script-node-deny", Name: "ha_run_approved_script", Arguments: json.RawMessage(`{"script_name":"node_pinned_script","arguments":{}}`)}
+	res, calls, _ = h.executeAudited(t, sofa, adult, denyScriptNode)
+	if !res.Denied || res.RuleID != "deny.node_not_allowed" || len(calls) != 0 {
+		t.Fatalf("expected deny.node_not_allowed for study-node script from sofa: res=%+v calls=%+v", res, calls)
+	}
+
+	// 5. Unlocated HA UI client fails closed on room-locked entities and scripts.
+	uiDecision := h.guard.EvaluateServiceCall(h.ctx, uiProfile, sofaAdult, homebus.ServiceCall{
+		Domain: "number", Service: "set_value", EntityIDs: []string{"number.study_desk_height"}, Data: map[string]any{"value": 20},
+	})
+	if uiDecision.Allowed || uiDecision.RuleID != "deny.room_not_allowed" {
+		t.Fatalf("unlocated UI should be denied on room-locked entity: %+v", uiDecision)
+	}
+	uiScriptDecision := h.guard.EvaluateApprovedScript(h.ctx, uiProfile, sofaAdult, "operate_study_display", json.RawMessage(`{"operation":"on"}`))
+	if uiScriptDecision.Allowed || uiScriptDecision.RuleID != "deny.room_not_allowed" {
+		t.Fatalf("unlocated UI should be denied on room-locked script: %+v", uiScriptDecision)
+	}
+
+	// 6. Snapshot filtering & ha_get_state hide room-locked entities from other rooms.
+	snap := &homebus.HomeSnapshot{
+		Controllable: []homebus.EntitySnapshot{
+			{EntityID: "number.study_desk_height", AreaID: "study", Domain: "number"},
+			{EntityID: "number.living_humidifier_target", AreaID: "living_room", Domain: "number"},
+			{EntityID: "media_player.study_display", AreaID: "study", Domain: "media_player"},
+		},
+	}
+	studySnap := h.registry.FilterHomeSnapshotForNode(studyProfile, snap)
+	sofaSnap := h.registry.FilterHomeSnapshotForNode(sofaProfile, snap)
+	results["study_visible_entities"] = len(studySnap.Controllable)
+	results["sofa_visible_entities"] = len(sofaSnap.Controllable)
+	if len(studySnap.Controllable) != 3 || len(sofaSnap.Controllable) != 1 || sofaSnap.Controllable[0].EntityID != "number.living_humidifier_target" {
+		t.Fatalf("unexpected snapshot filtering: study=%+v sofa=%+v", studySnap.Controllable, sofaSnap.Controllable)
+	}
+	crossRead := h.registry.Execute(h.ctx, sofaProfile, sofaAdult, tools.ToolCall{
+		CallID: "sofa-read-study-num", Name: "ha_get_state", Arguments: json.RawMessage(`{"entity_id":"number.study_desk_height"}`),
+	})
+	if !crossRead.Denied || crossRead.RuleID != "deny.room_not_allowed" {
+		t.Fatalf("expected cross-room ha_get_state denial on room-locked entity: %+v", crossRead)
+	}
+}
+
+func TestInvalidEntityRulesFailPolicyStartup(t *testing.T) {
+	results := writeArtifact(t, "invalid entity_rules fail HAGuard construction at startup", nil)
+	base := func() config.HAPolicyConfig {
+		return config.HAPolicyConfig{
+			Version: 1,
+			DomainRules: map[string]config.DomainRuleConfig{
+				"number": {AllowedServices: []string{"set_value"}, AllowedEntities: []string{"number.allowed_one"}},
+			},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*config.HAPolicyConfig)
+		want   string
+	}{
+		{
+			name:   "denied_domain",
+			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"cover.bedroom_shade": {AllowedRooms: []string{"master_bedroom"}}} },
+			want:   `domain "cover" is denied`,
+		},
+		{
+			name:   "outside_domain_allowed_entities",
+			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"number.other_one": {AllowedRooms: []string{"master_bedroom"}}} },
+			want:   `not listed in domain_rules["number"].allowed_entities`,
+		},
+		{
+			name:   "invalid_scope",
+			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"number.allowed_one": {Scope: "same_floor"}} },
+			want:   `unknown scope "same_floor"`,
+		},
+	}
+	for _, tc := range cases {
+		p := base()
+		tc.mutate(&p)
+		_, err := tools.NewHAGuard(p, nil)
+		results[tc.name] = fmt.Sprint(err)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+		}
 	}
 }

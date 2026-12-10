@@ -206,6 +206,7 @@ type HAPolicyConfig struct {
 	RejectWildcards              bool                               `yaml:"reject_wildcards"`
 	RejectRawAreaOrDeviceTargets bool                               `yaml:"reject_raw_area_or_device_targets"`
 	DomainRules                  map[string]DomainRuleConfig        `yaml:"domain_rules"`
+	EntityRules                  map[string]EntityRuleConfig        `yaml:"entity_rules"`
 	ApprovedScripts              map[string]ApprovedScriptConfig    `yaml:"approved_scripts"`
 	RoleOverrides                map[domain.Role]RoleOverrideConfig `yaml:"role_overrides"`
 }
@@ -213,6 +214,18 @@ type HAPolicyConfig struct {
 type DomainRuleConfig struct {
 	AllowedServices []string                     `yaml:"allowed_services"`
 	AllowedEntities []string                     `yaml:"allowed_entities"`
+	Scope           string                       `yaml:"scope"`
+	AllowedRooms    []string                     `yaml:"allowed_rooms"`
+	AllowedNodes    []string                     `yaml:"allowed_nodes"`
+	RequiredParams  map[string]any               `yaml:"required_params"`
+	ParamBounds     map[string]ParamBoundsConfig `yaml:"param_bounds"`
+}
+
+type EntityRuleConfig struct {
+	AllowedServices []string                     `yaml:"allowed_services"`
+	Scope           string                       `yaml:"scope"`
+	AllowedRooms    []string                     `yaml:"allowed_rooms"`
+	AllowedNodes    []string                     `yaml:"allowed_nodes"`
 	RequiredParams  map[string]any               `yaml:"required_params"`
 	ParamBounds     map[string]ParamBoundsConfig `yaml:"param_bounds"`
 }
@@ -226,9 +239,10 @@ type ApprovedScriptConfig struct {
 	HAService    string         `yaml:"ha_service"`
 	Description  string         `yaml:"description"`
 	AllowedRoles []domain.Role  `yaml:"allowed_roles"`
+	AllowedRooms []string       `yaml:"allowed_rooms"`
+	AllowedNodes []string       `yaml:"allowed_nodes"`
 	Parameters   map[string]any `yaml:"parameters"`
 }
-
 // ParametersJSON preserves the configured schema for compilation by the guard.
 func (s ApprovedScriptConfig) ParametersJSON() ([]byte, error) {
 	return json.Marshal(s.Parameters)
