@@ -1087,3 +1087,59 @@ func TestThinkingPlaceholderAfterASRGraceAndToolCancellation(t *testing.T) {
 		t.Fatalf("Turn 2 expected no thinking placeholder once Round 1 returned a tool call early, got %+v", p2)
 	}
 }
+
+func TestBatchServiceCallPartialFailureIsolatesFailedEntity(t *testing.T) {
+	results := writeArtifact(t, "multi-entity batch turn_off isolates one failing entity without binary-search tool loops", map[string]any{})
+
+	h := newTestHub(t, hubOptions{
+		rounds: []llm.ScriptedRound{
+			toolRound(callItem("c1", "ha_call_service", `{"domain":"light","service":"turn_off","entity_ids":["light.living_main","light.study_main"],"data":{"transition":0.5}}`)),
+			textRound("客厅灯已关，书房灯暂时没响应。"),
+		},
+	})
+	h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "on", AreaID: "living_room"}, true)
+	h.home.SetEntity(homebus.EntityState{EntityID: "light.study_main", State: "on", AreaID: "study"}, true)
+
+	// Simulate HA Core behavior: batch fails when light.study_main errors, even though light.living_main already turned off.
+	h.home.SetServiceHook(func(_ context.Context, call homebus.ServiceCall) error {
+		if slices.Contains(call.EntityIDs, "light.living_main") {
+			h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "off", AreaID: "living_room"}, true)
+		}
+		if slices.Contains(call.EntityIDs, "light.study_main") {
+			return errors.New("HA POST /services/light/turn_off returned HTTP 500: device offline")
+		}
+		return nil
+	})
+
+	res := h.run(t, h.directInput(t, sofa, adult, "关掉所有灯", ""))
+	if res.err != nil {
+		t.Fatalf("turn failed: %v", res.err)
+	}
+	// Verify the tool output passed back to the LLM explicitly separated succeeded vs failed in one turn.
+	reqs := h.model.Requests()
+	if len(reqs) < 2 {
+		t.Fatalf("expected 2 LLM rounds, got %d", len(reqs))
+	}
+	var toolOut string
+	for _, item := range reqs[1].Input {
+		if item.Type == "function_call_output" && item.CallID == "c1" {
+			toolOut = item.Output
+		}
+	}
+	var parsed struct {
+		OK        bool              `json:"ok"`
+		Succeeded []string          `json:"succeeded"`
+		Failed    map[string]string `json:"failed"`
+	}
+	must(t, json.Unmarshal([]byte(toolOut), &parsed))
+	if parsed.OK {
+		t.Fatalf("expected ok=false on partial failure, got %s", toolOut)
+	}
+	if !slices.Equal(parsed.Succeeded, []string{"light.living_main"}) {
+		t.Fatalf("expected succeeded=[light.living_main], got %+v", parsed.Succeeded)
+	}
+	if _, ok := parsed.Failed["light.study_main"]; !ok {
+		t.Fatalf("expected failed to identify light.study_main, got %+v", parsed.Failed)
+	}
+	results["tool_output"] = parsed
+}

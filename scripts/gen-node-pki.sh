@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate a local PKI (ECDSA P-256 CA + TLS Server Cert + per-node mTLS client certs)
+# Generate a local PKI (ECDSA P-384 CA + TLS Server Cert + per-node mTLS client certs)
 # and an optional RSA-3072 ESPHome signed_ota_verification key (zero hardware eFuse).
 #
 # Usage:
@@ -45,9 +45,9 @@ install -d -m 700 "$OUT_DIR"
 if [[ -f "$OUT_DIR/ca.key" && "$FORCE" -ne 1 ]]; then
   echo "CA already exists in $OUT_DIR (pass --force to regenerate)." >&2
 else
-  openssl ecparam -name prime256v1 -genkey -noout -out "$OUT_DIR/ca.key"
+  openssl ecparam -name secp384r1 -genkey -noout -out "$OUT_DIR/ca.key"
   chmod 600 "$OUT_DIR/ca.key"
-  openssl req -x509 -new -nodes -key "$OUT_DIR/ca.key" -sha256 -days "$CA_DAYS" \
+  openssl req -x509 -new -nodes -key "$OUT_DIR/ca.key" -sha384 -days "$CA_DAYS" \
     -subj "/CN=HA Family Agent LAN Root CA" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -64,11 +64,11 @@ keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 subjectAltName=${SAN}
 EOF
-  openssl ecparam -name prime256v1 -genkey -noout -out "$OUT_DIR/server.key"
+  openssl ecparam -name secp384r1 -genkey -noout -out "$OUT_DIR/server.key"
   chmod 600 "$OUT_DIR/server.key"
   openssl req -new -key "$OUT_DIR/server.key" -subj "/CN=${COMMON_NAME}" -out "$OUT_DIR/server.csr"
   openssl x509 -req -in "$OUT_DIR/server.csr" -CA "$OUT_DIR/ca.crt" -CAkey "$OUT_DIR/ca.key" \
-    -CAcreateserial -out "$OUT_DIR/server.crt" -days "$SERVER_DAYS" -sha256 -extfile "$TMP_EXT"
+    -CAcreateserial -out "$OUT_DIR/server.crt" -days "$SERVER_DAYS" -sha384 -extfile "$TMP_EXT"
   chmod 644 "$OUT_DIR/server.crt"
   rm -f "$OUT_DIR/server.csr" "$TMP_EXT"
 fi
@@ -98,11 +98,11 @@ basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
 EOF
-  openssl ecparam -name prime256v1 -genkey -noout -out "$CLIENT_DIR/${CLIENT_ID}.key"
+  openssl ecparam -name secp384r1 -genkey -noout -out "$CLIENT_DIR/${CLIENT_ID}.key"
   chmod 600 "$CLIENT_DIR/${CLIENT_ID}.key"
   openssl req -new -key "$CLIENT_DIR/${CLIENT_ID}.key" -subj "/CN=${CLIENT_ID}" -out "$TMP_CCSR"
   openssl x509 -req -in "$TMP_CCSR" -CA "$OUT_DIR/ca.crt" -CAkey "$OUT_DIR/ca.key" \
-    -CAcreateserial -out "$CLIENT_DIR/${CLIENT_ID}.crt" -days "$SERVER_DAYS" -sha256 -extfile "$TMP_CEXT"
+    -CAcreateserial -out "$CLIENT_DIR/${CLIENT_ID}.crt" -days "$SERVER_DAYS" -sha384 -extfile "$TMP_CEXT"
   chmod 644 "$CLIENT_DIR/${CLIENT_ID}.crt"
   rm -f "$TMP_CCSR" "$TMP_CEXT"
 fi

@@ -134,8 +134,11 @@ def async_register_ws(hass: Any) -> None:
     if hass.data.get(key):
         return
 
-    import voluptuous as vol
-    from homeassistant.components import websocket_api
+    try:
+        import voluptuous as vol
+        from homeassistant.components import websocket_api
+    except ModuleNotFoundError:
+        return
 
     def _get_client(hass_obj: Any) -> HubClient:
         entries = hass_obj.config_entries.async_loaded_entries(DOMAIN)

@@ -17,6 +17,7 @@ import (
 const (
 	defaultSupervisorURL = "http://supervisor/core"
 	wsRequestTimeout     = 15 * time.Second
+	serviceCallTimeout   = 12 * time.Second
 )
 
 var _ Bus = (*SupervisorBus)(nil)
@@ -87,7 +88,9 @@ func (b *SupervisorBus) CallService(ctx context.Context, call ServiceCall) error
 	if data == nil {
 		data = map[string]any{}
 	}
-	_, err := b.rest(ctx, http.MethodPost, "/services/"+call.Domain+"/"+call.Service, data, nil)
+	callCtx, cancel := context.WithTimeout(ctx, serviceCallTimeout)
+	defer cancel()
+	_, err := b.rest(callCtx, http.MethodPost, "/services/"+call.Domain+"/"+call.Service, data, nil)
 	return err
 }
 
@@ -156,6 +159,11 @@ func (b *SupervisorBus) rest(ctx context.Context, method, path string, data map[
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		msg := strings.TrimSpace(string(errBody))
+		if msg != "" {
+			return resp.StatusCode, fmt.Errorf("HA %s %s returned HTTP %d: %s", method, path, resp.StatusCode, msg)
+		}
 		return resp.StatusCode, fmt.Errorf("HA %s %s returned HTTP %d", method, path, resp.StatusCode)
 	}
 	if result != nil {

@@ -23,6 +23,13 @@ func LoadTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, error) 
 	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
+		CurvePreferences: []tls.CurveID{
+			tls.SecP384r1MLKEM1024,
+			tls.X25519MLKEM768,
+			tls.CurveP384,
+			tls.CurveP521,
+			tls.X25519,
+		},
 	}
 	if strings.TrimSpace(clientCAFile) != "" {
 		caPEM, err := os.ReadFile(clientCAFile)

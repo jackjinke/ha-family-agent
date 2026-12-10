@@ -30,7 +30,7 @@ import (
 
 func generateTestPKI(t *testing.T, dir string) (caCertPath, serverCertPath, serverKeyPath, clientCertPath, clientKeyPath string) {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	must(t, err)
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -53,7 +53,7 @@ func generateTestPKI(t *testing.T, dir string) (caCertPath, serverCertPath, serv
 	}
 	caCertPath = writePEM("ca.crt", "CERTIFICATE", caDER)
 
-	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	must(t, err)
 	srvTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
@@ -72,7 +72,7 @@ func generateTestPKI(t *testing.T, dir string) (caCertPath, serverCertPath, serv
 	serverCertPath = writePEM("server.crt", "CERTIFICATE", srvDER)
 	serverKeyPath = writePEM("server.key", "EC PRIVATE KEY", srvKeyDER)
 
-	cliKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cliKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	must(t, err)
 	cliTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(3),
@@ -130,6 +130,16 @@ func TestDirectWSTLSPinnedCAAndMTLSClientCertAuth(t *testing.T) {
 	rogueDialer := &websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: roguePool, MinVersion: tls.VersionTLS12}}
 	if _, _, err := rogueDialer.Dial(wssURL, nil); err == nil {
 		t.Fatalf("expected WSS dial with mismatched CA to fail TLS handshake")
+	}
+
+	// 1b. Legacy P-256-only KEX client is rejected by hardened CurvePreferences.
+	p256Dialer := &websocket.Dialer{TLSClientConfig: &tls.Config{
+		RootCAs:          goodPool,
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	}}
+	if _, _, err := p256Dialer.Dial(wssURL, nil); err == nil {
+		t.Fatalf("expected WSS dial restricted to P-256 KEX to fail TLS handshake")
 	}
 
 	// 2. Token-only client is rejected when require_mtls=true.

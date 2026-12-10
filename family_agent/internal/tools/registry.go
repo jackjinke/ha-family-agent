@@ -286,10 +286,105 @@ func (r *DefaultRegistry) executeActuation(ctx context.Context, node domain.Node
 		return result
 	}
 	if err := r.bus.CallService(ctx, decision.Call); err != nil {
+		if len(decision.Call.EntityIDs) > 1 {
+			return r.recoverBatchCallFailure(ctx, decision.Call, result, err)
+		}
 		result.IsError, result.Output = true, fmt.Sprintf("Home Assistant service call failed: %v", err)
 		return result
 	}
 	result.Output = `{"ok":true}`
+	return result
+}
+
+// recoverBatchCallFailure isolates which entities succeeded vs failed when a multi-entity
+// Home Assistant service call returns an error or times out (for example, one offline cloud
+// light inside a whole-home turn_off batch), preventing multi-round LLM binary searches.
+func (r *DefaultRegistry) recoverBatchCallFailure(ctx context.Context, call homebus.ServiceCall, result ToolResult, batchErr error) ToolResult {
+	liveStates := make(map[string]string, len(call.EntityIDs))
+	stateCtx, cancelStates := context.WithTimeout(ctx, 3*time.Second)
+	if states, err := r.bus.ListStates(stateCtx); err == nil {
+		for _, st := range states {
+			liveStates[st.EntityID] = strings.ToLower(strings.TrimSpace(st.State))
+		}
+	}
+	cancelStates()
+
+	canSkipByState := func(eid string) bool {
+		st, ok := liveStates[eid]
+		if !ok {
+			return false
+		}
+		switch call.Service {
+		case "turn_off":
+			return st == "off"
+		case "turn_on":
+			// Only skip turn_on if no explicit brightness/color/etc. params beyond transition were requested.
+			for k := range call.Data {
+				if k != "transition" {
+					return false
+				}
+			}
+			return st == "on"
+		default:
+			return false
+		}
+	}
+
+	var succeeded []string
+	var pending []string
+	for _, eid := range call.EntityIDs {
+		if canSkipByState(eid) {
+			succeeded = append(succeeded, eid)
+		} else {
+			pending = append(pending, eid)
+		}
+	}
+
+	failed := make(map[string]string)
+	if len(pending) > 0 {
+		var (
+			mu sync.Mutex
+			wg sync.WaitGroup
+		)
+		for _, eid := range pending {
+			wg.Add(1)
+			go func(target string) {
+				defer wg.Done()
+				singleCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				defer cancel()
+				single := homebus.ServiceCall{
+					Domain:    call.Domain,
+					Service:   call.Service,
+					EntityIDs: []string{target},
+					Data:      call.Data,
+				}
+				err := r.bus.CallService(singleCtx, single)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					failed[target] = err.Error()
+				} else {
+					succeeded = append(succeeded, target)
+				}
+			}(eid)
+		}
+		wg.Wait()
+	}
+
+	if len(failed) == 0 {
+		result.Output = `{"ok":true}`
+		return result
+	}
+	slices.Sort(succeeded)
+	payload := map[string]any{
+		"ok":          false,
+		"succeeded":   succeeded,
+		"failed":      failed,
+		"batch_error": batchErr.Error(),
+	}
+	encoded, _ := json.Marshal(payload)
+	result.IsError = true
+	result.Output = string(encoded)
 	return result
 }
 

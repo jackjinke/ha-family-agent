@@ -60,7 +60,7 @@ Validate your overlay offline before deploying:
 
 Skip this step if you only use native Home Assistant Assist satellites over the HACS bridge.
 
-For `direct_ws` (`wss://<haos-ip>:8443/ws/node`) with mTLS and optional zero-eFuse RSA-3072 signed OTA:
+For `direct_ws` (`wss://<haos-ip>:8443/ws/node`) with ECDSA P-384 mTLS (hybrid-PQ / P-384+ KEX, no P-256) and optional zero-eFuse RSA-3072 signed OTA:
 
 ```sh
 ./scripts/gen-node-pki.sh \
@@ -90,7 +90,7 @@ Place `ca.crt`, `server.crt`, and `server.key` in `<private-config>/certs/` (mou
 2. In **Settings → Devices & services → Add integration**, select **HA Family Agent**:
    - Hub URL: `http://<addon-hostname>:8099` (from the Add-on Info page; no public port mapping needed).
    - Bearer token: the `api_token` set in the Add-on Configuration tab.
-3. **Optional runtime MCP servers & collector**: open **Configure** on the **HA Family Agent** integration entry to add/remove HTTP MCP servers (persisted in Hub SQLite and hot-reloaded without restarting the Add-on) or enable the opt-in wake audio collector.
+3. **Optional runtime MCP servers & collector**: open **Configure** on the **HA Family Agent** integration entry to add/remove HTTP MCP servers (persisted in Hub SQLite and hot-reloaded without restarting the Add-on) or enable the opt-in wake audio collector (Local, WebDAV, or SMB3 via `smbprotocol` declared in `manifest.json`).
 4. In **Settings → Voice assistants**, create or edit an Assist pipeline:
    - Conversation agent, STT, and TTS: **HA Family Agent**.
    - Disable **Prefer handling commands locally** (`prefer_local_intents: false`).

@@ -309,7 +309,7 @@ def test_manifest_matches_ha_integration_contract():
         "issue_tracker": "https://github.com/jackjinke/ha-family-agent/issues",
         "codeowners": ["@jackjinke"],
         "iot_class": "local_push",
-        "requirements": [],
+        "requirements": ["smbprotocol>=1.15.0"],
         "dependencies": ["conversation", "stt", "tts"],
     }
     assert manifest["config_flow"] is True
