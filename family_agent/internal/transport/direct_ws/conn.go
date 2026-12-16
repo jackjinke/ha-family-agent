@@ -25,6 +25,7 @@ type inboundMessage struct {
 	ReqID             uint32   `json:"req_id"`
 	WakeWord          string   `json:"wake_word"`
 	Confidence        string   `json:"confidence"`
+	PCM16             string   `json:"pcm16_b64"`
 	SpeechRMSdB       *float64 `json:"speech_rms_db"`
 	RMSdBFS           *float64 `json:"rms_dbfs"`
 	NoiseFloordB      *float64 `json:"noise_floor_db"`
@@ -64,6 +65,8 @@ type nodeConn struct {
 	awaitingAudio bool
 	audioOverflow bool
 	audioBuf      []byte
+	capture       *interaction // protected by mu until transferred to the collector
+	speaker       speakerCheck
 
 	pendingAckTurnID    string
 	pendingAckLeaseID   string
@@ -212,6 +215,8 @@ func (c *nodeConn) readLoop(ctx context.Context) {
 			c.handleHello(msg)
 		case "wake_claim":
 			c.handleWakeClaim(ctx, msg)
+		case "wake_probe":
+			c.handleWakeProbe(ctx, msg)
 		case "follow_up_start":
 			c.handleFollowUpStart(ctx, msg)
 		case "audio_end":
@@ -412,6 +417,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		c.activeConvID = ""
 		c.activeFollow = false
 		c.awaitingAudio = true
+		c.capture = c.server.deps.Collector.begin(c.profile, turnID, "")
 		c.audioOverflow = false
 		c.audioBuf = c.audioBuf[:0]
 		c.priorFollowUpTurnID = ""
@@ -501,6 +507,8 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 	// Keep the completed source turn_id accepted for Key1 turn_cancel until audio_end arrives,
 	// because the satellite still holds that turn_id until it processes follow_up_ack.
 	c.priorFollowUpTurnID = c.armedTurnID
+	c.capture = c.server.deps.Collector.begin(c.profile, turnID, c.armedTurnID)
+	vadMS := cmp.Or(c.speaker.vadMS, c.profile.DefaultVADSilenceMS, 1100)
 	c.armedTurnID = ""
 	c.armedConvID = ""
 	c.armedLeaseID = ""
@@ -517,7 +525,7 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 		"lease_id":            leaseID,
 		"generation":          gen,
 		"ttl_ms":              ttl.Milliseconds(),
-		"vad_silence_ms":      cmp.Or(c.profile.DefaultVADSilenceMS, 1100),
+		"vad_silence_ms":      vadMS,
 	})
 }
 
@@ -553,14 +561,23 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 	convID := c.activeConvID
 	isFollowUp := c.activeFollow
 	overflow := c.audioOverflow
-	pcm := make([]byte, len(c.audioBuf))
-	copy(pcm, c.audioBuf)
-	c.audioBuf = c.audioBuf[:0]
+	// Transfer ownership: a later command must not overwrite the ASR or collector buffer.
+	pcm := c.audioBuf
+	c.audioBuf = nil
+	if t := c.capture; t != nil {
+		t.Timings["capture_ms"] = max(0, time.Since(t.Started).Milliseconds())
+		t.WakeOnly = msg.WakeOnly && !isFollowUp
+		if t.WakeOnly {
+			t.Skipped = "wake_only"
+		}
+	}
 	c.awaitingAudio = false
 	c.audioOverflow = false
 	c.priorFollowUpTurnID = ""
 
 	if overflow {
+		c.takeCaptureLocked().finish(brain.PlaybackUnobserved, "audio_too_large")
+		c.speaker.reset()
 		c.activeTurnID = ""
 		c.activeLeaseID = ""
 		c.activeGen = 0
@@ -680,6 +697,10 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	convID := c.pendingAckConvID
 	wakeOnly := c.pendingAckWakeOnly
 	wantKeep := c.pendingContinue && convID != "" && status == brain.PlaybackConfirmedCompleted
+	capture := c.takeCaptureLocked()
+	if !wantKeep {
+		c.speaker.reset()
+	}
 
 	// Consume the pending ACK strictly once.
 	c.pendingAckTurnID = ""
@@ -727,6 +748,7 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	}
 	c.mu.Unlock()
 
+	capture.finish(status, "")
 	if !wakeOnly {
 		c.server.deps.Brain.AcknowledgePlayback(turnID, brain.PlaybackOutcome{Status: status})
 	}
@@ -819,6 +841,8 @@ func (c *nodeConn) startLeaseExpiryWatchLocked(turnID, leaseID string, gen uint6
 				if c.pendingAckTurnID == turnID && c.pendingAckLeaseID == leaseID {
 					expiredTurn = c.pendingAckTurnID
 					wakeOnly = c.pendingAckWakeOnly
+					c.takeCaptureLocked().finish(brain.PlaybackCancelled, "lease_expired")
+					c.speaker.reset()
 					c.pendingAckTurnID = ""
 					c.pendingAckLeaseID = ""
 					c.pendingAckGen = 0
@@ -870,6 +894,11 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 		unackedTurnID = c.activeTurnID
 	}
 	leaseID := cmp.Or(c.activeLeaseID, c.pendingAckLeaseID, c.armedLeaseID)
+	// A cancelled listening window never submitted a command. Discard it.
+	if capture := c.takeCaptureLocked(); !c.awaitingAudio {
+		capture.finish(brain.PlaybackCancelled, "cancelled")
+	}
+	c.speaker.reset()
 	c.claimCancel = nil
 	c.turnCancel = nil
 	c.stopHeartbeatLocked()

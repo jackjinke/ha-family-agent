@@ -294,20 +294,16 @@ func (s *SQLiteStore) readSession(ctx context.Context, tx *sql.Tx, node domain.N
 
 	// Same-node immediate continuation: carry normal-sensitivity turns from the most recent
 	// conversation on this exact satellite within sameNodeWindow, strictly fenced by speaker owner.
-	if s.sameNodeWindow > 0 && node.NodeID != "" {
+	if identified && s.sameNodeWindow > 0 && node.NodeID != "" {
 		cutoff := time.Now().UTC().Add(-s.sameNodeWindow)
-		sameOwner := "member_id IS NULL"
 		queryArgs := []any{
 			sql.Named("node", node.NodeID),
+			sql.Named("member", speaker.MemberID),
 			sql.Named("current", conversationID),
 			sql.Named("cutoff_second", cutoff.Format("2006-01-02T15:04:05")),
 			sql.Named("cutoff", strings.TrimSuffix(store.FormatTime(cutoff), "Z")),
 		}
-		if identified {
-			sameOwner = "(member_id IS NULL OR member_id = @member)"
-			queryArgs = append(queryArgs, sql.Named("member", speaker.MemberID))
-		}
-		eligibleSameNode := `node_id = @node AND sensitivity = 'normal' AND ` + sameOwner + `
+		eligibleSameNode := `node_id = @node AND sensitivity = 'normal' AND member_id = @member
 			AND created_at >= @cutoff_second AND rtrim(created_at, 'Z') >= @cutoff`
 		sameTurns, sameErr := sessionTurns(ctx, tx, s.budgets.Session, `WITH latest AS (
 			SELECT hub_conversation_id FROM session_turns WHERE `+eligibleSameNode+`

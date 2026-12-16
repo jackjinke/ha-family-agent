@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/brain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
@@ -90,6 +91,10 @@ func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc
 	c.pendingAckConvID = convID
 	c.pendingContinue = true
 	c.pendingAckWakeOnly = true
+	if t := c.capture; t != nil {
+		t.Reply, t.ConversationID = text, convID
+		t.delivered = time.Now()
+	}
 	c.armedTurnID = ""
 	c.armedConvID = ""
 	c.armedLeaseID = ""
@@ -156,22 +161,54 @@ func (c *nodeConn) runTurn(
 		c.failActiveTurn(turnID, gen, leaseID, "invalid_audio_format", "direct_ws expects raw 16 kHz mono PCM16 frames", false)
 		return
 	}
+	c.mu.Lock()
+	if !c.isCurrentTurnLocked(turnID, gen) {
+		c.mu.Unlock()
+		return
+	}
+	check := c.speaker
+	c.speaker = speakerCheck{}
+	if t := c.capture; t != nil {
+		// Match the HA collector's 2 MiB WAV limit, without truncating ASR input.
+		if len(pcm) > (2<<20)-44 {
+			t.Skipped = "size_limit"
+		} else {
+			t.pcm, t.PCMBytes = pcm, len(pcm)
+		}
+	}
+	c.mu.Unlock()
+	sttStart := time.Now()
+	identification := c.identify(ctx, turnID, pcm, check)
 	text, err := c.server.deps.Speech.Transcribe(ctx, pcm, language)
+	transcript := strings.TrimSpace(text)
+	c.mu.Lock()
+	if t := c.capture; t != nil && t.TurnID == turnID {
+		t.Timings["stt_ms"] = time.Since(sttStart).Milliseconds()
+		if err == nil {
+			t.Transcript = transcript
+		}
+	}
+	c.mu.Unlock()
 	if err != nil {
 		c.failActiveTurn(turnID, gen, leaseID, "stt_failed", err.Error(), false)
 		return
 	}
-	transcript := strings.TrimSpace(text)
 	if transcript == "" {
 		c.failActiveTurn(turnID, gen, leaseID, "empty_transcript", "speech recognition returned empty text", false)
 		return
 	}
 
-	speaker := c.server.deps.Identity.Resolve(ctx, identity.IdentityInput{
-		Node:       c.profile,
-		AudioPCM16: pcm,
-		TurnID:     turnID,
-	})
+	var speaker domain.SpeakerContext
+	select {
+	case speaker = <-identification:
+	case <-ctx.Done():
+		c.cancelActiveTurnIfOwned(turnID, gen)
+		return
+	}
+	if ctx.Err() != nil || !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
+		c.cancelActiveTurnIfOwned(turnID, gen)
+		return
+	}
 	if speaker.Kind == domain.IdentityIdentified && speaker.MemberID != "" {
 		c.server.deps.Nodes.RecordMemberPresence(speaker.MemberID, c.profile.NodeID, c.server.deps.Clock())
 	}
@@ -363,6 +400,15 @@ func (c *nodeConn) runTurn(
 			if ev.Audit != nil && ev.Audit.HubConversationID != "" {
 				finalConvID = ev.Audit.HubConversationID
 			}
+			c.mu.Lock()
+			if t := c.capture; t != nil && t.TurnID == turnID && ev.Audit != nil {
+				t.ConversationID, t.RoomID = finalConvID, ev.Audit.RoomID
+				t.Speaker, t.Reply = ev.Audit.SpeakerKind, responseText.String()
+				t.Generation = ev.Audit.GenerationStatus
+				t.Timings["generation_ms"] = ev.Audit.TotalMS
+				t.Timings["ttfa_ms"] = ev.Audit.TTFAMS
+			}
+			c.mu.Unlock()
 		case brain.EventError:
 			brainErr = "turn execution failed"
 			if ev.Err != nil {
@@ -404,7 +450,15 @@ func (c *nodeConn) runTurn(
 	c.pendingAckGen = gen
 	c.pendingAckConvID = finalConvID
 	c.pendingContinue = wantContinue && finalConvID != ""
+	if c.pendingContinue {
+		c.speaker.prior = &identity.VoicePrincipal{Kind: speaker.Kind, MemberID: speaker.MemberID}
+		c.speaker.vadMS = speaker.Policy.VADSilenceMS
+	}
 	c.pendingAckWakeOnly = false
+	if t := c.capture; t != nil {
+		t.delivered = time.Now()
+		t.Timings["processing_ms"] = time.Since(sttStart).Milliseconds()
+	}
 	// Follow-up is NEVER armed until playback_ack confirms confirmed_completed.
 	c.armedTurnID = ""
 	c.armedConvID = ""
@@ -495,6 +549,8 @@ func (c *nodeConn) cancelActiveTurnIfOwned(turnID string, gen uint64) {
 	c.mu.Lock()
 	current := c.isCurrentTurnLocked(turnID, gen)
 	if current {
+		c.takeCaptureLocked().finish(brain.PlaybackCancelled, "cancelled")
+		c.speaker.reset()
 		c.stopHeartbeatLocked()
 		c.activeTurnID = ""
 		c.turnCancel = nil
@@ -510,6 +566,12 @@ func (c *nodeConn) failActiveTurn(turnID string, gen uint64, leaseID, code, mess
 	c.mu.Lock()
 	current := c.isCurrentTurnLocked(turnID, gen)
 	if current {
+		status := brain.PlaybackUnobserved
+		if ackBrain {
+			status = brain.PlaybackFailed
+		}
+		c.takeCaptureLocked().finish(status, code)
+		c.speaker.reset()
 		c.stopHeartbeatLocked()
 		c.activeTurnID = ""
 		c.activeLeaseID = ""
@@ -536,6 +598,8 @@ func (c *nodeConn) failPendingAckOnWriteError(turnID, leaseID string) {
 	c.mu.Lock()
 	matched := c.pendingAckTurnID == turnID
 	if matched {
+		c.takeCaptureLocked().finish(brain.PlaybackFailed, "delivery_failed")
+		c.speaker.reset()
 		c.pendingAckTurnID = ""
 		c.pendingAckLeaseID = ""
 		c.pendingAckGen = 0

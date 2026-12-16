@@ -141,6 +141,14 @@
 
     .member-editor { margin-top: 1.25rem; }
     .member-editor h3 { margin-bottom: .35rem; }
+    .member-editor .hint { max-width: 72ch; }
+    .voice-fields { display: grid; gap: .8rem; margin-block: .9rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+    .voice-fields .field, .member-fields .field { min-width: 0; }
+    .voice-fields input, .voice-fields select, #vp-audio { width: 100%; }
+    #vp-audio { max-width: 30rem; display: block; margin-bottom: .8rem; }
+    #vp-table { min-width: 42rem; }
+    #vp-table .record-id { overflow-wrap: anywhere; }
+    .remove-action { display: flex; flex-wrap: wrap; gap: .5rem; }
     .member-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .8rem; margin-top: .9rem; }
     .memory-filters, .form-actions { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem .9rem; }
     .memory-filters { margin-bottom: .85rem; }
@@ -220,6 +228,12 @@
             <option value="">Use role default</option><option value="normal">Normal</option><option value="clear_slow">Clear and slow</option>
           </select></label>
         </div>
+        <div class="voice-fields">
+          <label class="field">Personal phone service<input name="fallback_notify_service" placeholder="notify.mobile_app_adult_1" autocapitalize="none" spellcheck="false"></label>
+          <label class="field">Presence entity<input name="room_presence_entity" placeholder="person.adult_1" autocapitalize="none" spellcheck="false"></label>
+          <label class="field">End-of-speech pause (ms)<input type="number" min="0" name="vad_silence_ms" placeholder="Use role default"></label>
+        </div>
+        <p class="hint">Optional. Use a different phone service and presence entity for each member. Leave the phone blank if this member has no personal device.</p>
         <div class="form-actions">
           <button class="primary" id="member-save" type="submit" disabled>Save member</button>
           <button id="member-cancel" type="button" hidden>Cancel edit</button>
@@ -250,6 +264,7 @@
         </div>
         <div class="subsection">
           <h3 id="schedules-title">Active schedules</h3>
+          <p class="report">Personal phone reminders are hidden here. Ask for your reminders from your verified profile.</p>
           <div class="table-scroll" role="region" aria-labelledby="schedules-title" tabindex="0">
             <table id="schedules-table" aria-labelledby="schedules-title">
               <thead><tr><th scope="col">Schedule</th><th scope="col">Trigger</th><th scope="col">Target</th><th scope="col">Next run</th></tr></thead>
@@ -261,13 +276,30 @@
     </section>
 
     <section class="panel" aria-labelledby="vp-title">
-      <header class="panel-header"><h2 id="vp-title">Enrolled Member Voiceprints</h2></header>
+      <header class="panel-header">
+        <h2 id="vp-title">Member voiceprints</h2>
+        <p>Only enroll a recording with permission. Each sample can grant access to personal memory and reminders.</p>
+      </header>
       <div class="table-scroll" role="region" aria-labelledby="vp-title" tabindex="0">
         <table id="vp-table" aria-labelledby="vp-title">
-          <thead><tr><th scope="col">ID</th><th scope="col">Member</th><th scope="col">Model</th><th scope="col">Dim</th><th scope="col">Source</th><th scope="col">Created</th></tr></thead>
-          <tbody id="vp-rows"><tr><td class="empty" colspan="6">Loading voiceprints…</td></tr></tbody>
+          <thead><tr><th scope="col">Member</th><th scope="col">Model</th><th scope="col">Source</th><th scope="col">Created</th><th scope="col">Action</th></tr></thead>
+          <tbody id="vp-rows"><tr><td class="empty" colspan="5">Loading voiceprints…</td></tr></tbody>
         </table>
       </div>
+      <form class="member-editor" id="vp-form" aria-labelledby="vp-add-title">
+        <h3 id="vp-add-title">Enroll a voice sample</h3>
+        <p class="hint">Preview a single speaker’s WAV here. Enroll wake phrases and commands separately. Only enrollment sends audio to the hub, which stores the voiceprint, not this file.</p>
+        <div class="voice-fields">
+          <label class="field">Member<select id="vp-member" required><option value="">Select a member</option></select></label>
+          <label class="field">Recording<input id="vp-file" type="file" accept=".wav,audio/wav" required></label>
+        </div>
+        <audio controls id="vp-audio" hidden aria-label="Preview selected recording"></audio>
+        <label class="check-field"><input type="checkbox" id="vp-checked" required>I have permission and confirm this is the selected member’s voice.</label>
+        <div class="form-actions">
+          <button class="primary" id="vp-save" type="submit">Enroll sample</button>
+          <p class="report" role="status" id="vp-result"></p>
+        </div>
+      </form>
     </section>
 
     <section class="panel" aria-labelledby="audit-title">
@@ -434,6 +466,9 @@
       memberFields.role.value = member.Role;
       memberFields.ha_user_id.value = member.HAUserID;
       memberFields.speech_pace.value = member.SpeechPace;
+      memberFields.room_presence_entity.value = member.RoomPresenceEntity;
+      memberFields.fallback_notify_service.value = member.FallbackNotifyService;
+      memberFields.vad_silence_ms.value = member.VADSilenceMS || '';
       byID('member-form-title').textContent = 'Edit member';
       memberCancel.hidden = false;
       report('member-result', '');
@@ -462,6 +497,11 @@
         const members = await readJSON('./api/v1/members');
         membersByID.clear();
         for (const member of members) membersByID.set(member.MemberID, member);
+        vpMember.replaceChildren(new Option('Select a member', ''));
+        for (const member of members) {
+          if (member.Active) vpMember.add(new Option(`${member.DisplayName} (${member.MemberID})`, member.MemberID));
+        }
+        vpChecked.checked = false;
         renderRows('member-rows', members.filter(member => member.Active), 6, 'No active members.', member => [
           recordID(member.MemberID), member.DisplayName, label(member.Role), recordID(member.HAUserID),
           paceLabels[member.SpeechPace] ?? 'Role default', editButton(member)
@@ -507,9 +547,9 @@
             ha_user_id: memberFields.ha_user_id.value.trim(),
             speech_pace: memberFields.speech_pace.value,
             active: true,
-            room_presence_entity: existing?.RoomPresenceEntity ?? '',
-            fallback_notify_service: existing?.FallbackNotifyService ?? '',
-            vad_silence_ms: existing?.VADSilenceMS ?? 0
+            room_presence_entity: memberFields.room_presence_entity.value.trim(),
+            fallback_notify_service: memberFields.fallback_notify_service.value.trim(),
+            vad_silence_ms: Number(memberFields.vad_silence_ms.value)
           })
         });
       } catch (error) {
@@ -614,15 +654,85 @@
       }
     }
 
+    const vpMember = byID('vp-member');
+    const vpFile = byID('vp-file');
+    const vpChecked = byID('vp-checked');
+    const preview = byID('vp-audio');
+    function previewRecording() {
+      vpChecked.checked = false;
+      if (preview.src) URL.revokeObjectURL(preview.src);
+      const file = vpFile.files[0];
+      preview.hidden = !file;
+      if (file) preview.src = URL.createObjectURL(file);
+      else preview.removeAttribute('src');
+      preview.load();
+    }
+    vpMember.addEventListener('change', () => { vpChecked.checked = false; });
+    vpFile.addEventListener('change', previewRecording);
+    byID('vp-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const member = vpMember.value;
+      const file = vpFile.files[0];
+      if (file.size > 10 * 1024 * 1024 || !file.size) {
+        report('vp-result', 'Choose a non-empty WAV up to 10 MiB.', true);
+        return;
+      }
+      for (const field of form.elements) field.disabled = true;
+      report('vp-result', 'Enrolling sample…');
+      try {
+        await request(`./api/v1/members/${encodeURIComponent(member)}/voiceprints`, {
+          method: 'POST', headers: {'Content-Type': 'audio/wav'}, body: file
+        });
+        form.reset();
+        previewRecording();
+        report('vp-result', `Voiceprint added for ${member}.`);
+        await loadVoiceprints();
+      } catch (error) {
+        report('vp-result', `Enrollment failed (${error.message}). Check the provider and try a clearer WAV.`, true);
+      } finally {
+        for (const field of form.elements) field.disabled = false;
+      }
+    });
+
+    function removeVoiceprint(vp) {
+      const actions = element('div', '', 'remove-action');
+      const remove = element('button', 'Remove');
+      remove.setAttribute('aria-label', `Remove voiceprint ${vp.id} for ${vp.member_id}`);
+      const cancel = element('button', 'Cancel');
+      const confirm = element('button', 'Confirm removal');
+      actions.append(remove);
+      remove.addEventListener('click', () => {
+        actions.replaceChildren(confirm, cancel);
+        cancel.focus();
+      });
+      cancel.addEventListener('click', () => {
+        actions.replaceChildren(remove);
+        remove.focus();
+      });
+      confirm.addEventListener('click', async () => {
+        confirm.disabled = cancel.disabled = true;
+        try {
+          await request(`./api/v1/voiceprints/${vp.id}`, {method: 'DELETE'});
+          report('vp-result', `Removed voiceprint ${vp.id} for ${vp.member_id}.`);
+          await loadVoiceprints();
+        } catch (error) {
+          report('vp-result', `Removal failed (${error.message}). Refresh and try again.`, true);
+          confirm.disabled = cancel.disabled = false;
+        }
+      });
+      return actions;
+    }
+
     async function loadVoiceprints() {
       try {
         const vps = await readJSON('./api/v1/voiceprints');
-        renderRows('vp-rows', vps, 6, 'No enrolled voiceprints.', vp => [
-          metric(vp.id), recordID(vp.member_id), recordID(vp.model_version),
-          metric(vp.dim), vp.source_artifact || '—', dateCell(vp.created_at)
+        renderRows('vp-rows', vps, 5, 'No enrolled voiceprints.', vp => [
+          recordID(vp.member_id), recordID(vp.model_version),
+          vp.source_artifact || '—', dateCell(vp.created_at), removeVoiceprint(vp)
         ]);
       } catch (error) {
-        notice('vp-rows', 6, `Could not load voiceprints (${error.message}).`, true);
+        notice('vp-rows', 5, `Could not load voiceprints (${error.message}).`, true);
       }
     }
 

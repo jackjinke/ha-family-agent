@@ -395,10 +395,13 @@ func (b *SupervisorBus) SubscribeEvents(ctx context.Context) (<-chan Event, erro
 			if entityID == "" {
 				continue
 			}
+			newState, _ := data["new_state"].(map[string]any)
+			changedAt, _ := newState["last_changed"].(string)
+			changed, _ := time.Parse(time.RFC3339Nano, changedAt)
 			event := Event{
 				EventType: message.Event.Type, EntityID: entityID,
-				OldState: stateValue(data["old_state"]), NewState: stateValue(data["new_state"]),
-				Data: data, ReceivedAt: time.Now().UTC(),
+				OldState: stateValue(data["old_state"]), NewState: stateValue(newState),
+				Data: data, ReceivedAt: time.Now().UTC(), StateChangedAt: changed,
 			}
 			select {
 			case events <- event:

@@ -70,10 +70,7 @@ func Open(path string) (_ *DB, err error) {
 	}
 
 	db := &DB{sql: sqlDB}
-	if err := db.WithTx(context.Background(), func(tx *sql.Tx) error {
-		_, err := tx.Exec(schemaSQL)
-		return err
-	}); err != nil {
+	if err := db.WithTx(context.Background(), initializeSchema); err != nil {
 		return nil, fmt.Errorf("initialize SQLite schema: %w", err)
 	}
 	return db, nil

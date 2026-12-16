@@ -17,6 +17,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/identity"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
@@ -107,6 +108,7 @@ type uiSlotKey struct {
 }
 
 type followUpSlot struct {
+	PersonalReminder  bool
 	SourceTurnID      string
 	HubConversationID string
 	PrincipalKind     domain.IdentityKind
@@ -232,8 +234,10 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 	if in.TransportMode == "" {
 		in.TransportMode = transportHABridge
 	}
+	var continueReminder bool
 	if slot, ok := e.takeFollowUp(in); ok {
 		in.HubConversationID, in.TurnIndex = slot.HubConversationID, slot.TurnIndex+1
+		continueReminder = slot.PersonalReminder
 	} else {
 		in.HubConversationID, in.TurnIndex = domain.NewID("conv"), 0
 	}
@@ -244,7 +248,8 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 		memberID = in.Speaker.MemberID
 	}
 	run := turnRun{
-		engine: e, in: in, events: make(chan TurnEvent, 16), now: clock,
+		continueReminder: continueReminder,
+		engine:           e, in: in, events: make(chan TurnEvent, 16), now: clock,
 		placeholderGrace: grace, thinkingGrace: thinkingGrace, followUpTTL: ttl,
 		audit: TurnAudit{
 			TurnID: in.TurnID, HubConversationID: in.HubConversationID, HAConversationID: in.HAConversationID,
@@ -260,7 +265,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 	})
 	cancel()
 	if err != nil {
-		e.finishFollowUp(in, false, time.Time{})
+		e.finishFollowUp(&run, false, time.Time{})
 		run.audit.GenerationStatus = generationStatus(ctx, err)
 		run.audit.TotalMS = run.elapsedMS(clock())
 		run.endEvents(ctx, err)
@@ -305,7 +310,10 @@ func (e *TurnEngine) takeFollowUp(in TurnInput) (followUpSlot, bool) {
 	return followUpSlot{}, false
 }
 
-func (e *TurnEngine) finishFollowUp(in TurnInput, wantContinue bool, expiresAt time.Time) bool {
+func (e *TurnEngine) finishFollowUp(run *turnRun, wantContinue bool, expiresAt time.Time) bool {
+	in := run.in
+	personal := wantContinue && !run.usedTools && in.Speaker.Kind == domain.IdentityIdentified &&
+		tools.IsPersonalReminderRequest(in.Transcript)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if in.TransportMode == transportDirectWS {
@@ -320,7 +328,8 @@ func (e *TurnEngine) finishFollowUp(in TurnInput, wantContinue bool, expiresAt t
 		return false
 	}
 	slot := followUpSlot{
-		SourceTurnID: in.TurnID, HubConversationID: in.HubConversationID, TurnIndex: in.TurnIndex,
+		PersonalReminder: personal,
+		SourceTurnID:     in.TurnID, HubConversationID: in.HubConversationID, TurnIndex: in.TurnIndex,
 		PrincipalKind: in.Speaker.Kind, PrincipalMemberID: in.Speaker.MemberID, ExpiresAt: expiresAt,
 	}
 	if in.TransportMode == transportDirectWS {
@@ -374,6 +383,8 @@ func (e *TurnEngine) AcknowledgePlayback(turnID string, outcome PlaybackOutcome)
 }
 
 type turnRun struct {
+	continueReminder       bool
+	usedTools              bool
 	engine                 *TurnEngine
 	in                     TurnInput
 	events                 chan TurnEvent
@@ -394,7 +405,18 @@ func (r *turnRun) run(ctx context.Context) {
 	defer close(r.events)
 	err := ctx.Err()
 	if err == nil {
-		err = r.generate(ctx)
+		if r.in.Speaker.Source == identity.VoiceConflict {
+			// Do not let a new voice complete another person's action, even
+			// if the fragment would be executable on its own.
+			text := "I couldn't verify the same speaker. Please wake me again and repeat the full request."
+			if strings.HasPrefix(strings.ToLower(r.engine.household.Language), "zh") {
+				text = "没能确认是同一位说话人，请重新唤醒我，完整说一遍。"
+			}
+			r.assistant.WriteString(text)
+			err = r.emitAudio(ctx, TurnEvent{Kind: EventTextClause, Text: text})
+		} else {
+			err = r.generate(ctx)
+		}
 	}
 	if err == nil {
 		err = ctx.Err()
@@ -406,7 +428,7 @@ func (r *turnRun) run(ctx context.Context) {
 	}
 	in, e := r.in, r.engine
 	assistant := strings.TrimSpace(r.assistant.String())
-	if err == nil {
+	if err == nil && in.Speaker.Source != identity.VoiceConflict {
 		err = e.mem.AppendSessionTurn(ctx, memory.SessionTurn{
 			HubConversationID: in.HubConversationID, HAConversationID: in.HAConversationID, TurnIndex: in.TurnIndex,
 			RoomID: in.Node.RoomID, NodeID: in.Node.NodeID, SpeakerKind: in.Speaker.Kind, MemberID: r.audit.MemberID,
@@ -445,7 +467,7 @@ func (r *turnRun) run(ctx context.Context) {
 	// Arm before publishing: the receiver may start a new turn as soon as
 	// it sees the continuation event.
 	wantContinue := succeeded && ctx.Err() == nil && r.canFollowUp() && wantsFollowUp(assistant)
-	wantContinue = e.finishFollowUp(in, wantContinue, finishedAt.Add(r.followUpTTL))
+	wantContinue = e.finishFollowUp(r, wantContinue, finishedAt.Add(r.followUpTTL))
 	if succeeded && r.emit(ctx, TurnEvent{Kind: EventContinueConversation, Continue: wantContinue}) != nil && wantContinue {
 		e.disarmFollowUp(in)
 	}
@@ -825,7 +847,8 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 		}
 	}
 
-	toolCtx := ctx
+	r.usedTools = true
+	toolCtx := tools.WithScheduleRequest(ctx, r.in.Transcript, r.continueReminder)
 	if r.touchedPrivate {
 		toolCtx = tools.WithPrivateTurnFloor(toolCtx)
 	}

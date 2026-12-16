@@ -23,9 +23,10 @@ import (
 type ScheduleKind string
 
 const (
-	ScheduleOneShot ScheduleKind = "one_shot"
-	ScheduleCron    ScheduleKind = "cron"
-	ScheduleHAEvent ScheduleKind = "ha_event"
+	ScheduleOneShot      ScheduleKind = "one_shot"
+	ScheduleCron         ScheduleKind = "cron"
+	ScheduleHAEvent      ScheduleKind = "ha_event"
+	ScheduleMemberReturn ScheduleKind = "member_return"
 )
 
 type EventRule struct {
@@ -65,12 +66,34 @@ type CancelFilter struct {
 	ID            int64
 	TitleContains string
 	CreatedBy     string
+	Visibility    ScheduleVisibility
 }
 
 type ListFilter struct {
 	Status          string
 	CreatedBy       string
 	IncludeInactive bool
+	Visibility      ScheduleVisibility
+}
+
+// ScheduleVisibility applies room and privacy constraints in addition to ownership.
+type ScheduleVisibility struct {
+	LocalOnly      bool
+	LocalNodeID    string
+	LocalRoomID    string
+	ExcludePrivate bool
+}
+
+func (v ScheduleVisibility) restrict(query string, args []any) (string, []any) {
+	if v.LocalOnly {
+		query += ` AND ((target_scope = 'node' AND target_id = NULLIF(?, ''))
+			OR (target_scope = 'room' AND target_id = NULLIF(?, '')))`
+		return query, append(args, v.LocalNodeID, v.LocalRoomID)
+	}
+	if v.ExcludePrivate {
+		query += ` AND target_scope NOT IN ('member_phone', 'member_presence')`
+	}
+	return query, args
 }
 
 type Engine interface {
@@ -151,7 +174,14 @@ func (e *SQLiteEngine) clockNow() time.Time {
 
 func (e *SQLiteEngine) Create(ctx context.Context, spec ScheduleSpec) (int64, error) {
 	switch spec.Target.Scope {
-	case "node", "room", "household", "member_presence":
+	case "node", "room", "household":
+	case MemberPhoneScope:
+		if spec.CreatedBy == "" || spec.Target.TargetID == "" || spec.Kind == ScheduleHAEvent {
+			return 0, fmt.Errorf("a phone reminder requires a member author, recipient and a supported trigger")
+		}
+		if _, err := e.memberPhone(ctx, spec.Target.TargetID); err != nil {
+			return 0, err
+		}
 	default:
 		return 0, fmt.Errorf("invalid schedule target scope %q", spec.Target.Scope)
 	}
@@ -187,13 +217,24 @@ func (e *SQLiteEngine) Create(ctx context.Context, spec ScheduleSpec) (int64, er
 		if spec.EventRule == nil || !entityIDPattern.MatchString(spec.EventRule.EntityID) || strings.TrimSpace(spec.EventRule.ToState) == "" {
 			return 0, fmt.Errorf("HA event schedule requires an entity ID and destination state")
 		}
+	case ScheduleMemberReturn:
+		if spec.EventRule != nil || spec.Target.Scope != MemberPhoneScope || spec.Target.TargetID != spec.CreatedBy {
+			return 0, fmt.Errorf("return-home reminder must target the member author and use the configured presence entity")
+		}
+		entity, err := e.memberReturnEntity(ctx, spec.CreatedBy)
+		if err != nil {
+			return 0, err
+		}
+		spec.EventRule = &EventRule{EntityID: entity, ToState: "home"}
+	default:
+		return 0, fmt.Errorf("invalid schedule kind %q", spec.Kind)
+	}
+	if spec.EventRule != nil {
 		encoded, err := json.Marshal(spec.EventRule)
 		if err != nil {
 			return 0, fmt.Errorf("encode HA event rule: %w", err)
 		}
 		eventRule = string(encoded)
-	default:
-		return 0, fmt.Errorf("invalid schedule kind %q", spec.Kind)
 	}
 
 	var id int64
@@ -226,6 +267,7 @@ func (e *SQLiteEngine) Cancel(ctx context.Context, filter CancelFilter) (int, er
 		args = append(args, filter.CreatedBy)
 	}
 
+	query, args = filter.Visibility.restrict(query, args)
 	e.workMu.Lock()
 	defer e.workMu.Unlock()
 	result, err := e.db.SQL().ExecContext(ctx, query, args...)
@@ -249,6 +291,7 @@ func (e *SQLiteEngine) List(ctx context.Context, filter ListFilter) ([]ScheduleR
 		query += ` AND created_by = ?`
 		args = append(args, filter.CreatedBy)
 	}
+	query, args = filter.Visibility.restrict(query, args)
 	return e.querySchedules(ctx, query+` ORDER BY next_run_at ASC, id ASC`, args...)
 }
 
@@ -347,7 +390,8 @@ func (e *SQLiteEngine) Tick(ctx context.Context) error {
 
 func (e *SQLiteEngine) fire(ctx context.Context, rec ScheduleRecord, now time.Time) error {
 	message := rec.Message
-	if rec.Kind == ScheduleOneShot {
+	private := isPrivateTarget(rec.Target.Scope)
+	if rec.Kind == ScheduleOneShot && !private {
 		switch late := now.Sub(*rec.NextRunAt); {
 		case late > missedTimerCutoff:
 			return e.updateSchedule(ctx, rec.ID, "missed", nil, nil)
@@ -358,13 +402,17 @@ func (e *SQLiteEngine) fire(ctx context.Context, rec ScheduleRecord, now time.Ti
 
 	deferredUntil, err := e.deliver(ctx, rec, message, now)
 	if err != nil {
+		if private && ctx.Err() == nil {
+			retryAt := now.Add(deferredRouteRetry)
+			err = errors.Join(err, e.updateSchedule(ctx, rec.ID, "active", &retryAt, nil))
+		}
 		return err
 	}
 	if !deferredUntil.IsZero() {
 		return e.updateSchedule(ctx, rec.ID, "active", &deferredUntil, nil)
 	}
 	switch rec.Kind {
-	case ScheduleOneShot:
+	case ScheduleOneShot, ScheduleMemberReturn:
 		return e.updateSchedule(ctx, rec.ID, "fired", nil, &now)
 	case ScheduleCron:
 		cron, err := ParseCron(rec.CronExpr)
@@ -384,9 +432,26 @@ func (e *SQLiteEngine) fire(ctx context.Context, rec ScheduleRecord, now time.Ti
 }
 
 func (e *SQLiteEngine) deliver(ctx context.Context, rec ScheduleRecord, message string, now time.Time) (time.Time, error) {
+	if rec.Target.Scope == MemberPhoneScope {
+		return time.Time{}, e.deliverMemberPhone(ctx, rec, message)
+	}
+	// Legacy member-presence reminders retain their route if it was scoped
+	// to the member author. Historical cross-member targets were not verified.
+	if rec.Target.Scope == "member_presence" && (rec.CreatedBy == "" || rec.Target.TargetID != rec.CreatedBy) {
+		return now.Add(deferredRouteRetry), nil
+	}
 	route, err := e.nodes.RouteAnnouncement(ctx, rec.Target)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if rec.Target.Scope == "member_presence" && route.FallbackNotify != "" {
+		bound, err := e.memberPhone(ctx, rec.CreatedBy)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if bound != route.FallbackNotify {
+			return now.Add(deferredRouteRetry), nil
+		}
 	}
 	urgent := rec.Target.Priority == "urgent"
 	if len(route.Nodes) == 0 {
@@ -459,7 +524,7 @@ func (e *SQLiteEngine) handleEvent(ctx context.Context, event homebus.Event) err
 	defer e.workMu.Unlock()
 
 	records, err := e.querySchedules(ctx, `SELECT `+scheduleColumns+` FROM schedules
-		WHERE status = 'active' AND kind = 'ha_event' AND next_run_at IS NULL
+		WHERE status = 'active' AND kind IN ('ha_event', 'member_return') AND next_run_at IS NULL
 		  AND json_extract(event_rule_json, '$.entity_id') = ?
 		  AND json_extract(event_rule_json, '$.to_state') = ?
 		  AND COALESCE(json_extract(event_rule_json, '$.from_state'), '') IN ('', ?)
@@ -469,9 +534,32 @@ func (e *SQLiteEngine) handleEvent(ctx context.Context, event homebus.Event) err
 	}
 	now := e.clockNow()
 	var failures error
+	var returnVerified, returnChecked bool
 	for _, rec := range records {
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
+		}
+		if rec.Kind == ScheduleMemberReturn {
+			if !event.StateChangedAt.After(rec.CreatedAt) {
+				continue
+			}
+			if !returnChecked {
+				returnVerified, err = e.verifyHomeTransition(ctx, event, now)
+				if err != nil {
+					failures = errors.Join(failures, fmt.Errorf("verify home transition: %w", err))
+				}
+				returnChecked = true
+			}
+			if !returnVerified {
+				continue
+			}
+			entity, err := e.memberReturnEntity(ctx, rec.CreatedBy)
+			if err != nil && !errors.Is(err, ErrMemberPresenceUnavailable) {
+				failures = errors.Join(failures, fmt.Errorf("verify member presence binding: %w", err))
+			}
+			if entity != event.EntityID {
+				continue
+			}
 		}
 		// Keep the matched occurrence pending across a quiet-hours or delivery retry.
 		err := e.updateSchedule(ctx, rec.ID, "active", &now, nil)

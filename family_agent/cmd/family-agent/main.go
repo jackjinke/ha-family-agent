@@ -162,19 +162,27 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if apiToken == "" {
 		slog.Error("Direct HACS bridge endpoints (/api/v1/turn/stream, /api/v1/stt, /api/v1/tts, /api/v1/wake/*) return 401 until api_token or FAMILY_AGENT_API_TOKEN is configured; the HA Ingress UI remains accessible via the trusted Supervisor peer")
 	}
+	workersCtx, stopWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		stopWorkers()
+		workers.Wait()
+	}()
+	collector := direct_ws.NewCollector(workersCtx, db, cfg.Nodes.Nodes)
 	bridge := habridge.NewServer(habridge.Deps{
-		DB:            db,
-		Nodes:         nodeMgr,
-		Identity:      idResolver,
-		Memory:        memStore,
-		Scheduler:     schedEngine,
-		Brain:         turnEngine,
-		Speech:        sp,
-		Bus:           bus,
-		MCP:           mcpMgr,
-		DeniedDomains: deniedDomains,
-		APIToken:      apiToken,
-		IngressUI:     web.NewHandler(),
+		DB:              db,
+		Nodes:           nodeMgr,
+		Identity:        idResolver,
+		Memory:          memStore,
+		Scheduler:       schedEngine,
+		Brain:           turnEngine,
+		Speech:          sp,
+		Bus:             bus,
+		MCP:             mcpMgr,
+		DeniedDomains:   deniedDomains,
+		APIToken:        apiToken,
+		IngressUI:       web.NewHandler(),
+		DirectCollector: collector,
 	})
 
 	var listenerConfig net.ListenConfig
@@ -182,12 +190,6 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", listenAddr, err)
 	}
-	workersCtx, stopWorkers := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() {
-		stopWorkers()
-		workers.Wait()
-	}()
 	workers.Go(func() {
 		checkPipelineSafety(workersCtx, bus, deniedDomains)
 	})

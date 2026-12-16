@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -83,6 +84,12 @@ func LoadFromFiles(hubPath, nodesPath, membersPath, policyPath string) (*Bundle,
 	bundle.Nodes, err = nodes.toConfig()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", nodesPath, err)
+	}
+
+	for _, n := range bundle.Nodes.Nodes {
+		if n.VerifyWakeSpeaker && (!bundle.Hub.Voiceprint.Enabled || !bundle.Hub.LANServer.Enabled || !bundle.Hub.LANServer.RequireMTLS) {
+			return nil, fmt.Errorf("node %q: verify_wake_speaker requires voiceprint and an mTLS LAN server", n.NodeID)
+		}
 	}
 
 	if err := decodeYAML(membersPath, &bundle.Members); err != nil {
@@ -177,10 +184,24 @@ func (c HubConfig) validate() error {
 	if _, err := time.LoadLocation(zone); err != nil {
 		return fmt.Errorf("household.timezone %q must be an IANA timezone: %w", zone, err)
 	}
-	if c.Voiceprint.Threshold < 0 || c.Voiceprint.Threshold > 1 {
+	if c.Voiceprint.Enabled {
+		switch c.Voiceprint.Adapter {
+		case "spectral":
+		case "onnx_cmd":
+			if !filepath.IsAbs(c.Voiceprint.Command) || strings.TrimSpace(c.Voiceprint.ModelVersion) == "" {
+				return errors.New("voiceprint.onnx_cmd requires an absolute command path and a model_version")
+			}
+		default:
+			return errors.New("voiceprint.adapter must be spectral or onnx_cmd")
+		}
+		if c.Voiceprint.Threshold == 0 {
+			return errors.New("enabled voiceprint requires a positive threshold")
+		}
+	}
+	if math.IsNaN(c.Voiceprint.Threshold) || c.Voiceprint.Threshold < 0 || c.Voiceprint.Threshold > 1 {
 		return fmt.Errorf("voiceprint.threshold must be between 0 and 1, got %v", c.Voiceprint.Threshold)
 	}
-	if c.Voiceprint.Margin < 0 || c.Voiceprint.Margin >= 1 {
+	if math.IsNaN(c.Voiceprint.Margin) || c.Voiceprint.Margin < 0 || c.Voiceprint.Margin >= 1 {
 		return fmt.Errorf("voiceprint.margin must be in [0, 1), got %v", c.Voiceprint.Margin)
 	}
 	if c.LANServer.Enabled && (strings.TrimSpace(c.LANServer.CertFile) == "" || strings.TrimSpace(c.LANServer.KeyFile) == "") {
@@ -270,7 +291,12 @@ func (c nodesYAML) toConfig() (NodesConfig, error) {
 	return out, nil
 }
 
+var collectorNodeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
 func (n NodeConfig) validate() error {
+	if n.CollectDirectTurns && !collectorNodeID.MatchString(n.NodeID) {
+		return errors.New("collect_direct_turns requires a path-safe node_id of up to 64 ASCII characters")
+	}
 	if !validPrivacy(n.PrivacyLevel) {
 		return fmt.Errorf("invalid privacy_level %q", n.PrivacyLevel)
 	}

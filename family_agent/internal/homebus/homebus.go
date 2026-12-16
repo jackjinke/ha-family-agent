@@ -46,12 +46,13 @@ type PipelineSafetyReport struct {
 }
 
 type Event struct {
-	EventType  string
-	EntityID   string
-	OldState   string
-	NewState   string
-	Data       map[string]any
-	ReceivedAt time.Time
+	EventType      string
+	EntityID       string
+	OldState       string
+	NewState       string
+	Data           map[string]any
+	ReceivedAt     time.Time
+	StateChangedAt time.Time // Home Assistant's new_state.last_changed, not receipt time.
 }
 
 // Bus connects the hub to Home Assistant. CallService expects a call already

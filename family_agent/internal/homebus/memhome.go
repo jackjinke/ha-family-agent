@@ -232,7 +232,7 @@ func (m *MemHome) applyService(call ServiceCall) {
 		m.entities[entityID] = entity
 		m.enqueueEvent(Event{
 			EventType: "state_changed", EntityID: entityID, OldState: oldState,
-			NewState: newState, ReceivedAt: changedAt,
+			NewState: newState, ReceivedAt: changedAt, StateChangedAt: changedAt,
 		})
 	}
 }

@@ -107,13 +107,13 @@ CREATE INDEX IF NOT EXISTS idx_session_turns_member_time ON session_turns(member
 
 CREATE TABLE IF NOT EXISTS schedules (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind              TEXT NOT NULL CHECK (kind IN ('one_shot', 'cron', 'ha_event')),
+    kind              TEXT NOT NULL CHECK (kind IN ('one_shot', 'cron', 'ha_event', 'member_return')),
     title             TEXT NOT NULL,
     message           TEXT NOT NULL,
     trigger_at        TEXT, -- RFC3339 for one_shot
     cron_expr         TEXT, -- 5-field cron for recurring
-    event_rule_json   TEXT, -- JSON predicate for ha_event
-    target_scope      TEXT NOT NULL CHECK (target_scope IN ('node', 'room', 'household', 'member_presence')),
+    event_rule_json   TEXT, -- JSON predicate for ha_event or bound member_return
+    target_scope      TEXT NOT NULL CHECK (target_scope IN ('node', 'room', 'household', 'member_presence', 'member_phone')),
     target_id         TEXT NOT NULL,
     priority          TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'urgent')),
     created_by        TEXT NOT NULL,

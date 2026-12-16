@@ -169,6 +169,7 @@ type QuietWindowConfig struct {
 func (n NodeConfig) ToDomain() domain.NodeProfile {
 	return domain.NodeProfile{
 		NodeID:              n.NodeID,
+		VerifyWakeSpeaker:   n.VerifyWakeSpeaker,
 		RoomID:              n.RoomID,
 		HAAreaID:            n.HAAreaID,
 		AcousticGroupID:     n.AcousticGroupID,
@@ -259,6 +260,7 @@ type ApprovedScriptConfig struct {
 	AllowedNodes []string       `yaml:"allowed_nodes"`
 	Parameters   map[string]any `yaml:"parameters"`
 }
+
 // ParametersJSON preserves the configured schema for compilation by the guard.
 func (s ApprovedScriptConfig) ParametersJSON() ([]byte, error) {
 	return json.Marshal(s.Parameters)

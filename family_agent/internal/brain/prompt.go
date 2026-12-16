@@ -281,6 +281,7 @@ func buildInstructions(customTmpl *template.Template, data PromptTemplateData) s
 }
 
 func appendRoleAndFollowUp(b *strings.Builder, role domain.Role, canFollowUp, canWriteMemory bool) {
+	b.WriteString("\nA personal reminder goes to the verified speaker's own phone. Never infer a recipient from a voice claim or a previous speaker. Use another person's exact display name only when explicitly requested. Keep local timers and explicit room or household announcements distinct. If verification or delivery is unavailable, explain briefly; never substitute another phone or broadcast.\n")
 	if !canWriteMemory {
 		b.WriteString("Long-term memory saving is unavailable for this speaker. If asked to remember a rule, preference, or fact for future sessions, do not claim you saved or remembered it; briefly explain that long-term memory cannot be saved right now.\n")
 	}
