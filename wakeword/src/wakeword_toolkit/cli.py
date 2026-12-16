@@ -10,7 +10,9 @@ from .artifacts import write_artifact
 from .calibration import calibrate, evaluate, load_calibration
 from .hil import score_hil
 from .manifest import export_manifest
+from .multihead_train import add_training_command
 from .recipe import load_recipe
+from .stream_scoring import add_stream_commands
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -38,12 +40,16 @@ def _parser() -> argparse.ArgumentParser:
     command("export-manifest", "publish the evaluated model and its ESPHome manifest", calibration,
             ("evaluation", "passing held-out evaluation JSON"), ("model", "evaluated microWakeWord model"),
             output_help="new deployment directory")
+    add_training_command(commands)
+    add_stream_commands(commands)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if hasattr(args, "action"):
+            return args.action(args)
         recipe = load_recipe(args.recipe)
         if args.command == "validate-recipe":
             print(f"Valid recipe: {recipe.phrase} ({recipe.language}), sha256={recipe.sha256}")
@@ -65,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         write_artifact(args.output, result)
         print(f"{'PASS' if result['passed'] else 'FAIL'}: {args.output}")
         return 0 if result["passed"] else 1
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f"wakeword-toolkit: {error}", file=sys.stderr)
         return 2
 

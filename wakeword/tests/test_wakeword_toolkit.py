@@ -305,3 +305,73 @@ def test_manifest_export_validates_and_preserves_provenance(tmp_path, recipe_pat
     rejected = tmp_path / "rejected"
     assert run("export-manifest", recipe_path, calibration, evaluation, model, "--output", rejected) == 2
     assert not rejected.exists()
+
+
+def v8_clip(clip_id, kind, scores, **label):
+    return {
+        "id": clip_id, "source_group": clip_id, "kind": kind,
+        "audio_sha256": hashlib.sha256(clip_id.encode()).hexdigest(),
+        "scores": scores, **label,
+    }
+
+
+def v8_traces(path, split, clips):
+    return write_json(path, {
+        "split": split, "model_sha256": MODEL_HASH,
+        "heads": ["general", "child", "confusable"], "clips": clips,
+    })
+
+
+def test_v8_scores_four_fresh_outputs_with_strict_veto_and_candidate_escalation(tmp_path):
+    low = [0, 0, 0]
+    # Equal wake means only collect. An above-threshold confusable mean vetoes
+    # until it falls to exactly the cutoff; the earlier candidate still escalates.
+    no_wake = v8_clip("equal", "confusable", [[220, 220, 0]] * 4, phrase="hi agent")
+    startup = v8_clip("startup", "ambient", [[255, 255, 0]] * 3)
+    overlap_then_child = v8_clip(
+        "positive", "positive",
+        [[221, 224, 181]] * 4 + [[221, 224, 177]] + [[221, 224, 0]] * 6
+        + [low] * 4 + [[0, 221, 0]] * 9,
+        persona="child",
+    )
+    source = v8_traces(tmp_path / "scores.json", "validation", [no_wake, startup, overlap_then_child])
+    result = tmp_path / "metrics.json"
+    assert run("score-v8", source, "--output", result) == 0
+    metrics = read_json(result)["metrics"]
+    assert metrics["confusable"]["false_accepts"] == 0
+    assert metrics["confusable"]["phrases"]["hi agent"]["candidate"] == 1
+    assert metrics["ambient"]["false_accepts_per_hour"] == 0
+    assert metrics["ambient"]["candidate"] == 0
+    observed = metrics["personas"]["child"]
+    assert (observed["general"], observed["child"], observed["candidate"], observed["hits"]) == (1, 1, 2, 1)
+
+
+def test_v8_freezes_validation_thresholds_and_rejects_unsealed_testing(tmp_path, capsys):
+    validation = v8_traces(tmp_path / "validation.json", "validation", [
+        v8_clip("val-target", "positive", [[225, 0, 0]] * 4, persona="adult_female"),
+        v8_clip("val-negative", "confusable", [[215, 0, 0]] * 4, phrase="hi agent"),
+        v8_clip("val-background", "ambient", [[0, 0, 0]] * 4),
+    ])
+    testing = v8_traces(tmp_path / "testing.json", "testing", [
+        v8_clip("test-target", "positive", [[219, 0, 0]] * 4, persona="adult_female"),
+    ])
+    settings = {
+        "grid": {"general": [210, 220], "child": [210, 220], "confusable": [180], "candidate": [115]},
+        "limits": {"ambient_fa_per_hour": 1, "confusable_fa_rate": 0},
+    }
+    settings_path = write_json(tmp_path / "settings.json", settings)
+    calibration = tmp_path / "calibration.json"
+    commands = ("calibrate-v8", validation, settings_path, "--testing-sha256", sha256(testing), "--output", calibration)
+    assert run(*commands) == 2
+    assert "requires child validation positives" in capsys.readouterr().err
+    settings["grid"]["child"] = [220]
+    write_json(settings_path, settings)
+    assert run(*commands) == 0
+    assert read_json(calibration)["cutoffs"]["general"] == 220
+    score = tmp_path / "test-report.json"
+    assert run("evaluate-v8", validation, calibration, testing, "--output", score) == 0
+    assert read_json(score)["metrics"]["personas"]["adult_female"]["recall"] == 0
+    with testing.open("a", encoding="utf-8") as f:
+        f.write("\n")
+    assert run("evaluate-v8", validation, calibration, testing, "--output", tmp_path / "bad-report.json") == 2
+    assert "seal" in capsys.readouterr().err
