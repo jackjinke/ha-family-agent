@@ -1,5 +1,7 @@
 #include "proximity_wake.h"
 
+#include "command_vad.h"
+
 #ifdef USE_PROXIMITY_WAKE_WS
 
 #include <algorithm>
@@ -21,10 +23,7 @@ static constexpr unsigned WAKE_TAIL_GUARD_WINDOWS = 6;            // 120 ms igno
 static constexpr unsigned FOLLOW_UP_GUARD_WINDOWS = 2;            // 40 ms ignore ES7210 RX startup transient.
 static constexpr unsigned SPEECH_ONSET_WINDOWS = 2;               // 40 ms consecutive speech after wake.
 static constexpr unsigned FOLLOW_UP_ONSET_WINDOWS = 2;            // 40 ms consecutive speech on follow-up.
-static constexpr unsigned WAKE_PAUSE_WINDOWS = 65;                // 1.30 s silence after wake -> local wake_ack.
-static constexpr unsigned WAKE_PAUSE_MAX_WINDOWS = 85;            // 1.70 s ceiling when voice hovers at boundary.
 static constexpr unsigned START_SILENCE_WINDOWS_FOLLOW_UP = 375;  // 7.50 s wait during follow-up.
-static constexpr unsigned DEFAULT_END_SILENCE_WINDOWS = 55;       // 1.10 s default end-of-speech.
 static constexpr unsigned MAX_CAPTURE_WINDOWS = 750;              // 15.0 s max single utterance.
 static constexpr uint32_t DECISION_TIMEOUT_MS = 2500;
 static constexpr uint32_t CAPTURE_TIMEOUT_MS = 16000;
@@ -115,6 +114,7 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
     this->on_cancel("fresh_wake");
   }
   if (!this->ws_connected()) {
+    this->listen_for_wake_probe(false);
     return false;
   }
   if (++this->next_claim_id_ == 0) {
@@ -123,6 +123,7 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
   this->claim_id_ = this->next_claim_id_;
   this->phase_ = Phase::CLAIMING;
   this->claim_sent_at_ = millis();
+  this->gentle_vad_for_claim_ = gentle_vad;
   this->claim_is_candidate_ = candidate;
   this->claim_sent_probe_ = false;
   {
@@ -149,6 +150,8 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
     root["client_ts_ms"] = this->claim_sent_at_;
     root["claim_id"] = this->claim_id_;
   };
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  this->wake_probe_.freeze(!phrase.empty());
   if (!phrase.empty() && !this->microphone_->get_mute_state()) {
     auto snippet = this->wake_probe_.take(true);
     if (snippet.pcm) {
@@ -161,6 +164,7 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
       return true;
     }
   }
+#endif
   if (!this->send_("wake_claim", fields)) {
     this->clear_turn_();
     return false;
@@ -211,12 +215,14 @@ void ProximityWake::on_cancel(const char *reason) {
 void ProximityWake::clear_turn_() {
   this->phase_ = Phase::IDLE;
   this->claim_id_ = 0;
+  this->gentle_vad_for_claim_ = false;
   this->claim_is_candidate_ = this->claim_sent_probe_ = false;
   this->claim_buf_active_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
     this->claim_buf_write_ = this->claim_buf_valid_ = 0;
   }
+  this->listen_for_wake_probe(false);
   this->active_generation_ = 0;
   this->lease_id_.clear();
   this->turn_id_.clear();
@@ -267,7 +273,7 @@ void ProximityWake::fail_turn_(const char *reason) {
   this->wake_yield_.trigger();
 }
 
-void ProximityWake::start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms) {
+void ProximityWake::start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe) {
   if (turn_id == nullptr || *turn_id == '\0') {
     this->fail_turn_("missing_turn_id");
     return;
@@ -275,22 +281,20 @@ void ProximityWake::start_capture_(const char *turn_id, bool is_follow_up, uint3
   this->turn_id_ = turn_id;
   this->phase_ = Phase::CAPTURING;
   this->capture_started_at_ = millis();
-  this->arm_capture_(is_follow_up, vad_silence_ms);
+  this->arm_capture_(is_follow_up, vad_silence_ms, wake_probe);
   // Acquire an RX listener before the board releases the wake detector's one.
   this->microphone_->start();
   this->wake_grant_.trigger();
 }
 
-void ProximityWake::arm_capture_(bool is_follow_up, uint32_t vad_silence_ms) {
+void ProximityWake::arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe) {
   if (++this->next_capture_ == 0) {
     ++this->next_capture_;
   }
-  unsigned end_windows = DEFAULT_END_SILENCE_WINDOWS;
-  if (vad_silence_ms >= 500 && vad_silence_ms <= 3000) {
-    end_windows = (vad_silence_ms + 19) / 20;
-  }
+  const bool gentle = !is_follow_up && this->gentle_vad_for_claim_;
   this->capture_is_follow_up_.store(is_follow_up, std::memory_order_relaxed);
-  this->end_silence_windows_.store(end_windows, std::memory_order_relaxed);
+  this->capture_gentle_vad_.store(gentle, std::memory_order_relaxed);
+  this->end_silence_windows_.store(command_vad(gentle).end_windows(vad_silence_ms), std::memory_order_relaxed);
   this->vad_.store(Vad::QUIET);
   this->socket_.set_capture(this->next_capture_);
 #ifdef USE_PROXIMITY_WAKE_PROBE
@@ -385,6 +389,9 @@ void ProximityWake::feed_audio(const uint8_t *data, size_t size) {
   if (size == 0) {
     return;
   }
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  this->wake_probe_.feed(data, size);
+#endif
   std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
   const auto capture = this->capture_.load();
   if (capture == 0 && this->claim_buf_active_.load(std::memory_order_acquire) && this->claim_buf_) {
@@ -452,8 +459,9 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     const unsigned end_windows = this->end_silence_windows_.load(std::memory_order_relaxed);
     const unsigned guard_windows = is_follow_up ? FOLLOW_UP_GUARD_WINDOWS : WAKE_TAIL_GUARD_WINDOWS;
     const unsigned onset_needed = is_follow_up ? FOLLOW_UP_ONSET_WINDOWS : SPEECH_ONSET_WINDOWS;
-    const float onset_threshold = std::max(this->noise_floor_ + 4.5f, -59.5f);
-    const float keep_alive_threshold = std::max(this->noise_floor_ + 3.5f, -62.0f);
+    const auto policy = command_vad(this->capture_gentle_vad_.load(std::memory_order_relaxed));
+    const float onset_threshold = std::max(this->noise_floor_ + policy.onset_margin, policy.onset_minimum);
+    const float keep_alive_threshold = std::max(this->noise_floor_ + policy.keep_margin, policy.keep_minimum);
     if (!this->heard_speech_) {
       // Ignore initial wake-word tail / mic switch transient before latching speech onset.
       if (this->capture_windows_ > guard_windows && dbfs >= onset_threshold) {
@@ -528,7 +536,8 @@ void ProximityWake::handle_message_(JsonObject root) {
     this->active_generation_ = generation;
     this->lease_id_ = lease;
     if (this->renew_lease_(this->claim_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
-      this->start_capture_(root["turn_id"] | "", false, root["vad_silence_ms"] | 1100U);
+      this->start_capture_(root["turn_id"] | "", false, root["vad_silence_ms"] | 1100U,
+                           root["wake_probe"].is<bool>() && root["wake_probe"].as<bool>());
     }
     return;
   }

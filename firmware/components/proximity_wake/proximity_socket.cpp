@@ -9,6 +9,11 @@
 
 #include "esphome/core/log.h"
 
+#ifdef USE_PROXIMITY_WAKE_PROBE
+#include "mbedtls/base64.h"
+#include "wake_probe.h"
+#endif
+
 namespace esphome::proximity_wake {
 
 static constexpr char TAG[] = "proximity_socket";
@@ -191,7 +196,15 @@ bool ProximitySocket::send_audio_(uint32_t connection) {
   const auto head = this->audio_head_.load(std::memory_order_acquire);
   for (; tail != head; this->audio_tail_.store(++tail, std::memory_order_release)) {
     const auto &block = this->audio_[tail % AUDIO_BLOCK_COUNT];
-    if (block.capture == this->capture_.load() && connection == this->connection() && (connection & 1U) != 0 &&
+    const auto capture = this->capture_.load();
+#ifdef USE_PROXIMITY_WAKE_PROBE
+    // The sender may already be past its control-queue drain when the grant arrives.
+    // Leave these blocks queued until the probe has been sent (or skipped).
+    if (block.capture == capture && capture == this->pending_probe_.load()) {
+      return true;
+    }
+#endif
+    if (block.capture == capture && connection == this->connection() && (connection & 1U) != 0 &&
         esp_websocket_client_send_bin(this->client_, reinterpret_cast<const char *>(block.pcm.data()), block.size,
                                       pdMS_TO_TICKS(SEND_TIMEOUT_MS)) != block.size) {
       this->audio_tail_.store(tail + 1, std::memory_order_release);

@@ -15,6 +15,10 @@
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/microphone/microphone.h"
 #include "esphome/components/speaker/speaker.h"
+
+#ifdef USE_PROXIMITY_WAKE_PROBE
+#include "wake_probe.h"
+#endif
 #endif
 
 namespace esphome::proximity_wake {
@@ -63,10 +67,10 @@ class ProximityWake : public Component {
   bool is_active() const { return this->phase_ != Phase::IDLE; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
   bool permits_rearm() const { return !this->is_active() || this->follow_up_armed(); }
-  bool has_recent_voice() const {
+  bool has_recent_voice(bool gentle_vad = false) const {
     const float rms = this->published_rms_.load(std::memory_order_relaxed);
     const float floor = this->published_noise_.load(std::memory_order_relaxed);
-    return rms >= std::max(floor + 3.0f, -58.0f);
+    return rms >= (gentle_vad ? std::max(floor + 2.0f, -64.0f) : std::max(floor + 3.0f, -58.0f));
   }
 
  private:
@@ -88,8 +92,8 @@ class ProximityWake : public Component {
   };
 
   void handle_message_(JsonObject root);
-  void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms);
-  void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms);
+  void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe = false);
+  void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe);
   uint32_t stop_capture_();
   void finish_capture_(bool wake_only);
   void observe_audio_(const uint8_t *data, size_t size, uint32_t capture, bool allow_wake_only = true);
@@ -126,6 +130,7 @@ class ProximityWake : public Component {
   std::string hub_conversation_id_;
   Phase phase_{Phase::IDLE};
   uint32_t claim_sent_at_{0};
+  bool gentle_vad_for_claim_{false};
   bool claim_is_candidate_{false};
   bool claim_sent_probe_{false};
   static constexpr size_t CLAIM_BUF_CAPACITY = 32000;  // 1 s of 16 kHz mono PCM16.
@@ -135,6 +140,9 @@ class ProximityWake : public Component {
   AudioBytes claim_buf_;
   size_t claim_buf_write_{0};
   size_t claim_buf_valid_{0};
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  WakeProbe wake_probe_;
+#endif
   uint32_t follow_up_sent_at_{0};
   uint32_t capture_started_at_{0};
   uint32_t lease_deadline_ms_{0};
@@ -151,6 +159,7 @@ class ProximityWake : public Component {
   std::atomic<uint32_t> capture_{0};
   std::atomic<Vad> vad_{Vad::QUIET};
   std::atomic<bool> capture_is_follow_up_{false};
+  std::atomic<bool> capture_gentle_vad_{false};
   std::atomic<unsigned> end_silence_windows_{55};
   uint32_t next_capture_{0};
   uint32_t observed_capture_{0};
@@ -186,9 +195,10 @@ class ProximityWake : public Component {
   void on_playback_done(const char *) {}
   bool ws_connected() const { return false; }
   bool is_configured() const { return false; }
+  bool is_active() const { return false; }
   bool follow_up_armed() const { return false; }
   bool permits_rearm() const { return true; }
-  bool has_recent_voice() const { return true; }
+  bool has_recent_voice(bool = false) const { return true; }
  private:
 #endif
   Trigger<> wake_grant_;

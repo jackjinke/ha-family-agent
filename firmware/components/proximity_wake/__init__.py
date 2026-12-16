@@ -25,6 +25,7 @@ CONF_NODE_ID = "node_id"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_LANGUAGE = "language"
 CONF_CUES = "cues"
+CONF_WAKE_PROBE = "wake_probe"
 
 SAMPLE_RATE = 16000
 EVENTS = (
@@ -47,6 +48,8 @@ def _validate_transport(config):
     if has_client_cert != bool(config[CONF_CLIENT_KEY_PATH]):
         raise cv.Invalid("Set client_cert_path and client_key_path together")
     if not url:
+        if config[CONF_WAKE_PROBE]:
+            raise cv.Invalid("Wake probes require direct_ws", [CONF_WAKE_PROBE])
         return config
     if not token and not has_client_cert:
         raise cv.Invalid("Set a bearer token or mutual TLS client credentials", [CONF_TOKEN])
@@ -91,6 +94,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_FIRMWARE_VERSION, default=""): cv.string_strict,
             cv.Optional(CONF_LANGUAGE, default="en"): cv.string_strict,
             cv.Optional(CONF_CUES, default={}): cv.Schema({cv.string_strict: cv.file_}),
+            cv.Optional(CONF_WAKE_PROBE, default=False): cv.boolean,
             **{cv.Optional(event): automation.validate_automation(single=True) for event in EVENTS},
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -126,6 +130,8 @@ async def to_code(config):
         ))
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_language(config[CONF_LANGUAGE]))
+    if config[CONF_WAKE_PROBE]:
+        cg.add_define("USE_PROXIMITY_WAKE_PROBE")
 
     cues = _build_local_cues(config.get(CONF_CUES) or {})
     _emit_cues_header(cues)

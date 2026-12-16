@@ -22,6 +22,10 @@ struct FreePSRAM {
 };
 using AudioBytes = std::unique_ptr<uint8_t, FreePSRAM>;
 
+#ifdef USE_PROXIMITY_WAKE_PROBE
+struct WakeSnippet;
+#endif
+
 // One ESPHome main-loop producer of control messages, one I2S producer of
 // audio blocks, and a sender task. Socket callbacks never run automations.
 class ProximitySocket {
@@ -30,6 +34,9 @@ class ProximitySocket {
              const char *client_cert, const char *client_key);
   uint32_t connection() const { return this->connection_.load(); }  // Odd when connected.
   bool send(std::string message, uint32_t flush_capture = 0);
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  void send_probe(std::string header, WakeSnippet snippet, uint32_t capture);
+#endif
   bool receive(AudioBytes &data, size_t &size, uint32_t connection);
   void restart();
 
@@ -49,6 +56,12 @@ class ProximitySocket {
     uint32_t connection;
     uint32_t flush_capture;
     std::string text;
+#ifdef USE_PROXIMITY_WAKE_PROBE
+    uint32_t probe_capture{0};
+    AudioBytes probe_pcm{};
+    size_t probe_size{0};
+    size_t probe_start{0};
+#endif
   };
   struct RxMessage {
     uint32_t connection;
@@ -63,6 +76,10 @@ class ProximitySocket {
   void tx_loop_();
   void disconnect_();
   bool send_audio_(uint32_t connection);
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  bool send_probe_(TxMessage &message);
+  std::atomic<uint32_t> pending_probe_{0};
+#endif
 
   esp_websocket_client_handle_t client_{nullptr};
   QueueHandle_t tx_queue_{nullptr};
