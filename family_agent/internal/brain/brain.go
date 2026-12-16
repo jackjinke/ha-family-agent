@@ -562,7 +562,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	r.touchedPrivate = packet.ReadPrivate || explicitPrivateRequest(in.Transcript)
 
-	data := buildPromptData(e.household, in.Node, in.Speaker.Role, packet, snap, r.canFollowUp())
+	data := buildPromptData(e.household, in.Node, in.Speaker.Role, packet, snap, r.canFollowUp(), in.Speaker.Policy.WriteAuthority.HasWriteScopes())
 	if data.CurrentArea.AreaID != "" && r.in.Node.NodeID != "" {
 		r.audit.RoomID = data.CurrentArea.AreaID
 	}
@@ -799,11 +799,30 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 		}
 	}
 
+	batchLatency, primaryTool := classifyToolBatch(calls, defs)
 	var grace <-chan time.Time
+	var pulse <-chan time.Time
+	var pulseTimer *time.Timer
+	defer func() {
+		if pulseTimer != nil {
+			pulseTimer.Stop()
+		}
+	}()
 	if !r.emittedToolPlaceholder && !r.emittedText && (r.audit.PlaceholderKey == "" || r.audit.PlaceholderKey == "thinking") {
-		timer := time.NewTimer(r.placeholderGrace)
-		defer timer.Stop()
-		grace = timer.C
+		switch batchLatency {
+		case tools.LatencySlow:
+			if err := r.emitPlaceholder(ctx, primaryTool, defs); err != nil {
+				return nil, err
+			}
+			pulseTimer = time.NewTimer(5 * time.Second)
+			pulse = pulseTimer.C
+		case tools.LatencyFast:
+			// Fast mutations complete without a spoken bridge to avoid tailgating the answer.
+		default:
+			timer := time.NewTimer(r.placeholderGrace)
+			defer timer.Stop()
+			grace = timer.C
+		}
 	}
 
 	toolCtx := ctx
@@ -860,11 +879,42 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 				return results, ctx.Err()
 			default:
 			}
-			if err := r.emitPlaceholder(ctx, calls[0].Name, defs); err != nil {
+			if err := r.emitPlaceholder(ctx, primaryTool, defs); err != nil {
 				return nil, err
 			}
+		case <-pulse:
+			if !r.emittedText {
+				if err := r.emitPlaceholderByKey(ctx, "thinking_pulse"); err != nil {
+					return nil, err
+				}
+			}
+			pulseTimer.Reset(4 * time.Second)
 		}
 	}
+}
+
+func classifyToolBatch(calls []tools.ToolCall, defs []tools.ToolDef) (string, string) {
+	if len(calls) == 0 {
+		return tools.LatencyNormal, ""
+	}
+	byName := make(map[string]tools.ToolDef, len(defs))
+	for _, d := range defs {
+		byName[d.Name] = d
+	}
+	allFast := true
+	for _, c := range calls {
+		lc := byName[c.Name].LatencyClass
+		if lc == tools.LatencySlow {
+			return tools.LatencySlow, c.Name
+		}
+		if lc != tools.LatencyFast {
+			allFast = false
+		}
+	}
+	if allFast {
+		return tools.LatencyFast, calls[0].Name
+	}
+	return tools.LatencyNormal, calls[0].Name
 }
 
 func (r *turnRun) emitPlaceholder(ctx context.Context, toolName string, defs []tools.ToolDef) error {
@@ -883,6 +933,9 @@ func (r *turnRun) emitPlaceholderByKey(ctx context.Context, key string) error {
 	const defaultKey = "checking_info"
 	if r.emittedText {
 		return nil
+	}
+	if key == "thinking_pulse" {
+		return r.emitAudio(ctx, TurnEvent{Kind: EventPlaceholder, PlaceholderKey: key})
 	}
 	if key == "thinking" {
 		if r.audit.PlaceholderKey != "" || r.emittedAudio {

@@ -140,7 +140,7 @@ def _synth_two_note_chime(notes, duration_ms, peak=0.22):
     buf = [0.0] * total
     for start_ms, freq, tau_ms, gain in notes:
         start = int(SAMPLE_RATE * start_ms / 1000)
-        attack = int(SAMPLE_RATE * 0.009)
+        attack = int(SAMPLE_RATE * 0.014)
         tau = SAMPLE_RATE * (tau_ms / 1000.0)
         for i in range(start, total):
             t = i - start
@@ -148,7 +148,7 @@ def _synth_two_note_chime(notes, duration_ms, peak=0.22):
             if t < attack:
                 env *= 0.5 * (1.0 - math.cos(math.pi * t / attack))
             phase = 2.0 * math.pi * freq * (t / SAMPLE_RATE)
-            sample = math.sin(phase) + 0.15 * math.sin(2.0 * phase)
+            sample = math.sin(phase) + 0.08 * math.sin(2.0 * phase)
             buf[i] += gain * env * sample
     fade_out = min(int(SAMPLE_RATE * 0.020), total)
     for k in range(fade_out):
@@ -208,14 +208,24 @@ def _build_local_cues(user_cues: dict):
     # Built-in open-source non-verbal earcons: warm pentatonic drops in Flash .rodata.
     pcm_map = {
         "thinking": _synth_two_note_chime(
-            [(0, 659.25, 65.0, 0.90), (95, 783.99, 85.0, 1.00)],
-            duration_ms=280,
-            peak=0.22,
+            [(0, 440.00, 75.0, 0.85), (105, 523.25, 95.0, 0.95)],
+            duration_ms=300,
+            peak=0.15,
+        ),
+        "thinking_pulse": _synth_two_note_chime(
+            [(0, 440.00, 60.0, 1.00)],
+            duration_ms=160,
+            peak=0.10,
+        ),
+        "turn_error": _synth_two_note_chime(
+            [(0, 392.00, 75.0, 0.90), (110, 311.13, 100.0, 0.95)],
+            duration_ms=300,
+            peak=0.16,
         ),
         "wake_ack": _synth_two_note_chime(
-            [(0, 523.25, 55.0, 0.85), (75, 783.99, 75.0, 1.00)],
+            [(0, 440.00, 55.0, 0.85), (75, 659.25, 75.0, 0.95)],
             duration_ms=220,
-            peak=0.24,
+            peak=0.18,
         ),
     }
     for name, wav_path in user_cues.items():

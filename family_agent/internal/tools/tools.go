@@ -8,11 +8,18 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 )
 
+const (
+	LatencyFast   = "fast"
+	LatencyNormal = "normal"
+	LatencySlow   = "slow"
+)
+
 type ToolDef struct {
-	Name        string
-	Description string
-	Parameters  json.RawMessage
-	Placeholder string
+	Name         string
+	Description  string
+	Parameters   json.RawMessage
+	Placeholder  string
+	LatencyClass string
 }
 
 type ToolCall struct {

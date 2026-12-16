@@ -113,7 +113,7 @@ func (c *MCPClient) listTools(ctx context.Context) ([]ToolDef, error) {
 				return nil, fmt.Errorf("MCP server %q: tool %q must declare an object input schema", c.cfg.Name, tool.Name)
 			}
 			seenNames[tool.Name] = struct{}{}
-			catalog = append(catalog, ToolDef{Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema, Placeholder: "checking_info"})
+			catalog = append(catalog, ToolDef{Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema, Placeholder: "checking_info", LatencyClass: LatencySlow})
 		}
 		cursor = page.NextCursor
 		if cursor == "" {

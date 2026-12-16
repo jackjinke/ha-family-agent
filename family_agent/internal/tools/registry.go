@@ -42,38 +42,38 @@ const (
 )
 
 var builtinDefs = [...]ToolDef{
-	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity, list exposed entities in an area (by area_id or area name such as a room name), or list all exposed household entities with empty arguments.", "checking_device", `[]`, `{
+	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity, list exposed entities in an area (by area_id or area name such as a room name), or list all exposed household entities with empty arguments.", "checking_device", LatencyNormal, `[]`, `{
 		"entity_id":{"type":"string"}, "area_id":{"type":"string"}
 	}`),
-	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Put entity IDs in top-level entity_ids (never inside data). Pick entity IDs directly from Exposed Home Entities when listed; call ha_get_state only if missing or checking live state.", "checking_device", `["domain","service","entity_ids"]`, `{
+	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Put entity IDs in top-level entity_ids (never inside data). Pick entity IDs directly from Exposed Home Entities when listed; call ha_get_state only if missing or checking live state.", "checking_device", LatencyFast, `["domain","service","entity_ids"]`, `{
 		"domain":{"type":"string"}, "service":{"type":"string"}, "entity_ids":{"type":"array","items":{"type":"string"},"minItems":1}, "data":{"type":"object"}
 	}`),
-	builtinDef(toolRunScript, "Run an approved Home Assistant script after validating its arguments.", "checking_device", `["script_name","arguments"]`, `{
+	builtinDef(toolRunScript, "Run an approved Home Assistant script after validating its arguments.", "checking_device", LatencyFast, `["script_name","arguments"]`, `{
 		"script_name":{"type":"string"}, "arguments":{"type":"object"}
 	}`),
-	builtinDef(toolMemorySave, "Save a fact explicitly requested by the speaker to an authorized memory scope. Save private facts only in member scope with private sensitivity.", "thinking", `["scope","content"]`, `{
+	builtinDef(toolMemorySave, "Save a fact explicitly requested by the speaker to an authorized memory scope. Save private facts only in member scope with private sensitivity.", "thinking", LatencyFast, `["scope","content"]`, `{
 		"scope":{"enum":["room","household","member"]}, "content":{"type":"string"}, "tags":{"type":"string"}, "sensitivity":{"enum":["normal","private"]}
 	}`),
-	builtinDef(toolMemoryForget, "Forget memories matching the given literal text within the speaker's authorized scopes.", "thinking", `["query"]`, `{
+	builtinDef(toolMemoryForget, "Forget memories matching the given literal text within the speaker's authorized scopes.", "thinking", LatencyFast, `["query"]`, `{
 		"query":{"type":"string","minLength":1}
 	}`),
-	builtinDef(toolScheduleCreate, "Create a timer, reminder, or announcement. One-shot timestamps are RFC 3339; cron expressions have five fields in household time. The default target is this node.", "thinking", `["kind","title","message"]`, `{
-		"kind":{"enum":["one_shot","cron","ha_event"]}, "title":{"type":"string"}, "message":{"type":"string"},
+	builtinDef(toolScheduleCreate, "Create a timer, reminder, or announcement. A timer defaults to this node; 'remind me' defaults to the verified speaker's bound phone. Use a speaker, room, household, or another named member only when explicitly requested. Omit target_scope when unsure; the server checks the original request. For 'when I return home', use member_return with no trigger_at, cron_expr, or event_rule. One-shot timestamps are RFC 3339; cron expressions have five fields in household time.", "thinking", LatencyFast, `["kind","title","message"]`, `{
+		"kind":{"enum":["one_shot","cron","ha_event","member_return"]}, "title":{"type":"string"}, "message":{"type":"string"},
 		"trigger_at":{"type":"string","format":"date-time"}, "cron_expr":{"type":"string"},
 		"event_rule":{"type":"object","properties":{"entity_id":{"type":"string"},"from_state":{"type":"string"},"to_state":{"type":"string"}},"required":["entity_id","to_state"],"additionalProperties":false},
 		"target_scope":{"enum":["node","room","household","member_presence"]}, "target_id":{"type":"string"}, "priority":{"enum":["normal","urgent"]}
 	}`),
-	builtinDef(toolScheduleList, "List the speaker's schedules. By default list only active schedules.", "checking_info", `[]`, `{
+	builtinDef(toolScheduleList, "List the speaker's schedules. By default list only active schedules.", "checking_info", LatencyNormal, `[]`, `{
 		"status":{"enum":["active","fired","missed","cancelled"]}, "include_inactive":{"type":"boolean"}
 	}`),
-	builtinDef(toolScheduleCancel, "Cancel the speaker's active schedules by ID or a literal title fragment.", "thinking", `[]`, `{
+	builtinDef(toolScheduleCancel, "Cancel the speaker's active schedules by ID or a literal title fragment.", "thinking", LatencyFast, `[]`, `{
 		"id":{"type":"integer","minimum":1}, "title_contains":{"type":"string","minLength":1}
 	}`),
 }
 
-func builtinDef(name, description, placeholder, required, properties string) ToolDef {
+func builtinDef(name, description, placeholder, latencyClass, required, properties string) ToolDef {
 	return ToolDef{
-		Name: name, Description: description, Placeholder: placeholder,
+		Name: name, Description: description, Placeholder: placeholder, LatencyClass: latencyClass,
 		Parameters: json.RawMessage(`{"type":"object","properties":` + properties + `,"required":` + required + `,"additionalProperties":false}`),
 	}
 }
