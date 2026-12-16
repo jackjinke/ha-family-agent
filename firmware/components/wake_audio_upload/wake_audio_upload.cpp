@@ -55,24 +55,36 @@ void WakeAudioUpload::setup() {
 
   this->ring_buf_ = static_cast<uint8_t *>(
       heap_caps_malloc(this->ring_capacity_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  this->snap_buf_ = static_cast<uint8_t *>(
+  this->snap_bufs_[0] = static_cast<uint8_t *>(
       heap_caps_malloc(this->ring_capacity_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (this->ring_buf_ == nullptr || this->snap_buf_ == nullptr) {
+  if (this->ring_buf_ == nullptr || this->snap_bufs_[0] == nullptr) {
     ESP_LOGE(TAG, "Failed to allocate %u bytes x2 in PSRAM",
              static_cast<unsigned>(this->ring_capacity_));
     if (this->ring_buf_ != nullptr) {
       heap_caps_free(this->ring_buf_);
       this->ring_buf_ = nullptr;
     }
-    if (this->snap_buf_ != nullptr) {
-      heap_caps_free(this->snap_buf_);
-      this->snap_buf_ = nullptr;
+    if (this->snap_bufs_[0] != nullptr) {
+      heap_caps_free(this->snap_bufs_[0]);
+      this->snap_bufs_[0] = nullptr;
     }
     this->mark_failed();
     return;
   }
   memset(this->ring_buf_, 0, this->ring_capacity_);
-  memset(this->snap_buf_, 0, this->ring_capacity_);
+  memset(this->snap_bufs_[0], 0, this->ring_capacity_);
+
+  int snap_slots = 1;
+  this->snap_bufs_[1] = static_cast<uint8_t *>(
+      heap_caps_malloc(this->ring_capacity_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (this->snap_bufs_[1] != nullptr) {
+    memset(this->snap_bufs_[1], 0, this->ring_capacity_);
+    snap_slots = SnapshotQueue::kMaxSlots;
+  } else {
+    ESP_LOGW(TAG, "Second snapshot slot unavailable (%u B PSRAM); falling back to 1 slot",
+             static_cast<unsigned>(this->ring_capacity_));
+  }
+  this->snap_queue_.reset_slots(snap_slots);
 
   this->upload_sem_ = xSemaphoreCreateBinary();
   if (this->upload_sem_ == nullptr) {
@@ -105,10 +117,11 @@ void WakeAudioUpload::dump_config() {
   if (this->configured_) {
     ESP_LOGCONFIG(TAG, "  URL: %s", this->url_.c_str());
     ESP_LOGCONFIG(TAG, "  Device ID: %s", this->device_id_.c_str());
-    ESP_LOGCONFIG(TAG, "  Window: %u ms pre-roll + %u ms tail (%u KiB x2 PSRAM)",
+    ESP_LOGCONFIG(TAG, "  Window: %u ms pre-roll + %u ms tail (%u KiB x%d PSRAM)",
                   static_cast<unsigned>(this->pre_roll_ms_),
                   static_cast<unsigned>(this->tail_ms_),
-                  static_cast<unsigned>(this->ring_capacity_ / 1024));
+                  static_cast<unsigned>(this->ring_capacity_ / 1024),
+                  1 + this->snap_queue_.slot_count());
     ESP_LOGCONFIG(TAG, "  Near-miss: %u ms pre + %u ms holdoff, %u ms cooldown",
                   static_cast<unsigned>(this->near_miss_pre_roll_ms_),
                   static_cast<unsigned>(this->near_miss_holdoff_ms_),
@@ -140,9 +153,7 @@ void WakeAudioUpload::set_suspended(bool suspended) {
 
 void WakeAudioUpload::discard_snapshot_() {
   std::lock_guard<std::mutex> lock(this->snap_mutex_);
-  ++this->upload_epoch_;
-  this->snap_ready_ = false;
-  this->snap_bytes_ = 0;
+  this->upload_epoch_.store(this->snap_queue_.discard());
 }
 
 void WakeAudioUpload::set_near_miss_enabled(bool enabled) {
@@ -207,8 +218,14 @@ void WakeAudioUpload::on_wake_detected(
     return;
   }
 
-  // A full wake supersedes any deferred near-miss so we never double-upload.
+  // A full wake supersedes any deferred near-miss so we never double-upload,
+  // and clears any queued idle flush so an active near-miss finishing mid-turn
+  // will not chain-start another upload while Assist is active.
   this->near_miss_pending_ = false;
+  {
+    std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
+    this->snap_queue_.on_wake_started();
+  }
 
   this->pending_meta_ = WakeSnapshotMeta{};
   this->pending_meta_.trigger_kind = "wake";
@@ -327,33 +344,35 @@ bool WakeAudioUpload::freeze_buffer_locked_(
   }
 
   std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
-  if (this->upload_in_progress_) {
-    ESP_LOGW(TAG, "Previous upload still active; dropping %s trigger #%u",
+  const int slot = this->snap_queue_.acquire_freeze_slot(meta.is_wake());
+  if (slot < 0 || this->snap_bufs_[slot] == nullptr) {
+    ESP_LOGW(TAG, "No free snapshot slot; dropping %s trigger #%u",
              meta.trigger_kind.c_str(), static_cast<unsigned>(meta.trigger_seq));
     return false;
   }
 
   // Linearize the most recent `wanted` bytes ending at ring_write_pos_.
+  uint8_t *dst = this->snap_bufs_[slot];
   const size_t start = (this->ring_write_pos_ + this->ring_capacity_ - wanted) % this->ring_capacity_;
   const size_t first = std::min(wanted, this->ring_capacity_ - start);
-  memcpy(this->snap_buf_, this->ring_buf_ + start, first);
+  memcpy(dst, this->ring_buf_ + start, first);
   if (wanted > first) {
-    memcpy(this->snap_buf_ + first, this->ring_buf_, wanted - first);
+    memcpy(dst + first, this->ring_buf_, wanted - first);
   }
 
-  this->snap_bytes_ = wanted;
-  this->snap_meta_ = std::move(meta);
-  this->snap_meta_.pre_roll_ms = static_cast<uint32_t>(pre_bytes / this->bytes_per_ms_);
-  this->snap_meta_.tail_ms = static_cast<uint32_t>(tail_bytes / this->bytes_per_ms_);
-  this->snap_meta_.duration_ms = static_cast<uint32_t>(wanted / this->bytes_per_ms_);
-  this->snap_ready_ = true;
+  meta.pre_roll_ms = static_cast<uint32_t>(pre_bytes / this->bytes_per_ms_);
+  meta.tail_ms = static_cast<uint32_t>(tail_bytes / this->bytes_per_ms_);
+  meta.duration_ms = static_cast<uint32_t>(wanted / this->bytes_per_ms_);
+  this->snap_queue_.commit_freeze(slot, wanted, std::move(meta));
+  const auto &saved = this->snap_queue_.slot(slot).meta;
 
-  ESP_LOGI(TAG, "Frozen %s snapshot #%u (%u ms = %u pre + %u tail, %u B)",
-           this->snap_meta_.trigger_kind.c_str(),
-           static_cast<unsigned>(this->snap_meta_.trigger_seq),
-           static_cast<unsigned>(this->snap_meta_.duration_ms),
-           static_cast<unsigned>(this->snap_meta_.pre_roll_ms),
-           static_cast<unsigned>(this->snap_meta_.tail_ms),
+  ESP_LOGI(TAG, "Frozen %s snapshot #%u in slot %d (%u ms = %u pre + %u tail, %u B)",
+           saved.trigger_kind.c_str(),
+           static_cast<unsigned>(saved.trigger_seq),
+           slot,
+           static_cast<unsigned>(saved.duration_ms),
+           static_cast<unsigned>(saved.pre_roll_ms),
+           static_cast<unsigned>(saved.tail_ms),
            static_cast<unsigned>(wanted));
   return true;
 }
@@ -365,11 +384,7 @@ void WakeAudioUpload::flush_if_idle() {
   bool should_signal = false;
   {
     std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
-    if (this->snap_ready_ && !this->suspended_ && !this->upload_in_progress_) {
-      this->queued_epoch_ = this->upload_epoch_;
-      this->upload_in_progress_ = true;
-      should_signal = true;
-    }
+    should_signal = this->snap_queue_.request_flush(this->suspended_.load()) >= 0;
   }
   if (should_signal) {
     xSemaphoreGive(this->upload_sem_);
@@ -386,25 +401,34 @@ void WakeAudioUpload::upload_task_loop_() {
       continue;
     }
 
-    size_t pcm_bytes = 0;
-    uint32_t epoch = 0;
-    WakeSnapshotMeta meta{};
+    int slot = -1;
     {
       std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
-      pcm_bytes = this->snap_bytes_;
-      epoch = this->queued_epoch_;
-      meta = this->snap_meta_;
+      slot = this->snap_queue_.active_slot();
     }
 
-    if (pcm_bytes > 0 && this->snap_buf_ != nullptr) {
-      this->upload_snapshot_(this->snap_buf_, pcm_bytes, meta, epoch);
-    }
+    while (slot >= 0) {
+      size_t pcm_bytes = 0;
+      uint32_t epoch = 0;
+      WakeSnapshotMeta meta{};
+      const uint8_t *pcm = nullptr;
+      {
+        std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
+        const auto &active = this->snap_queue_.slot(slot);
+        pcm_bytes = active.bytes;
+        epoch = active.epoch;
+        meta = active.meta;
+        pcm = this->snap_bufs_[slot];
+      }
 
-    {
-      std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
-      this->snap_ready_ = false;
-      this->snap_bytes_ = 0;
-      this->upload_in_progress_ = false;
+      if (pcm_bytes > 0 && pcm != nullptr) {
+        this->upload_snapshot_(pcm, pcm_bytes, meta, epoch);
+      }
+
+      {
+        std::lock_guard<std::mutex> snap_lock(this->snap_mutex_);
+        slot = this->snap_queue_.finish_active_and_next(this->suspended_.load());
+      }
     }
   }
 }

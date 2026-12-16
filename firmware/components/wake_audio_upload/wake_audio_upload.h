@@ -10,21 +10,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "snapshot_queue.h"
 
 namespace esphome::wake_audio_upload {
-
-struct WakeSnapshotMeta {
-  std::string trigger_kind{"wake"};
-  std::string phrase;
-  float mic_gain_db{0.0f};
-  uint8_t cutoff_u8{0};
-  uint32_t pre_roll_ms{0};
-  uint32_t tail_ms{0};
-  uint32_t duration_ms{0};
-  uint32_t boot_session{0};
-  uint32_t trigger_seq{0};
-  uint32_t uptime_ms{0};
-};
 
 class WakeAudioUpload : public Component {
  public:
@@ -118,12 +106,8 @@ class WakeAudioUpload : public Component {
   WakeSnapshotMeta near_miss_meta_{};
   bool has_near_miss_{false};
   uint32_t last_near_miss_ms_{0};
-  uint8_t *snap_buf_{nullptr};
-  size_t snap_bytes_{0};
-  WakeSnapshotMeta snap_meta_{};
-  bool snap_ready_{false};
-  bool upload_in_progress_{false};
-  uint32_t queued_epoch_{0};
+  uint8_t *snap_bufs_[SnapshotQueue::kMaxSlots]{};
+  SnapshotQueue snap_queue_{};
 
   uint32_t boot_session_{0};
   uint32_t trigger_seq_{0};
