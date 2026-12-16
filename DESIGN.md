@@ -251,7 +251,8 @@ type Manager interface {
 type IdentityInput struct {
     Node       domain.NodeProfile
     HAUserID   string // non-empty when authenticated via HA Companion App / web UI
-    AudioPCM16 []byte // optional post-wake 16 kHz PCM for Phase 2 voiceprint matching
+    AudioPCM16 []byte // current sample only; raw 16 kHz mono PCM16
+    Prior      *VoicePrincipal // nil for standalone recognition; never a policy or role
     TurnID     string
 }
 
@@ -316,6 +317,7 @@ type Store interface {
   - Duplicate lookup and `supersedes_id` resolution enforce `WHERE scope = ? AND scope_owner_id = ? AND active = 1` **plus** `AND sensitivity = 'normal'` whenever `auth.AllowPrivateWrite == false` (so a public-room turn can never read, match, or replace a member's `private` row). Superseding an existing row additionally requires `auth.CanSupersede == true`; otherwise curation may only insert non-superseding facts or skip duplicates.
   - Runs on a bounded worker queue (`cap = 64`) after eligible turn acknowledgement with zero added voice latency.
 - **Bounded token budget**: Default ceilings (`Room <= 600`, `Household <= 800`, `Member <= 600`, `Session <= 1200` tokens).
+- **Same-node re-wake**: a configured short window can recover only `normal` turns with the exact verified Member owner. Two guests are not the same person merely because their database `member_id` is NULL.
 
 ### 3.4 `internal/scheduler` — Timers, Recurring Reminders & Event Announcements
 
@@ -326,6 +328,7 @@ const (
     ScheduleOneShot ScheduleKind = "one_shot"
     ScheduleCron    ScheduleKind = "cron"
     ScheduleHAEvent ScheduleKind = "ha_event"
+    ScheduleMemberReturn ScheduleKind = "member_return"
 )
 
 type ScheduleSpec struct {
@@ -349,6 +352,8 @@ type Engine interface {
 
 **Invariants**:
 - Schedules persist in SQLite before spoken confirmation.
+- The hub binds a personal reminder's creator and recipient before persistence. An explicit recipient must be authorized by the request itself; phone names and service IDs are not model inputs. `member_phone` delivers only to that active Member's unique registered mobile app. `member_return` is a one-shot personal arrival, not an arbitrary subscription chosen by a model. A phone delivery failure must never fall back to a room announcement.
+- A verified personal reminder request that ends in a clarifying question without tool execution may authorize a time-only answer through one matching follow-up slot. Neither a fresh wake, a different speaker nor text recalled from memory conveys that permission. The general management schedule listing excludes private targets.
 - After HAOS reboot, missed `one_shot` timers within `5 min` fire with a brief late prefix; older expired timers transition to `missed` rather than firing stale alarms overnight.
 - Quiet-hour policy routes `normal` priority announcements to attenuated volume or morning deferral; `urgent` announcements deliver immediately.
 
@@ -670,13 +675,13 @@ CREATE INDEX idx_session_turns_member_time ON session_turns(member_id, created_a
 
 CREATE TABLE schedules (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind              TEXT NOT NULL CHECK (kind IN ('one_shot', 'cron', 'ha_event')),
+    kind              TEXT NOT NULL CHECK (kind IN ('one_shot', 'cron', 'ha_event', 'member_return')),
     title             TEXT NOT NULL,
     message           TEXT NOT NULL,
     trigger_at        TEXT, -- RFC3339 for one_shot
     cron_expr         TEXT, -- 5-field cron for recurring
-    event_rule_json   TEXT, -- JSON predicate for ha_event
-    target_scope      TEXT NOT NULL CHECK (target_scope IN ('node', 'room', 'household', 'member_presence')),
+    event_rule_json   TEXT, -- JSON predicate for ha_event or bound member_return
+    target_scope      TEXT NOT NULL CHECK (target_scope IN ('node', 'room', 'household', 'member_presence', 'member_phone')),
     target_id         TEXT NOT NULL,
     priority          TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'urgent')),
     created_by        TEXT NOT NULL,
@@ -739,6 +744,10 @@ Disabled by default; enabled via the HACS integration config flow with selectabl
 └── <UTC_TS>_<run_id>_interaction.json     # schema_version, node_id, room_id, conversation_id,
                                            # stt_text, speaker_kind, tools, reply, timings_ms, status
 ```
+
+For `direct_ws`, `collect_direct_turns` is off by default per Node. An enabled HA collector subscribes with the bridge Bearer token to `GET /api/v1/collector/direct`; neither satellite authentication nor Ingress grants access. One live subscriber receives only opted-in Turns granted during that subscription. The hub never spools raw audio to disk. A bounded in-memory queue drops excess Turns instead of blocking playback; disconnects discard queued audio. The stream uses a big-endian uint32 JSON length (0 = heartbeat), up to 256 KiB UTF-8 JSON and `pcm_bytes` raw 16 kHz mono PCM16-LE bytes. The integration writes the WAV before its sidecar. The 2 MiB WAV cap does not limit ASR.
+
+Each submitted Turn uses `run_id = hub_turn_id`. `parent_turn_id` identifies the prompting Turn of a follow-up even when identity checks require a new `hub_conversation_id`. `status` covers the whole Turn; `generation_status` and `playback_status` distinguish a generated answer from confirmed delivery. Tool records carry names, call IDs and allow/error outcomes, not arguments, provider error details or results. Timings are milliseconds: `capture_ms` spans grant to audio submission, `stt_ms` covers recognition, `generation_ms` and `ttfa_ms` come from the brain (including placeholders), `processing_ms` spans recognition through audio delivery, `ack_wait_ms` measures the wait for playback disposition, and `total_ms` spans grant to termination. Stages may overlap or be absent on failure. Wake-only acknowledgements have no command PCM; a cancelled listening window with no submission produces no artifact.
 
 This single artifact contract feeds both:
 1. **`wakeword/` retraining & false-alarm analysis** (hard negatives and missed real-room positives), and

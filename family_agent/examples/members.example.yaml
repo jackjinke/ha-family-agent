@@ -29,12 +29,14 @@ members:
   - member_id: "adult_1"
     display_name: "Adult One"
     role: "adult"
-    # Optional member-specific room tracker (e.g., BLE room presence) and fallback notify service:
-    # room_presence_entity: "sensor.adult_1_room"
+    # Use a unique HA person for arrival and this Member's own mobile app.
+    # room_presence_entity: "person.adult_1"
     # fallback_notify_service: "notify.mobile_app_adult_1"
   - member_id: "adult_2"
     display_name: "Adult Two"
     role: "adult"
+    # room_presence_entity: "person.adult_2"
+    # fallback_notify_service: "notify.mobile_app_adult_2"
   - member_id: "adult_3"
     display_name: "Adult Three"
     role: "adult"

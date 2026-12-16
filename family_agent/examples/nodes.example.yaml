@@ -22,6 +22,11 @@ acoustic_groups:
 
 nodes:
   - node_id: "node_living_sofa"
+    # Also enable the integration collector. Includes post-wake and follow-up audio.
+    collect_direct_turns: false
+    # Requires mTLS, a configured voiceprint provider and a probe-capable Node.
+    # A missing or unverifiable wake phrase can never unlock a Member Profile.
+    verify_wake_speaker: false
     room_id: "living_room"
     ha_area_id: "living_room"
     acoustic_group_id: "living_open_plan"

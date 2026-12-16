@@ -15,9 +15,10 @@ turn; hold it to toggle microphone mute. Key2 and Key3 adjust speaker volume.
    component directory from your manifest, set `firmware_components_path` to
    the correct relative or absolute path.
 2. Set the node names, add your private ESPHome secrets, and provide a local
-   microWakeWord manifest and model. `wake_phrase_label` is the identity sent
-   to the hub and collector. There is no downloaded or built-in fallback
-   model. Validate with `uv run --with 'esphome==2026.10.1' esphome config node.yaml`.
+   microWakeWord manifest and model. `wake_phrase_label` is the phrase label
+   sent to the hub and collector, not a speaker identity. There is no
+   downloaded or built-in fallback model. Validate with
+   `uv run --with 'esphome==2026.10.1' esphome config node.yaml`.
 3. For `direct_ws`, set `direct_ws_url` and register the node on the hub.
    Authenticate with `direct_ws_token` or with both
    `direct_ws_client_cert_path` and `direct_ws_client_key_path`. For mutual

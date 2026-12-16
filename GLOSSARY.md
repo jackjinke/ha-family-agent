@@ -28,11 +28,19 @@ _Avoid_: Wake event, trigger
 The time-bounded selection of the single **Node** with the strongest measured speech signal above local noise floor (typically closest to the speaker) within an **Acoustic Group**, issuing a time-bounded lease and cancelling competing **Wake Claims** silently.
 _Avoid_: Election, leader selection, deduplication
 
+**Wake Probe**:
+A short sample of the wake phrase from the winning **Node**, used only as preliminary speaker evidence for the first command. It is neither a command nor authorization.
+_Avoid_: Enrollment, verified speaker
+
 ## People, Identity & Access
 
 **Member**:
 An enrolled person in the **Household** assigned a **Role** and an isolated personal **Memory Scope**.
 _Avoid_: User, profile, account, person
+
+**Member Profile**:
+The settings and bindings for one **Member**, including **Role**, speaking preferences, optional account and personal notification destination. An account or phone is not required for membership.
+_Avoid_: Voiceprint, device owner
 
 **Role**:
 A behavioral and permission category assigned to a **Member** (`adult`, `senior`, `child`) that shapes spoken tone, listening cadence, and allowed actions.

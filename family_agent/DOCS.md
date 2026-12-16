@@ -34,6 +34,8 @@ Use **Member voiceprints** to preview, enroll or remove approved single-speaker 
 6. Assign each voice satellite device to its Home Assistant **Area**; the hub dynamically resolves live satellite areas for prompt location, room memory scopes, `/api/v1/nodes`, and turn audit records.
 
 Open **Family Agent** in the Home Assistant sidebar to review pipeline safety warnings before using voice control.
+
+For `direct_ws` diagnostics, enable the integration collector **and** set `collect_direct_turns: true` on each participating node in `nodes.yaml` (default `false`). Restart the add-on. The integration stores each submitted command and follow-up as a WAV plus a matching trace including transcript, reply, tool decisions, timing and playback status. Protect the destination and the add-on API token: the live feed contains private audio. See the [deployment guide](https://github.com/jackjinke/ha-family-agent/blob/main/docs/DEPLOYMENT.md) for limits and verification.
 ## Direct Satellite WebSocket TLS (`:8443`)
 
 Enable `lan_server.enabled: true` in `hub.yaml` with a CA-signed TLS server certificate (`cert_file` / `key_file`, generated via `scripts/gen-node-pki.sh`) to serve `wss://<hub-lan-ip>:8443/ws/node` for `direct_ws` satellites (`proximity_wake` SNR arbitration, optional Stage 2 `wake_verify`, deterministic `FollowUpStart` continuation, latency-aware Flash `local_cue` playback including `thinking`, `thinking_pulse`, `turn_error`, and `wake_ack`, and generation-fenced audio streaming). Set `client_ca_file` and `require_mtls: true` to authenticate satellites by per-node mTLS client certificates.

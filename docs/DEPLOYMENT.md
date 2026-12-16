@@ -46,7 +46,7 @@ Key settings in `hub.yaml`:
   - `thinking_grace_ms: 1000` triggers the `thinking` cue if ASR completes and 1 s passes without text or a tool call (cancelled immediately once text or a tool call arrives).
   - `grace_ms: 800` triggers spoken `checking_device` / `checking_info` only when a tool call itself runs slower than 800 ms.
   - Disk-cached WAVs under `/data/placeholders/` are content-addressed by `(tts_model, tts_voice, phrase)` so edits auto-invalidate stale audio.
-- **`memory.same_node_window_seconds`**: Defaults to `0` (strict per-wake isolation). Set e.g. `120` to carry recent `normal`-sensitivity turns from the same satellite fenced by speaker authority across back-to-back wakes.
+- **`memory.same_node_window_seconds`**: Defaults to `0` (strict per-wake isolation). Set e.g. `120` to carry only the same verified Member's recent `normal` turns across fresh wakes on that satellite. Guests and ambiguous voices do not carry history between wakes.
 
 Validate your overlay offline before deploying:
 
@@ -55,6 +55,32 @@ Validate your overlay offline before deploying:
 ```
 
 ---
+
+### Member profiles and private reminders
+
+1. Use `members.yaml` to seed one record per person. Bind each adult to their own HA user ID, a unique `fallback_notify_service` (`notify.mobile_app_…`), and a unique `room_presence_entity` (a `person.…` entity for arrival events). A child can have neither an HA login nor a phone. On restart the seed does **not** overwrite existing records. Check or edit the effective bindings under **Family Agent → Household Members**. Never share a phone between profiles.
+2. A mapped HA chat uses its authenticated user, not a spoken name. Stock Assist satellites do not identify the person by the device account. To recognize voices on `direct_ws`, configure a local provider. `spectral` is a lightweight baseline, not strong authentication. For an optional offline model see [speaker setup](voiceprint.md). Enroll only after permission and testing: **Member voiceprints → Enroll a voice sample**, select a member, listen to a clean single-speaker WAV, confirm, then submit. The hub stores model-specific embeddings in SQLite, not the enrollment audio. Remove samples there to revoke them. Secure the database, backups, admin access and any separate collector recordings.
+3. For paired verification configure mTLS, set `direct_ws_wake_probe: true` in the private satellite substitutions and `verify_wake_speaker: true` on the matching hub node. Enroll separate examples of normal commands **and** the short wake phrase. Neither pre-wake uploads nor NAS storage are required. The winner sends up to 1.6 seconds of recent audio only when requested. A missing or unverified probe (including a button start) cannot unlock a profile. A clear disagreement or loss of a verified speaker stops the request; wake again and give the complete instruction. With the option off, command-only recognition is still available. Recheck registration and rejection when changing model versions. Recordings and synthesized voices can spoof voice recognition; do not use this to remove guard restrictions.
+4. “Remind me” targets the verified speaker's personal mobile device, **not** the current room. “Remind me when I get home” uses a transition on that member's bound tracker. Explicit timers, room announcements and authorized household announcements are separate. For another recipient give their exact display name; restrictions still apply. If the intended member or destination cannot be verified, do not work around the denial by sharing a phone or granting wider access.
+5. Before enabling a new model verify each member, guests, two different people alternating at the same node, a missing phone and a revoked profile. Test a non-sensitive reminder and confirm only the intended device receives it. Keep test recordings, evaluation manifests and weights outside Git, including any private configuration repository.
+
+Back up the hub's private data before upgrading. The schedule table is upgraded in place. The general schedules view excludes personal targets. Administrators with access to diagnostics, raw audits, collector storage or backups may still see transcripts and reminder content; protect those channels separately. Upgrading does not enroll recordings or change who receives existing reminders.
+
+### Offline speaker checks
+
+Run `go run ./cmd/voiceprint-eval -config-dir "$WORK/config" -manifest "$WORK/review.json"` from `family_agent/`. Use a workstation copy of the four files with a locally runnable provider path and the intended model, threshold and margin. The evaluator does not connect to HA or use the live SQLite database. It enrolls in memory only and prints aggregate results. Keep all inputs and outputs in a private workspace.
+
+`review.json` has `enrollment` (a list of samples) and `trials` (a list of objects with `wake` and `command` samples). Each sample has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `file` | Local WAV path relative to the manifest directory. Trim a wake sample to at most 2 seconds. |
+| `sha256` | Lowercase digest of the exact reviewed WAV, for example `command_audio.wav_sha256` in a collector sidecar. |
+| `source_group` | Original recording session. Keep all cuts and derivatives from one session in the same split. |
+| `member_id` | Reviewed roster ID. Use `""` only for an unknown test speaker. |
+| `approved` | Set to `true` only after listening and obtaining permission for speaker verification. |
+
+Test each member across days with a fresh wake phrase **and** command, plus strangers and mixed-speaker pairs. Do not assign truth labels from the detector, ASR, a claimed name or the hub's decision. Repeated PCM and shared enrollment/test groups invalidate the run. A wrong-person acceptance or missing known/unknown/handoff class returns nonzero. A clean exit does **not** certify accuracy: review correct and rejected counts for each role, including children, and require independent evidence before use. Do not tune on the final test set.
 
 ## 2. Generate LAN PKI (for `direct_ws` Satellites)
 
@@ -99,6 +125,14 @@ Place `ca.crt`, `server.crt`, and `server.key` in `<private-config>/certs/` (mou
 
 ---
 
+### Collect direct commands and follow-ups (optional)
+
+Update both the Add-on and the HACS integration, then restart Core to load the integration. Enable the integration's collector and select a private destination. In `nodes.yaml`, set `collect_direct_turns: true` **only on consenting nodes** and restart the Add-on. The default is `false`; no new satellite firmware or storage credentials on the hub are needed. Use a trusted internal network or TLS for the bridge: the Add-on bearer token can subscribe to live command audio from opted-in nodes.
+
+Each submitted command, including each follow-up, produces a `_command.wav` and a matching `_interaction.json` under `<node_id>/<UTC date>/`. Check `parent_turn_id` to follow a prompt and answer, and `hub_conversation_id` for the conversation the hub actually used. A wake-only cue has a trace but no command WAV. The collector retains valid audio even on speech recognition errors; it does not record abandoned listening windows. WAVs over 2 MiB are skipped, not truncated. Check `command_capture_skipped` and the collector storage error sensor.
+
+These files can contain private speech and replies. Limit access and set a retention policy on the destination. Disabling the integration collector stops new collection; it does not delete existing files. There is no backfill after a disconnection or a storage outage. Pre-wake uploads remain a separate firmware option.
+
 ## 5. Flash ESP32-S3 Satellite Firmware (Optional `direct_ws`)
 
 See [`firmware/README.md`](../firmware/README.md) for board wiring, encrypted OTA, and Flash cue details. Quick steps:
@@ -122,6 +156,10 @@ uv run --with "esphome==2026.10.1" esphome run /path/to/private/node.yaml
 Follow [`wakeword/README.md`](../wakeword/README.md) starting from `wakeword/recipe.example.yaml` (replace `"Hey Agent"` and its confusables with your own wake phrase in a private workspace) to calibrate thresholds, evaluate a sealed held-out test split, export `manifest.json` + `model.tflite`, and score physical HIL bench/soak runs.
 
 ---
+
+For a `direct_ws` node with a local scalar model, you can set `personal_wake_path: models/personal.local.json` in the private overlay. Use the [calibrated bank format](../firmware/README.md#personal-wake-matching-optional-direct_ws). One scalar model remains active; this does not authenticate anyone or enable recording. Validate the configuration and compile locally. Before changing the running node, check signed-image rollback and test mute, wake, playback, rearm and latency on hardware. Clearing the option and rebuilding restores stock wake behavior. Protect every image and build directory as private voice-derived data.
+
+For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a private `wake_v8_model_path` alongside the scalar manifest. Only the scalar detector can initiate a conversation in this mode. Compare held-out speech by speaker group, continuous ambient incidents and near misses, and measure on-device latency, audio loss and heap headroom before moving to `active` on `direct_ws`. Do not reuse scalar thresholds, treat a child-head detection as enrollment or assume a successful build proves real-time performance. See [firmware options](../firmware/README.md#optional-v8-wake-model).
 
 ## 7. Post-Deployment Verification Checklist
 

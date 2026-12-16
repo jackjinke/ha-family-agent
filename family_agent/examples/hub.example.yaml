@@ -73,6 +73,7 @@ lan_server:
   # Set require_mtls: true to reject token-only nodes and enforce client certs.
   # client_ca_file: "/config/certs/ca.crt"
   require_mtls: false
+  # For verify_wake_speaker, enable mTLS and configure the client CA above.
   # Single-node households may use node_token_env; multi-node households should
   # assign per-node secrets via node_token_envs (or mTLS client certs with CN == node_id).
   node_token_env: "FAMILY_AGENT_NODE_TOKEN"
