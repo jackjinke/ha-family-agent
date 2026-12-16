@@ -28,18 +28,34 @@ turn; hold it to toggle microphone mute. Key2 and Key3 adjust speaker volume.
    `direct_ws_url` blank to use native Home Assistant Assist. A direct node
    does not bypass arbitration if another node wins or the hub is unreachable.
    Trying to start a turn without the hub pulses the error light.
-4. **Built-in Flash audio cues (`local_cue`)**: `proximity_wake` compiles two
+4. **Built-in Flash audio cues (`local_cue`)**: `proximity_wake` compiles four
    soft non-verbal PCM16 earcons directly into Flash `.rodata` (0 bytes extra
-   RAM): `thinking` (280 ms two-note drop for 1 s LLM wait) and a default
-   `wake_ack` chime. To override them or bake spoken tool bridges locally with
-   zero network audio transfer, add a `proximity_wake: cues:` map pointing to
-   local 16-bit PCM WAV files (`wake_ack`, `checking_device`, `checking_info`,
-   or `thinking`). ESPHome trims leading/trailing silence at compile time and
-   advertises all packed keys in `local_cues` on `hello`.
-5. **Anti-interrupt wake pause**: after a wake word, the firmware waits up to
-   1.30 s (extending up to 1.70 s if voice energy hovers near the boundary)
-   before sending `wake_only` for `wake_ack`, so continuous commands with a
-   brief natural pause are never cut off mid-syllable.
+   RAM): a softer `thinking` (300 ms two-note drop for 1 s LLM wait),
+   `thinking_pulse` (160 ms pulse at 5 s and every 4 s during slow MCP tools),
+   `turn_error` (300 ms descending tone played locally if a turn fails during
+   `PROCESSING` before any audio has played), and a default `wake_ack` chime
+   (220 ms). To override them or bake spoken tool bridges locally with zero
+   network audio transfer, add a `proximity_wake: cues:` map pointing to local
+   16-bit PCM WAV files (`wake_ack`, `checking_device`, `checking_info`,
+   `thinking`, `thinking_pulse`, or `turn_error`). ESPHome trims
+   leading/trailing silence at compile time and advertises all packed keys in
+   `local_cues` on `hello`. When real TTS `audio_frame`s arrive, the node
+   discards any unstarted queued placeholder chunks so the answer plays
+   immediately.
+5. **Wake pause, `CLAIMING` pre-buffer, and local `wake_ack`**:
+   - During `CLAIMING` (while awaiting multi-node arbitration or Stage 2
+     verification), the node records into a 1.0 s (32 KB) PSRAM ring
+     pre-buffer. On `wake_grant`, buffered audio feeds WebSocket capture and
+     command VAD so first syllables are never clipped; on `wake_yield` or
+     cancel, it is discarded.
+   - After a wake word (`command_vad.h`), normal wake waits `700 ms`
+     (extending up to `960 ms` near the voice threshold) and gentle VAD waits
+     `1000 ms` (extending up to `1300 ms`; `min_end_silence` remains
+     `1600 ms`) before declaring `WAKE_ONLY`.
+   - On `WAKE_ONLY`, the node queues its local Flash `wake_ack` cue
+     immediately and sends `local_ack_played: true` in `audio_end`, so the hub
+     omits a duplicate `local_cue("wake_ack")` and returns `turn_done`
+     (`continue_conversation: true`).
 6. Wake recording is opt-in: set both `wake_upload_url` and
    `wake_upload_token` to enable uploads. Use an HTTPS collector and set
    `wake_upload_ca_cert_path` if it uses your LAN CA. For passive near misses,
@@ -47,6 +63,90 @@ turn; hold it to toggle microphone mute. Key2 and Key3 adjust speaker volume.
    `wake_word: "__near_miss__"`. Without this second manifest, only full wake
    events are collected. Microphone mute and OTA suspend wake capture and
    discard pending uploads.
+   These settings control pre-wake uploads only. To save submitted `direct_ws`
+   commands and follow-ups, enable the HA integration collector and set
+   `collect_direct_turns: true` for that node in the hub's `nodes.yaml`.
+   The hub uses the same audio it sends for recognition; no OTA is needed.
+
+## Personal wake matching (optional, `direct_ws`)
+
+Keep `wake_v8_mode: scalar`. Set `personal_wake_path: models/personal.local.json` in a **private** node manifest. Leave it empty for stock ESPHome behavior. This option is independent of wake probes and recording uploads. It cannot be combined with multi-head active or shadow mode.
+
+One scalar detector and the matcher consume the same 40 quantized frontend bins every 10 ms. The matcher scores a complete 30 ms stride against four phrase lengths (0.90–1.44 s). A matching pronunciation can request a wake and a longer command pause, never a member identity, role or reminder destination. The same microphone mute, recent-voice check and hub arbitration apply. A simultaneous hit issues just one wake. When uploads are enabled, near misses use the scalar sliding average above the candidate cutoff (default 115), not another interpreter. No separate near-miss model is loaded in this mode.
+
+The descriptor contains three fields: `format` = `frame-cosine-v1`, `model_sha256` = SHA-256 of the local scalar `.tflite` bytes and `bank_sha256` = SHA-256 of `personal.local.bin` alongside the descriptor. Use lowercase hex. The build rejects missing or inconsistent artifacts. The bank contains 1–12 consecutive 16×20 signed INT8 templates (`MAX_TEMPLATES = 12`), then one little-endian float32 cutoff in `(0,1)` per template, in the same order. For each reviewed interval:
+
+1. Run the same continuous 16 kHz mono microWakeWord frontend and group every three frames. Average the six values for each adjacent pair of bands, then subtract that stride's mean.
+2. Sample 16 evenly spaced frames including both endpoints (round to nearest). Subtract the temporal mean per band. Scale the template by `127 / max(abs(value))` and round. Reject silent examples. The score is the mean of 16 frame cosine similarities, with each norm floored at one.
+3. Calibrate each cutoff against negative audio at several stride offsets. Use different recordings for enrollment and evaluation, check unseen speakers and noise separately, and retest the **entire** bank after changes. Never enroll automatically or use a wake match to authorize a command.
+
+Keep both files, recordings, logs, generated C++ and firmware images out of **all** Git repositories. Signing does not conceal their contents. To revoke, remove the entry and recalibrate, or clear `personal_wake_path` to disable matching. Rebuild and replace device and rollback images; deleting a local file does not remove an embedded template.
+
+Offline checks with synthetic inputs (no household data):
+
+```bash
+c++ -std=c++17 -O2 firmware/tests/personal_wake_trace.cpp -o /tmp/personal-wake-trace && /tmp/personal-wake-trace
+```
+
+## Optional V8 wake model
+
+The default `wake_v8_mode: scalar` runs the stock ESPHome scalar detector.
+For V8, set `wake_v8_model_path` to a private local `.tflite` and select a mode:
+
+- `shadow`: keep `wake_model_path` pointing to the current scalar manifest.
+  The two models consume the same 40-bin, 10 ms microWakeWord frontend.
+  Only the scalar model can wake the node. Set `logger.level: DEBUG` to see
+  the V8 decisions and their three smoothed scores. If V8 inference fails or
+  cannot keep pace, scalar wake continues. Start evaluation here.
+- `active`: run one V8 interpreter and omit the scalar model. This mode
+  requires `direct_ws` for local command VAD. Both general and child
+  pronunciation can wake the node. When the child head passes, the command
+  VAD uses a gentler energy threshold, allows 1.00 s for command onset
+  (up to 1.30 s near the voice threshold), and requires at least 1.60 s
+  of end-of-speech silence. Follow-ups
+  and manual button starts use normal VAD. Pronunciation is not identity.
+
+The model input is `INT8 [1,3,40]` with quantization `26/255, -128`, with
+one inference per three feature steps. Its single `UINT8 [1,3]` output
+has scale `1/256`, zero point `0`, and order **general, child, confusable**.
+Each head uses the mean of the latest four outputs. A wake head must
+strictly exceed its cutoff; a confusable score strictly above its cutoff
+vetoes both wake heads. V8 replaces `nearmiss_model_path`: the existing
+opt-in collector treats below-wake and vetoed candidates as near misses.
+In shadow, V8 detections are near-miss candidates too; a scalar wake in
+the collector's holdoff window supersedes them.
+
+`wake_v8_general_cutoff`, `wake_v8_child_cutoff`, `wake_v8_confusable_cutoff`,
+and `wake_v8_candidate_cutoff` are integer thresholds from 0 to 255.
+The defaults (220, 220, 180, 115) are starting values, not calibration.
+Set the candidate cutoff lower than both wake cutoffs. The default
+`wake_v8_tensor_arena_size` is 98,304 bytes; adjust it only if the model
+needs a different arena. Compiling an image does not validate on-board
+latency, detection accuracy, or arena size.
+
+## Optional direct WebSocket wake probe and candidate verification
+
+`direct_ws_wake_probe: true` enables a separate, temporary 1.6 s pre-wake
+buffer of 16 kHz mono PCM16 in PSRAM. It does not enable the recording
+collector. When claiming an acoustic wake (`wake_claim`), the node freezes
+the buffer and embeds the raw little-endian PCM16 inline as `pcm16_b64`
+alongside `confidence` (`"confident"` or `"candidate"`). This lets the hub
+run Stage 2 `wake_verify` before arbitration and, when `verify_wake_speaker:
+true`, reuse that probe for speaker verification without requesting a second
+post-grant `wake_probe` upload. If a `wake_grant` explicitly requests
+`wake_probe: true` without an inline probe, the node falls back to sending
+one post-grant `wake_probe` text message carrying `turn_id`, `lease_id`,
+`generation`, and `pcm16_b64` before command audio. The node discards the
+buffer on mute, cancellation, or lost arbitration. Manual starts and
+follow-ups do not send a probe. No score or probe result changes the node's
+wake authority; the hub handles identity verification separately.
+
+Set `wake_candidate_verify: true` (board default `false`, requires
+`direct_ws_wake_probe: true` and hub `wake_verify.enabled: true`) to forward
+candidate wake detections with `confidence: "candidate"` for silent Stage 2
+verification. During candidate claims, the node gives no audio or LED
+feedback until `wake_grant`, and unverified candidates silently yield.
+
 ## Encrypted ESPHome OTA
 
 The board accepts updates through ESPHome's native OTA listener:

@@ -28,7 +28,9 @@ speech:
   tts_model: "mimo-v2.5-tts"
   tts_voice: "mimo_default"
   placeholder:
-    # Spoken tool-call bridge threshold (only fires if a tool call runs longer than grace_ms).
+    # Spoken tool-call bridge threshold for normal read tools (ha_get_state, schedule_list).
+    # Fast HA/memory/schedule mutations omit spoken bridges; slow MCP tools emit immediately
+    # and pulse `thinking_pulse` (at 5 s, then every 4 s).
     grace_ms: 800
     # Trigger the `thinking` cue if ASR completes and 1 s passes without text or a tool call.
     # Satellites advertising `thinking` in `local_cues` play their built-in non-verbal Flash chime.
@@ -83,3 +85,33 @@ voiceprint:
   adapter: "spectral"
   threshold: 0.80
   margin: 0.08
+  # For a provisioned offline ONNX helper, use adapter "onnx_cmd" instead of "spectral".
+  # Include "--daemon" for a persistent NDJSON worker (avoids ONNX cold start per call)
+  # and optional SenseVoice flags for local Stage 2 wake verification:
+  # command: "/opt/family-agent/voiceprint/embed"
+  # args:
+  #   - "--daemon"
+  #   - "/config/voiceprint/model.onnx"
+  #   - "<verified-model-sha256>"
+  #   - "--asr-model"
+  #   - "/config/voiceprint/sensevoice.onnx"
+  #   - "--asr-tokens"
+  #   - "/config/voiceprint/tokens.txt"
+  #   - "--asr-sha256"
+  #   - "<verified-asr-model-sha256>"
+  #   - "--asr-lang"
+  #   - "zh"
+  #   - "--asr-threads"
+  #   - "2"
+  # model_version: "sherpa-onnx-1.12.27:sha256:<verified-model-sha256>"
+  # Calibrate threshold and runner-up margin for the actual model and room.
+
+wake_verify:
+  enabled: false
+  # Requires voiceprint.enabled: true, adapter: "onnx_cmd", --daemon, and --asr-* flags above.
+  # model_version: "sherpa-onnx-1.12.27:sha256:<verified-asr-model-sha256>"
+  # Go regexes matched against lowercased alphanumeric/letter-only transcript:
+  # accepted_patterns:
+  #   - "heyagent"
+  timeout_ms: 800
+  require_when_media_playing: false

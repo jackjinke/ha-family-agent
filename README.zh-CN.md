@@ -16,10 +16,14 @@
 - **多房间与大区多节点就近唤醒**：支持在客厅/餐厅等开放大区放置多个 **节点（Node）** 并编入同一个 **声学邻近组（Acoustic Group）**，按相对本底噪声的最高语音信噪比（SNR，通常即离说话人最近）仅激活单个节点。
 - **多成员扩展与未注册开放唤醒**：支持按表自由扩展家庭 **成员（Member）** 与 **角色（Role：`adult` / `senior` / `child`）**，提供差异化语速、停顿容忍、权限裁剪与个人记忆隔离；同时保证**未注册声音（`Unenrolled`）**只要准确唤醒即可安全使用家庭共享能力，绝不泄露个人隐私记忆。
 - **默认拒绝的 Home Assistant 安全守卫**：所有设备控制必须经过声明式 **守卫策略（Guard Policy：`ha-policy.yaml`）**——默认禁止原始 `lock` / `cover` / `camera` / `alarm_control_panel` 操作，强制参数不变量（如灯光平滑过渡 `transition: 0.5`），并将门窗互锁等敏感动作限定在已批准的受控脚本内。
-- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合静态 KV 缓存友好系统指令、Go `text/template` 家庭上下文与续轮状态增量、流式 TTS，以及零网络音频传输的固件 Flash 内置提示音（`local_cue`：ASR 后 1 秒柔和非人声轻提示音 + 可选内置 `wake_ack` 与慢工具过渡语）。
+- **自然低延迟语音体验**：采用 OpenAI **Responses API**（`/v1/responses`）流式回合引擎，配合静态 KV 缓存友好系统指令、Go `text/template` 家庭上下文与续轮状态增量、流式 TTS、按延迟分级的工具反馈（快速设备/记忆/日程操作静默执行，慢速 MCP 工具附带 `thinking_pulse` 心跳并抑制尾随过渡语），以及零网络传输的 ESP32 Flash 提示音（`thinking`、`thinking_pulse`、`turn_error`、`wake_ack`）与 1 秒 `CLAIMING` 预缓冲。
 - **闭环唤醒词与安全固件工作流**：同仓提供通用 Waveshare ESP32-S3 ESPHome 固件包（采用 ESPHome 内置 Noise 加密 OTA、可选零 eFuse RSA-3072 固件签名校验与双分区 `safe_mode` 自动回滚）、可选开启的音频/交互诊断采集器，以及 Recipe 驱动的 `microWakeWord` 训练、验证集校准与物理硬件在环（HIL）评测套件。
 
 ---
+
+**唤醒和身份分开判断。** 可选的多头模型负责识别不同发音，不推断成员身份。Hub 可在本地核对唤醒词与命令的说话人，验证后按成员加载上下文，将个人提醒发往本人绑定的手机。追问时换人不能接手上一位的个人指令。参见[配置与验收](docs/DEPLOYMENT.md#member-profiles-and-private-reminders)和[架构决策](docs/adr/0004-wake-evidence-and-personal-delivery.md)。默认镜像不含可选的声纹程序及权重。
+
+`direct_ws` 卫星也可在单个标量模型之外[匹配最多 12 组经确认的个人发音](firmware/README.md#personal-wake-matching-optional-direct_ws)（无需第二个神经网络），并可搭配常驻 `--daemon` ONNX 辅助进程实现无冷启动声纹识别及面向候选唤醒或环境媒体播放的二阶段离线 ASR 唤醒校验（`wake_verify`）。模型、模板和编译产物均需私密保存。
 
 ## 架构总览
 

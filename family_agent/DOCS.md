@@ -8,8 +8,8 @@ Put the four required YAML files in `/addon_configs/<slug>/` on your Home Assist
 
 | File | What to configure |
 | --- | --- |
-| `hub.yaml` | Household language/timezone, optional Go prompt/state templates, LLM & speech/placeholder settings, LAN TLS, and voiceprint |
-| `nodes.yaml` | Voice satellites, acoustic groups, fallback room/area IDs, quiet hours, and default VAD silence |
+| `hub.yaml` | Household language/timezone, optional Go prompt/state templates, LLM & speech/placeholder settings, LAN TLS, voiceprint, and `wake_verify` |
+| `nodes.yaml` | Voice satellites, acoustic groups, fallback room/area IDs, quiet hours, default VAD silence, and optional ambient media entities (`ambient_media_entities`, `ambient_media_inactive_switches`) |
 | `members.yaml` | Household members and the policy for unenrolled voices |
 | `ha-policy.yaml` | Which Home Assistant domains, entities (`entity_rules`), room/node-scoped allowlists (`scope`, `allowed_rooms`, `allowed_nodes`), parameter invariants, and approved scripts the hub may use |
 | `prompt.tmpl` / `state.tmpl` | Optional Go `text/template` files for custom household instructions and extra state lines |
@@ -17,6 +17,13 @@ Put the four required YAML files in `/addon_configs/<slug>/` on your Home Assist
 Start from the [example files](https://github.com/jackjinke/ha-family-agent/tree/main/family_agent/examples), removing `.example` from each filename. Every example uses neutral placeholders (`Example Home`, `living_room`, `192.0.2.x`, `example.invalid`)—replace them with your own settings and keep your overlays private. See [`docs/DEPLOYMENT.md`](https://github.com/jackjinke/ha-family-agent/blob/main/docs/DEPLOYMENT.md) for the complete end-to-end guide.
 
 In the add-on's **Configuration** tab, leave `config_dir` at `/config` and `log_level` at `info` unless you need to change them. Enter `api_token`, optional `node_token` (for `direct_ws` satellites), `llm_api_key`, and `speech_api_key` there. Keep keys out of the overlay files and version control. Save and start the add-on; restart it after changing the overlays.
+
+## Member profiles and reminders
+
+Seed profiles in `members.yaml`. Existing records are not overwritten: use **Household Members → Edit** to confirm each HA user ID, personal phone (`notify.mobile_app_…`) and arrival tracker (`person.…`). No HA login is required for a child. A personal reminder uses the verified member's phone, not a nearby speaker or another family member. A local timer is a separate request.
+
+Use **Member voiceprints** to preview, enroll or remove approved single-speaker WAV samples. Enrollment is separate from wake training and NAS collection. For paired wake and command verification, use mTLS, enable the satellite's probe option and set `verify_wake_speaker: true` in `nodes.yaml`; when `wake_claim` carries an inline wake probe (`pcm16_b64`), the hub reuses it without a second post-grant upload. A speaker change requires a fresh request. The default image does not ship a speaker model. Read [provider setup](https://github.com/jackjinke/ha-family-agent/blob/main/docs/voiceprint.md) before configuring `--daemon` voiceprint or optional Stage 2 `wake_verify` offline ASR. Protect the SQLite database and backups like other biometric data.
+
 ## Connect Home Assistant Assist
 
 1. In HACS, add `https://github.com/jackjinke/ha-family-agent` as a custom repository of type **Integration**, install **HA Family Agent**, and restart Home Assistant.
@@ -29,6 +36,6 @@ In the add-on's **Configuration** tab, leave `config_dir` at `/config` and `log_
 Open **Family Agent** in the Home Assistant sidebar to review pipeline safety warnings before using voice control.
 ## Direct Satellite WebSocket TLS (`:8443`)
 
-Enable `lan_server.enabled: true` in `hub.yaml` with a CA-signed TLS server certificate (`cert_file` / `key_file`, generated via `scripts/gen-node-pki.sh`) to serve `wss://<hub-lan-ip>:8443/ws/node` for `direct_ws` satellites (`proximity_wake` SNR arbitration, deterministic `FollowUpStart` continuation, zero-network Flash `local_cue` playback, and generation-fenced audio streaming). Set `client_ca_file` and `require_mtls: true` to authenticate satellites by per-node mTLS client certificates.
+Enable `lan_server.enabled: true` in `hub.yaml` with a CA-signed TLS server certificate (`cert_file` / `key_file`, generated via `scripts/gen-node-pki.sh`) to serve `wss://<hub-lan-ip>:8443/ws/node` for `direct_ws` satellites (`proximity_wake` SNR arbitration, optional Stage 2 `wake_verify`, deterministic `FollowUpStart` continuation, latency-aware Flash `local_cue` playback including `thinking`, `thinking_pulse`, `turn_error`, and `wake_ack`, and generation-fenced audio streaming). Set `client_ca_file` and `require_mtls: true` to authenticate satellites by per-node mTLS client certificates.
 
 ESP32-S3 satellites use ESPHome's built-in Noise-encrypted OTA (`ota: platform: esphome`, `encryption:`) with optional zero-eFuse RSA-3072 `signed_ota_verification` and `safe_mode` rollback.

@@ -36,6 +36,13 @@ nodes:
     # never proves a specific member's presence).
     occupancy_entity: "binary_sensor.living_room_occupancy"
     assist_entity_id: "assist_satellite.node_living_sofa"
+    # Optional ambient media context for hub wake_verify.require_when_media_playing:
+    # Confident wakes run Stage 2 while a listed media entity is active (unmuted, volume > 0)
+    # and none of ambient_media_inactive_switches is "on".
+    # ambient_media_entities:
+    #   - "media_player.living_tv"
+    # ambient_media_inactive_switches:
+    #   - "switch.living_tv_art_mode"
 
   - node_id: "node_living_dining"
     room_id: "living_room"

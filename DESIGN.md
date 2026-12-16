@@ -138,16 +138,19 @@ type QuietWindow struct {
 // NodeProfile describes spatial placement, acoustic grouping, privacy ceiling, and UX pacing defaults.
 // Rooms NEVER confer speaker authority.
 type NodeProfile struct {
-    NodeID              string
-    RoomID              string
-    HAAreaID            string
-    AcousticGroupID     string
-    PrivacyLevel        PrivacyLevel
-    DefaultSpeechPace   string // "normal" | "clear_slow"
-    DefaultVADSilenceMS int
-    QuietHours          QuietWindow
-    OccupancyEntity     string // anonymous room occupancy (skip empty rooms only; never proves a member)
-    AssistEntityID      string // HA assist_satellite.* entity for announcements
+    VerifyWakeSpeaker            bool
+    NodeID                       string
+    RoomID                       string
+    HAAreaID                     string
+    AcousticGroupID              string
+    PrivacyLevel                 PrivacyLevel
+    DefaultSpeechPace            string // "normal" | "clear_slow"
+    DefaultVADSilenceMS          int
+    QuietHours                   QuietWindow
+    OccupancyEntity              string   // anonymous room occupancy (skip empty rooms only; never proves a member)
+    AssistEntityID               string   // HA assist_satellite.* entity for announcements
+    AmbientMediaEntities         []string // media entities checked by wake_verify.require_when_media_playing
+    AmbientMediaInactiveSwitches []string // switches that suppress ambient media checks when "on"
 }
 
 // WriteAuthority is server-derived from identity + node and constrains all memory mutations and curation.
@@ -261,6 +264,10 @@ type Resolver interface {
 
 **Invariants**:
 - **Open-wake guarantee**: `Resolve` never rejects an utterance due to unknown speaker.
+- **Personal wake**: a private pronunciation bank (up to `MAX_TEMPLATES = 12` 4-window frame-cosine templates in Flash) can supply an additional wake signal on a scalar `direct_ws` Node. It reuses quantized acoustic features; both routes use the same Wake Arbitration. A template is not a voiceprint. Nothing about which template fired selects a Member Profile. Per-template thresholds, raw recordings and templates remain private. No enrollment or score is sent as speaker evidence.
+- **Paired verification** ([ADR 0004](docs/adr/0004-wake-evidence-and-personal-delivery.md)): `wake_claim` accepts optional `confidence` (`"confident"` | `"candidate"`) and an inline `pcm16_b64` wake probe (at most 64,000 bytes of decoded raw 16 kHz mono PCM16, no WAV header). When `verify_wake_speaker: true` is enabled and `wake_claim` already supplies `pcm16_b64`, the hub reuses that inline probe for speaker verification instead of requesting a post-grant upload; otherwise `wake_grant` requests `wake_probe: true` for one optional post-grant JSON `wake_probe` with matching `turn_id`, `lease_id`, `generation`, and `pcm16_b64`. Never append a wake probe to command ASR input, archive it as a command, or treat a wake score as an identity. Resolve while listening; retain only the preliminary result across a wake-only cue. Missing or uncertain evidence limits the first command to the restrictive policy. Recheck each spoken command in parallel with ASR. A different or unverifiable speaker after a verified one gets a neutral restart instruction, not the previous request or its tools. Cancel, disconnect, a new wake and lease expiry bound evidence lifetime.
+- **Persistent helper & two-stage wake verification (`wake_verify`)**: `voiceprint.adapter: "onnx_cmd"` supports one-shot execution and a persistent NDJSON worker (`--daemon`, handling `ping`, `embed`, and optional SenseVoice `transcribe` when configured with `--asr-model`, `--asr-tokens`, `--asr-sha256`, optional `--asr-lang`, and `--asr-threads`). Embedding signal detection applies an adaptive far-field frame threshold (`strongFrameStd=0.005`, `quietFrameStdFloor=0.0015`, `quietSpeechOverNoise=2.5`, `minActiveFrames=15`). When `hub.yaml` enables `wake_verify` (`enabled`, `model_version`, `accepted_patterns`, `timeout_ms`, `require_when_media_playing`), `candidate` claims (silent on the node until `wake_grant`) fail closed (`wake_yield`: `stage2_rejected` / `stage2_error` / `missing_probe` / `invalid_probe`), while `confident` claims bypass Stage 2 unless `require_when_media_playing` is enabled and a node's `ambient_media_entities` is actively playing (unmuted, non-zero volume, with no `ambient_media_inactive_switches` `on`)—failing open (`stage2_fail_open`) on missing probe or transcriber error.
+- **Enrollment and activation**: the existing roster is authoritative after first seeding. Profile, phone, presence, pacing and voiceprint changes take effect on subsequent resolutions. Enroll explicitly, never from a collector event or a wake training label. Helpers operate locally, with threshold and runner-up checks on model-specific embeddings. Neither a model update nor a role hint can migrate voiceprints between versions.
 - **No room-derived or self-claimed authority**:
   - `NodeProfile` supplies ONLY privacy ceilings (`PrivacyLevel`) and default UX pacing when the speaker is unknown—never elevated authority.
   - `IdentityIdentified` requires a verified signal: Phase 1 authenticated `HAUserID` mapped to a `Member`, or Phase 2 voiceprint match with `Confidence >= threshold` and clear margin over the runner-up.
@@ -430,17 +437,18 @@ type Engine interface {
   - **Curation gate**:
     - **Phase 1 (`ha_bridge`)**: HA's `ConversationEntity` receives no post-TTS playback callback; `ha_bridge` reports `PlaybackUnobserved` when the SSE stream completes cleanly without `EventError` or `ctx` cancel (and `PlaybackCancelled` / `PlaybackFailed` otherwise). Curation runs **only** when `generation_status == 'succeeded'` AND `playback_status == 'unobserved'`.
     - **Phase 2 (`direct_ws`)**: Transport owns playback and reports `PlaybackConfirmedCompleted`, `PlaybackCancelled`, or `PlaybackFailed`. Curation runs **only** when `generation_status == 'succeeded'` AND `playback_status == 'confirmed_completed'`.
-- **400 ms Placeholder Grace Timer & Cap**: At most **one** `EventPlaceholder` per turn. Fast tools (`< 400 ms`) cancel the grace timer and reply directly with zero filler; slow tools crossing `400 ms` emit `EventPlaceholder` immediately.
+- **Latency-Class Tool Feedback & Placeholder Suppression**: Tool definitions declare `LatencyClass` (`fast`, `normal`, `slow`). `fast` HA/memory/schedule mutations omit spoken bridges; `normal` read tools (`ha_get_state`, `schedule_list`) honor `speech.placeholder.grace_ms` (default `400 ms`); `slow` MCP tools emit their placeholder immediately and emit `thinking_pulse` at `5 s` and every `4 s` thereafter while running. Once `EventTextClause` arrives, `brain` and `direct_ws` suppress queued or late placeholders, and the ESP32 node discards unstarted queued placeholder chunks when real TTS `audio_frame`s arrive. If a turn fails during `PROCESSING` before any audio has played, the node plays its local Flash `turn_error` earcon.
 - **Bounded follow-ups & tool rounds**: Hard ceilings on tool rounds per turn (default `4`) and follow-up turns per `HubConversationID` (`speaker.Policy.MaxFollowUpTurns`, default `4–6`).
 
 ### 3.6 `internal/tools` — Declarative HA Safety Guards (`haguard`), Built-ins & MCP
 
 ```go
 type ToolDef struct {
-    Name        string
-    Description string
-    Parameters  json.RawMessage // strict JSON Schema object
-    Placeholder string          // default placeholder key if execution >= 400ms
+    Name         string
+    Description  string
+    Parameters   json.RawMessage // strict JSON Schema object
+    Placeholder  string          // default placeholder key for normal/slow tools
+    LatencyClass string          // "fast" | "normal" | "slow"
 }
 
 type ToolCall struct {
@@ -516,7 +524,7 @@ sequenceDiagram
   2. `stt.py` (`SpeechToTextEntity`, forwarding microphone audio to the hub's `Speech` seam—MiMo in Phase 1, streaming WS ASR in Phase 2).
   3. `tts.py` (`TextToSpeechEntity`, streaming-input capable wrapper around the hub's `Speech` seam—returning locally pre-synthesized 16 kHz MiMo WAV bytes on exact cached **Placeholder** phrase hits and forwarding normal clauses to MiMo TTS).
 - **HA Assist streaming caveat & live measurement gate**: On HA Core `2026.1+`, Assist's `pipeline.py` begins early TTS playback only when the TTS entity accepts streaming input AND HA's stream-start threshold is satisfied. A short placeholder emitted after a tool begins does not automatically trigger immediate playback if HA buffers short text deltas. Therefore, **Phase 1 acceptance is gated on measured over-the-air satellite time-to-first-audio (TTFA) for a simulated 2.5 s slow tool**, not local cache lookup time. If HA's pipeline delays short mid-turn placeholders, Phase 1 documents that exact measured floor cleanly while **Phase 2 (`direct_ws`)** drives speaker audio frames directly with deterministic `< 50 ms` placeholder start.
-- **Hardware half-duplex & continuous-dialogue boundary**: Existing single-I2S ESP32-S3 firmware operates half-duplex with a 500 ms reverb guard and hardware `Key1` cancel. Because unmodified stock ESPHome does not signal follow-up vs. fresh-wake origin to HA, Phase 1 keeps stock satellites strictly single-turn isolated (`HubConversationID` per turn) while authenticated HA UI clients support multi-turn follow-ups; deterministic continuous satellite dialogue (`FollowUpStart` vs. `WakeClaim`) lands in Phase 2 `direct_ws`, and voice barge-in during playback is deferred to an optional Phase 3 dual-I2S/AEC branch.
+- **Hardware half-duplex, `CLAIMING` pre-buffer & continuous-dialogue boundary**: Existing single-I2S ESP32-S3 firmware operates half-duplex with a 450 ms wake re-arm guard, a 120 ms post-playback follow-up settle, and hardware `Key1` cancel. During `CLAIMING`, `direct_ws` nodes buffer up to 1.0 s (32 KB) of audio in PSRAM and replay it into WebSocket capture and `command_vad` (`700/960 ms` normal wake pause, `1000/1300 ms` gentle with `1600 ms` `min_end_silence`) on `wake_grant`, discarding it on `wake_yield`/cancel so neither arbitration nor Stage 2 verification clips initial syllables. On `WAKE_ONLY`, the node queues Flash `wake_ack` immediately and sets `local_ack_played: true` in `audio_end` so the hub returns `turn_done` (`continue_conversation: true`) without repeating `local_cue("wake_ack")`. Because unmodified stock ESPHome does not signal follow-up vs. fresh-wake origin to HA, Phase 1 keeps stock satellites strictly single-turn isolated (`HubConversationID` per turn) while authenticated HA UI clients support multi-turn follow-ups; deterministic continuous satellite dialogue (`FollowUpStart` vs. `WakeClaim`) lands in Phase 2 `direct_ws`, and voice barge-in during playback is deferred to an optional Phase 3 dual-I2S/AEC branch.
 
 ---
 

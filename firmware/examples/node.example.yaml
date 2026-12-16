@@ -18,7 +18,22 @@ substitutions:
   # direct_ws_client_key_path: certs/node-client-private
   wake_phrase_label: Hey Agent
   wake_model_path: models/hey_agent.json
-  # Wake audio uploads are optional and disabled by default.
+  # Optional direct_ws pronunciation assistance with one local scalar model.
+  # Keep the descriptor and sibling .bin outside Git. Incompatible with shadow/active.
+  # personal_wake_path: models/personal.local.json
+  # Start with V8 in shadow; the scalar manifest above still controls wake.
+  # wake_v8_mode: shadow
+  # wake_v8_model_path: models/multihead.tflite
+  # wake_v8_general_cutoff: 220
+  # wake_v8_child_cutoff: 220
+  # wake_v8_confusable_cutoff: 180
+  # wake_v8_candidate_cutoff: 115
+  # Independently opt in to a pre-wake probe for hub wake verification / speaker verification.
+  # direct_ws_wake_probe: true
+  # Forward candidate wake detections silently for hub Stage 2 wake_verify (default false; requires direct_ws_wake_probe: true).
+  # wake_candidate_verify: false
+  # Pre-wake uploads are optional. Post-wake recording is configured separately
+  # in the HA integration and via collect_direct_turns in the hub's nodes.yaml.
   # wake_upload_url: 'https://example.invalid/api/ha_family_agent/collector/upload'
   # wake_upload_token: !secret wake_upload_token
   # wake_upload_ca_cert_path: certs/lan-ca.crt
