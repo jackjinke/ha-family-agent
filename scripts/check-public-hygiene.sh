@@ -81,9 +81,13 @@ done < <(find . \
     -path '*/secrets/*' \
     -o -name 'secrets.yaml' -o -name 'secrets.yml' \
     -o -name '.env' -o -name '.env.*' -o -name '*.env' \
-    -o -name '*.local.yaml' -o -name '*.local.yml' \
+    -o -name '*.local.yaml' -o -name '*.local.yml' -o -name '*.local.json' \
     -o -name '*.wav' -o -name '*.flac' -o -name '*.mp3' -o -name '*.pcm' \
     -o -name '*.tflite' -o -name '*.onnx' \
+    -o -name '*.onnx.data' -o -name '*.voiceprint' -o -name '*.embedding' \
+    -o -name '*.npy' -o -name '*.npz' -o -name '*.safetensors' -o -name '*.ckpt' \
+    -o -name '*.pt' -o -name '*.pth' -o -name '*.keras' -o -name '*.h5' \
+    -o -name '*.m4a' -o -name '*.ogg' -o -name '*.opus' -o -name '*.webm' -o -name '*.bin' \
     -o -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' -o -name '*.db-journal' \
     -o -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' -o -name '*.sqlite-journal' \
     -o -name '*.sqlite3' -o -name '*.sqlite3-wal' -o -name '*.sqlite3-shm' -o -name '*.sqlite3-journal' \
@@ -183,7 +187,7 @@ for ext in ("*.yaml", "*.yml"):
 PY
 
 # 8. Optional commit-history scan across pushed ranges (catches add-then-delete leaks and commit messages)
-FORBIDDEN_PATH_RE='(^|/)secrets/|(^|/)secrets\.ya?ml$|(^|/)\.env($|\.)|\.env$|\.local\.ya?ml$|^\.hygiene\.local$|\.(wav|flac|mp3|pcm|tflite|onnx|key|pem|db|sqlite|sqlite3)(-wal|-shm|-journal)?$'
+FORBIDDEN_PATH_RE='(^|/)secrets/|(^|/)secrets\.ya?ml$|(^|/)\.env($|\.)|\.env$|\.local\.(ya?ml|json)$|^\.hygiene\.local$|\.(wav|flac|mp3|pcm|m4a|ogg|opus|webm|tflite|onnx|onnx\.data|voiceprint|embedding|npy|npz|safetensors|ckpt|pt|pth|keras|h5|bin|key|pem|db|sqlite|sqlite3)(-wal|-shm|-journal)?$'
 for range in "${GIT_RANGES[@]}"; do
   while IFS= read -r sha; do
     [[ -z "$sha" ]] && continue

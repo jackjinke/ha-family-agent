@@ -40,6 +40,7 @@ secrets.yml
 *.env
 *.local.yaml
 *.local.yml
+*.local.json
 *.key
 *.pem
 .hygiene.local
@@ -54,6 +55,22 @@ wakeword/work/
 *.pcm
 *.tflite
 *.onnx
+*.onnx.data
+*.voiceprint
+*.embedding
+*.npy
+*.npz
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.keras
+*.h5
+*.m4a
+*.ogg
+*.opus
+*.webm
+*.bin
 
 # Editor & OS artifacts
 .DS_Store
