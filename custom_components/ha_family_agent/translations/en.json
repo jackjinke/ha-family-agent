@@ -43,7 +43,7 @@
       },
       "collector": {
         "title": "Satellite audio collector",
-        "description": "Off by default. If enabled, the collector stores pre-wake uploads and records Assist satellite command audio and interaction details, including transcripts and replies. It does not record phone or browser Assist runs. Choose storage with restricted access.",
+        "description": "Off by default. If enabled, the collector stores pre-wake uploads and records satellite command audio, transcripts, replies, tool activity, and timings. On direct-connected satellites opted in on the hub, this also includes follow-up audio and details. It does not record phone or browser Assist runs. Choose storage with restricted access.",
         "data": {
           "collector_enabled": "Enable satellite recording",
           "collector_backend": "Storage backend"

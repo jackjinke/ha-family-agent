@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
-from struct import pack_into
+from struct import pack, pack_into
 from string import Formatter
 import sys
 from types import ModuleType, SimpleNamespace
@@ -23,10 +23,10 @@ import pytest
 INTEGRATION = Path(__file__).resolve().parents[1]
 with pytest.MonkeyPatch.context() as import_path:
     import_path.syspath_prepend(str(INTEGRATION.parent.parent))
-    from custom_components.ha_family_agent import async_setup_entry, async_unload_entry
-    from custom_components.ha_family_agent.collector import get_collector
+    from custom_components.ha_family_agent import async_setup_entry, async_unload_entry, hub_client
+    from custom_components.ha_family_agent.collector import direct, get_collector
     from custom_components.ha_family_agent.collector.collector import WakeAudioCollector
-    from custom_components.ha_family_agent.collector.const import UPLOAD_API_PATH
+    from custom_components.ha_family_agent.collector.const import MAX_AUDIO_BYTES, UPLOAD_API_PATH
     from custom_components.ha_family_agent.collector.storage import (
         LocalStorageBackend,
         SmbStorageBackend,
@@ -41,6 +41,8 @@ SATELLITE = f"assist_satellite.{NODE}_assist_satellite"
 TOKEN = "fixture-upload-only"
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "X-Device-Id": NODE, "Content-Type": "audio/wav"}
 START = datetime(2026, 12, 5, 17, tzinfo=UTC)
+DIRECT_PATH = "/api/v1/collector/direct"
+HUB_TOKEN = "fixture-hub-token"
 
 
 def _wav(frames=480, *, channels=1, rate=16000, width=2):
@@ -454,8 +456,9 @@ def _finish(run, text):
 def test_satellite_run_artifacts_and_private_browser_audio_exclusion(tmp_path, offline_ha):
     async def exercise():
         hass, entry, _, _, queues, tasks, pipeline_run = offline_ha
-        async with ClientSession() as session:
+        async with TestServer(web.Application()) as hub, ClientSession() as session:
             hass.session = session
+            entry.data = {"hub_url": str(hub.make_url("/"))}
             entry.options = {
                 "collector_enabled": True, "collector_storage_path": str(tmp_path), "collector_ingest_token": TOKEN,
             }
@@ -496,10 +499,11 @@ def test_satellite_run_artifacts_and_private_browser_audio_exclusion(tmp_path, o
                 user_input.satellite_id = None
                 assert recorder.bridge_observer(user_input) is None
 
+            previous_tasks = len(tasks)
             _finish(browser, "Browser only")
             _finish(impersonation, "Other domain only")
             _finish(satellite, "What is the weather?")
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks[previous_tasks:])
             assert not queues
             root = tmp_path / NODE / "2026-12-05"
             wav_path = root / "20261205T170000.000000Z_satellite-run_command.wav"
@@ -525,6 +529,7 @@ def test_satellite_run_artifacts_and_private_browser_audio_exclusion(tmp_path, o
                 assert saved.readframes(saved.getnframes()) == command_pcm
             assert record["command_audio"] == {
                 "wav_file": wav_path.name, "num_frames": 480, "duration_ms": 30,
+                "sample_rate": 16000, "channels": 1, "bits_per_sample": 16, "wav_bytes": 1004,
                 "wav_sha256": sha256(wav_path.read_bytes()).hexdigest(),
             }
             assert await async_unload_entry(hass, entry)
@@ -535,8 +540,9 @@ def test_satellite_run_artifacts_and_private_browser_audio_exclusion(tmp_path, o
 def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
     async def exercise():
         hass, entry, app, loaded, queues, tasks, pipeline_run = offline_ha
-        async with ClientSession() as session:
+        async with TestServer(web.Application()) as hub, ClientSession() as session:
             hass.session = session
+            entry.data = {"hub_url": str(hub.make_url("/"))}
             assert await async_setup_entry(hass, entry)
             assert "sensor" not in loaded
             assert not list(app.router.routes())
@@ -563,8 +569,9 @@ def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
                 assert queues.pop(run._device_id) is debug_queue
                 run.feed_audio(b"\x30\x00" * 16)
                 run.emit("error", 700, code="stt-no-text-recognized")
+                previous_tasks = len(tasks)
                 run.emit("run-end", 750)
-                await asyncio.gather(*tasks)
+                await asyncio.gather(*tasks[previous_tasks:])
                 record_path, = tmp_path.rglob("*_interaction.json")
                 record = json.loads(record_path.read_bytes())
                 assert record["status"] == "error"
@@ -592,6 +599,327 @@ def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
                     **HEADERS, "Authorization": f"Bearer {new_upload_token}",
                 }, _wav()))[0] == 201
                 assert await async_unload_entry(hass, entry)
+
+    asyncio.run(exercise())
+
+
+def _direct_record(run_id, **fields):
+    return {
+        "schema_version": 1, "transport": "direct_ws", "node_id": NODE, "room_id": "living_room",
+        "run_id": run_id, "hub_turn_id": run_id, "hub_conversation_id": "conv-fixture",
+        "started_utc": "2026-12-05T17:00:00.123456789Z", "ended_utc": "2026-12-05T17:00:01Z",
+        "is_follow_up": False, "stt_text": "Is it clear?", "speaker_kind": "unenrolled",
+        "tools": [{"kind": "result", "tool_name": "weather", "call_id": "call-1", "allowed": True}],
+        "reply": "It is clear.", "timings_ms": {"total_ms": 876}, "status": "succeeded",
+        "playback_status": "confirmed_completed", **fields,
+    }
+
+
+def _frame(record, pcm=b"", **fields):
+    body = json.dumps({"pcm_bytes": len(pcm), **record, **fields}, ensure_ascii=False).encode()
+    return pack(">I", len(body)) + body + pcm
+
+
+def _direct_settings(entry, server, **options):
+    entry.data = {"hub_url": str(server.make_url("/")), "api_token": HUB_TOKEN}
+    entry.options = {"collector_enabled": True, "collector_ingest_token": TOKEN, **options}
+
+
+@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+def test_direct_collector_saves_two_turns_and_audio_free_trace(tmp_path, offline_ha):
+    async def exercise():
+        hass, entry, _, _, _, _, _ = offline_ha
+        first = _direct_record("turn-first")
+        follow_up = _direct_record(
+            "turn-follow-up", is_follow_up=True, stt_text="明天呢？", parent_turn_id=first["run_id"],
+        )
+        wake_only = _direct_record(
+            "turn-wake-only", wake_only=True, stt_text="", speaker_kind="", tools=[], reply="",
+            command_capture_skipped="wake_only",
+        )
+        pcm_first, pcm_follow_up = b"\x00\x80" * 480, b"\xff\x7f" * 320
+        wire = b"\0" * 4 + _frame(first, pcm_first) + b"\0" * 4 + _frame(follow_up, pcm_follow_up) + _frame(wake_only)
+        send = asyncio.Event()
+        headers = []
+
+        async def turns(request):
+            headers.append((request.headers.get("Authorization"), request.headers.get("Accept")))
+            response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            await response.prepare(request)
+            await send.wait()
+            for start in range(0, len(wire), 19):
+                await response.write(wire[start:start + 19])
+            return response
+
+        hub = web.Application()
+        hub.router.add_get(DIRECT_PATH, turns)
+        async with TestServer(hub) as server, ClientSession() as session, asyncio.timeout(2):
+            hass.session = session
+            _direct_settings(entry, server, collector_storage_path=str(tmp_path))
+            assert await async_setup_entry(hass, entry)
+            stats = get_collector(hass).uploads.stats
+            written = asyncio.Event()
+            stats.notify = lambda: written.set() if stats.interactions == 3 else None
+            send.set()
+            await written.wait()
+            assert await async_unload_entry(hass, entry)
+            assert headers == [(f"Bearer {HUB_TOKEN}", "application/octet-stream")]
+            assert (stats.interactions, stats.command_recordings) == (3, 2)
+            root = tmp_path / NODE / "2026-12-05"
+            for record, pcm, frames, duration in (
+                (first, pcm_first, 480, 30), (follow_up, pcm_follow_up, 320, 20), (wake_only, b"", 0, 0),
+            ):
+                prefix = f"20261205T170000.123456Z_{record['run_id']}"
+                wav_path = root / f"{prefix}_command.wav"
+                saved = json.loads((root / f"{prefix}_interaction.json").read_bytes())
+                audio = saved.pop("command_audio")
+                assert saved == record
+                if pcm:
+                    assert audio == {
+                        "wav_file": wav_path.name, "sample_rate": 16000, "channels": 1, "bits_per_sample": 16,
+                        "num_frames": frames, "duration_ms": duration, "wav_bytes": 44 + len(pcm),
+                        "wav_sha256": sha256(wav_path.read_bytes()).hexdigest(),
+                    }
+                    with wave.open(str(wav_path), "rb") as sound:
+                        assert (sound.getframerate(), sound.getnchannels(), sound.getsampwidth()) == (16000, 1, 2)
+                        assert sound.readframes(sound.getnframes()) == pcm
+                else:
+                    assert audio is None
+                    assert not wav_path.exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+def test_direct_reconnects_after_invalid_http_and_frames(tmp_path, offline_ha, monkeypatch):
+    async def exercise():
+        hass, entry, _, _, _, _, _ = offline_ha
+        monkeypatch.setattr(direct, "_MIN_RECONNECT_SECONDS", 0.01)
+        monkeypatch.setattr(direct, "_MAX_RECONNECT_SECONDS", 0.02)
+        invalid = _direct_record("turn-invalid", stt_text="never log this fixture text")
+        final = _direct_record("turn-recovered", status="failed", error="stt_error")
+        responses = [
+            (401, "application/octet-stream", _frame(invalid), False),
+            (302, "application/octet-stream", b"", False),
+            (201, "application/octet-stream", _frame(invalid), False),
+            (200, "text/plain", _frame(invalid), False),
+            (200, "application/octet-stream", pack(">I", 256 * 1024 + 1), True),
+            (200, "application/octet-stream", pack(">I", 1) + b"\xff", True),
+            (200, "application/octet-stream", _frame(invalid, node_id="../escape", pcm_bytes=4), True),
+            (200, "application/octet-stream", _frame(invalid, run_id="../escape", hub_turn_id="../escape", pcm_bytes=4), True),
+            (200, "application/octet-stream", _frame(invalid, hub_turn_id="different-turn", pcm_bytes=4), True),
+            (200, "application/octet-stream", _frame(invalid, pcm_bytes=True), True),
+            (200, "application/octet-stream", _frame(invalid, pcm_bytes=3), True),
+            (200, "application/octet-stream", _frame(invalid, pcm_bytes=MAX_AUDIO_BYTES), True),
+            (200, "application/octet-stream", b"\0\0", False),
+            (200, "application/octet-stream", pack(">I", 5) + b"{}", False),
+            (200, "application/octet-stream", _frame(invalid, b"\x12\x34", pcm_bytes=4), False),
+            (200, "application/octet-stream", _frame(final), False),
+        ]
+        requested = []
+        redirected = []
+        stop = asyncio.Event()
+
+        async def turns(request):
+            requested.append(request.headers.get("Authorization"))
+            status, content_type, data, stay_open = responses[len(requested) - 1]
+            headers = {"Content-Type": content_type}
+            if status == 302:
+                headers["Location"] = "/not-a-collector"
+            response = web.StreamResponse(status=status, headers=headers)
+            await response.prepare(request)
+            if data:
+                await response.write(data)
+            if stay_open:
+                # Prove invalid sizes and paths are rejected without waiting for PCM or idle timeout.
+                await stop.wait()
+            return response
+
+        async def redirect_target(request):
+            redirected.append(request.path)
+            return web.Response()
+
+        hub = web.Application()
+        hub.router.add_get(DIRECT_PATH, turns)
+        hub.router.add_get("/not-a-collector", redirect_target)
+        async with TestServer(hub) as server, ClientSession() as session:
+            try:
+                async with asyncio.timeout(2):
+                    hass.session = session
+                    _direct_settings(entry, server, collector_storage_path=str(tmp_path))
+                    assert await async_setup_entry(hass, entry)
+                    stats = get_collector(hass).uploads.stats
+                    written = asyncio.Event()
+                    stats.notify = written.set
+                    await written.wait()
+                    assert await async_unload_entry(hass, entry)
+                    assert not redirected
+                    assert requested == [f"Bearer {HUB_TOKEN}"] * len(responses)
+                    assert (stats.interactions, stats.command_recordings) == (1, 0)
+                    sidecar, = tmp_path.rglob("*_interaction.json")
+                    assert json.loads(sidecar.read_bytes()) == {**final, "command_audio": None}
+                    assert not list(tmp_path.rglob("*.wav"))
+            finally:
+                stop.set()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+def test_direct_collector_stops_after_failed_setup_unload_and_reload(tmp_path, offline_ha):
+    async def exercise():
+        hass, entry, _, _, _, tasks, pipeline = offline_ha
+        normal_forward = hass.config_entries.async_forward_entry_setups
+        handle = pipeline.process_event
+        opened = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def turns(request):
+            response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            await response.prepare(request)
+            await response.write(pack(">I", 128) + b"{")
+            opened.put_nowait(request.headers.get("Authorization"))
+            await release.wait()
+            return response
+
+        async def fail_forward(entry, platforms):
+            assert await opened.get() == f"Bearer {HUB_TOKEN}"
+            raise RuntimeError("fixture platform setup failure")
+
+        hub = web.Application()
+        hub.router.add_get(DIRECT_PATH, turns)
+        async with TestServer(hub) as server, ClientSession() as session:
+            try:
+                async with asyncio.timeout(2):
+                    hass.session = session
+                    _direct_settings(entry, server, collector_storage_path=str(tmp_path))
+                    enabled = entry.options
+                    entry.options = {**enabled, "collector_enabled": False}
+                    assert await async_setup_entry(hass, entry)
+                    assert get_collector(hass) is None
+                    assert not tasks
+                    assert await async_unload_entry(hass, entry)
+
+                    entry.options = enabled
+                    hass.config_entries.async_forward_entry_setups = fail_forward
+                    with pytest.raises(RuntimeError, match="fixture platform setup failure"):
+                        await async_setup_entry(hass, entry)
+                    assert get_collector(hass) is None
+                    assert all(task.done() for task in tasks)
+                    assert pipeline.process_event is handle
+
+                    hass.config_entries.async_forward_entry_setups = normal_forward
+                    for _ in range(2):
+                        assert await async_setup_entry(hass, entry)
+                        assert await opened.get() == f"Bearer {HUB_TOKEN}"
+                        assert await async_unload_entry(hass, entry)
+                        assert get_collector(hass) is None
+                        assert all(task.done() for task in tasks)
+                    assert opened.empty()
+                    assert not list(tmp_path.iterdir())
+            finally:
+                release.set()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+def test_direct_collector_nas_failure_does_not_block_next_turn(offline_ha):
+    async def exercise():
+        hass, entry, _, _, _, _, _ = offline_ha
+        failed, saved = _direct_record("turn-nas-failure"), _direct_record("turn-nas-success")
+        files = {}
+        attempted = []
+
+        async def dav(request):
+            if request.method == "MKCOL":
+                return web.Response(status=201)
+            attempted.append(request.path)
+            if "turn-nas-failure" in request.path:
+                return web.Response(status=503)
+            files[request.path] = (request.content_type, await request.read())
+            return web.Response(status=201)
+
+        async def turns(request):
+            return web.Response(content_type="application/octet-stream", body=(
+                _frame(failed, b"\x00\x00" * 16) + _frame(saved, b"\x07\x07" * 480)
+            ))
+
+        hub = web.Application()
+        hub.router.add_get(DIRECT_PATH, turns)
+        hub.router.add_route("*", "/dav/{path:.*}", dav)
+        async with TestServer(hub) as server, ClientSession() as session, asyncio.timeout(2):
+            hass.session = session
+            _direct_settings(entry, server, collector_backend="webdav", collector_webdav_url=str(server.make_url("/dav")))
+            assert await async_setup_entry(hass, entry)
+            stats = get_collector(hass).uploads.stats
+            written = asyncio.Event()
+            stats.notify = lambda: written.set() if stats.interactions else None
+            await written.wait()
+            assert await async_unload_entry(hass, entry)
+            assert stats.last_storage_error is not None
+            assert (stats.interactions, stats.command_recordings) == (1, 1)
+            prefix = f"/dav/{NODE}/2026-12-05/20261205T170000.123456Z_turn-nas-"
+            assert attempted == [
+                prefix + "failure_command.wav", prefix + "success_command.wav", prefix + "success_interaction.json",
+            ]
+            assert files[prefix + "success_command.wav"] == ("audio/wav", _wav())
+            content_type, data = files[prefix + "success_interaction.json"]
+            assert content_type == "application/json"
+            assert json.loads(data)["run_id"] == saved["run_id"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+def test_direct_idle_reconnect_and_unload_cancels_pending_nas_write(offline_ha, monkeypatch):
+    async def exercise():
+        hass, entry, _, _, _, _, _ = offline_ha
+        monkeypatch.setattr(hub_client, "_DIRECT_IDLE_SECONDS", 0.1)
+        monkeypatch.setattr(direct, "_MIN_RECONNECT_SECONDS", 0.01)
+        subscribed = []
+        put_started = asyncio.Event()
+        release = asyncio.Event()
+        puts = []
+
+        async def turns(request):
+            subscribed.append(request.path)
+            if len(subscribed) > 1:
+                return web.Response(content_type="application/octet-stream", body=_frame(
+                    _direct_record("turn-blocked"), b"\x07\x07" * 480,
+                ))
+            response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            await response.prepare(request)
+            await release.wait()
+            return response
+
+        async def dav(request):
+            if request.method == "MKCOL":
+                return web.Response(status=201)
+            await request.read()
+            puts.append(request.path)
+            put_started.set()
+            await release.wait()
+            return web.Response(status=201)
+
+        hub = web.Application()
+        hub.router.add_get(DIRECT_PATH, turns)
+        hub.router.add_route("*", "/dav/{path:.*}", dav)
+        async with TestServer(hub) as server, ClientSession() as session:
+            try:
+                async with asyncio.timeout(2):
+                    hass.session = session
+                    _direct_settings(entry, server, collector_backend="webdav",
+                                     collector_webdav_url=str(server.make_url("/dav")))
+                    assert await async_setup_entry(hass, entry)
+                    stats = get_collector(hass).uploads.stats
+                    await put_started.wait()
+                    assert await async_unload_entry(hass, entry)
+                    assert subscribed == [DIRECT_PATH, DIRECT_PATH]
+                    assert puts == [f"/dav/{NODE}/2026-12-05/20261205T170000.123456Z_turn-blocked_command.wav"]
+                    assert (stats.interactions, stats.command_recordings) == (0, 0)
+            finally:
+                release.set()
 
     asyncio.run(exercise())
 

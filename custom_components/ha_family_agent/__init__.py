@@ -39,26 +39,27 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
     if collector_config is not None:
         from .collector import async_stop_collector, start_collector
 
-        start_collector(hass, collector_config, session)
-    forwarded = False
+    setup_done = False
     try:
+        if collector_config is not None:
+            start_collector(hass, collector_config, session, client)
         await hass.config_entries.async_forward_entry_setups(entry, platforms)
-        forwarded = True
+
+        if hass.state is CoreState.running:
+            await async_check_and_warn(hass, client)
+        else:
+            @callback
+            def check_when_started(hass):
+                entry.async_create_background_task(
+                    hass, async_check_and_warn(hass, client), "ha_family_agent pipeline safety"
+                )
+
+            entry.async_on_unload(async_at_started(hass, check_when_started))
+        setup_done = True
+        return True
     finally:
-        if not forwarded and collector_config is not None:
+        if not setup_done and collector_config is not None:
             await async_stop_collector(hass)
-
-    if hass.state is CoreState.running:
-        await async_check_and_warn(hass, client)
-    else:
-        @callback
-        def check_when_started(hass):
-            entry.async_create_background_task(
-                hass, async_check_and_warn(hass, client), "ha_family_agent pipeline safety"
-            )
-
-        entry.async_on_unload(async_at_started(hass, check_when_started))
-    return True
 
 
 async def async_unload_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool:

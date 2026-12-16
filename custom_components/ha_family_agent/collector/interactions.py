@@ -7,18 +7,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import wraps
-from hashlib import sha256
-from io import BytesIO
-import json
 import logging
 from math import isfinite
 import re
 from typing import Any
-import wave
 
+from .artifacts import async_write_interaction, command_wav
 from .collector import DEVICE_ID_RE, CollectorStats
-from .const import CHANNELS, MAX_AUDIO_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, artifact_prefix
-from .storage import StorageBackend, StorageError
+from .const import CHANNELS, MAX_AUDIO_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WAV_HEADER_BYTES, artifact_prefix
+from .storage import StorageBackend
 
 _LOGGER = logging.getLogger(__name__)
 _SATELLITE_ID = re.compile(r"assist_satellite\.[a-z0-9_]+")
@@ -47,14 +44,6 @@ def _mapping(value: Any) -> dict:
 
 def _text(value: Any) -> str | None:
     return value if isinstance(value, str) else None
-
-
-def _wav(pcm: bytearray) -> bytes:
-    output = BytesIO()
-    with wave.open(output, "wb") as sound:
-        sound.setparams((CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE, 0, "NONE", "not compressed"))
-        sound.writeframes(pcm)
-    return output.getvalue()
 
 
 def _satellite_location(hass: Any, satellite_id: str) -> tuple[str, str | None]:
@@ -277,7 +266,7 @@ class SatelliteInteractionRecorder:
             return
         if ui_capture_active:
             trace.skip_capture("ha_debug_capture")
-        elif len(trace.pcm) + len(chunk) > MAX_AUDIO_BYTES - 44:
+        elif len(trace.pcm) + len(chunk) > MAX_AUDIO_BYTES - WAV_HEADER_BYTES:
             trace.skip_capture("size_limit")
         else:
             trace.pcm.extend(chunk)
@@ -285,48 +274,27 @@ class SatelliteInteractionRecorder:
     async def _export(self, run_id: str, trace: _RunTrace, ended: datetime) -> None:
         prefix = artifact_prefix(trace.node_id, trace.started, run_id)
         trace.timings_ms["total_ms"] = _dt_ms(trace.started, ended)
-        command = None
-        try:
-            if trace.pcm and len(trace.pcm) % (CHANNELS * SAMPLE_WIDTH) == 0:
-                wav_path = f"{prefix}_command.wav"
-                audio = _wav(trace.pcm)
-                frames = len(trace.pcm) // (CHANNELS * SAMPLE_WIDTH)
-                command = {
-                    "wav_file": wav_path.rsplit("/", 1)[-1],
-                    "num_frames": frames,
-                    "duration_ms": round(frames * 1000 / SAMPLE_RATE),
-                    "wav_sha256": sha256(audio).hexdigest(),
-                }
-                trace.pcm.clear()
-                await self._backend.async_write_file(wav_path, audio, "audio/wav")
-            record = {
-                "schema_version": 1,
-                "node_id": trace.node_id,
-                "room_id": trace.room_id,
-                "satellite_id": trace.satellite_id,
-                "pipeline_id": trace.pipeline_id,
-                "run_id": run_id,
-                "conversation_id": trace.conversation_id,
-                "hub_conversation_id": trace.hub_conversation_id,
-                "hub_turn_id": trace.hub_turn_id,
-                "started_utc": trace.started.isoformat(),
-                "ended_utc": ended.isoformat(),
-                "stt_text": trace.stt_text,
-                "speaker_kind": trace.speaker_kind,
-                "tools": trace.tools,
-                "reply": trace.reply,
-                "timings_ms": trace.timings_ms,
-                "status": "error" if trace.error or trace.hub_status == "failed" else trace.hub_status or "ok",
-                "error": trace.error,
-                "command_audio": command,
-                "command_capture_skipped": trace.capture_skipped,
-            }
-            await self._backend.async_write_file(
-                f"{prefix}_interaction.json", (json.dumps(record) + "\n").encode(), "application/json"
-            )
-        except StorageError as err:
-            self._stats.storage_failed(err)
-        else:
-            self._stats.interactions += 1
-            self._stats.command_recordings += int(command is not None)
-            self._stats.notify()
+        audio = command_wav(trace.pcm)
+        trace.pcm.clear()
+        record = {
+            "schema_version": 1,
+            "node_id": trace.node_id,
+            "room_id": trace.room_id,
+            "satellite_id": trace.satellite_id,
+            "pipeline_id": trace.pipeline_id,
+            "run_id": run_id,
+            "conversation_id": trace.conversation_id,
+            "hub_conversation_id": trace.hub_conversation_id,
+            "hub_turn_id": trace.hub_turn_id,
+            "started_utc": trace.started.isoformat(),
+            "ended_utc": ended.isoformat(),
+            "stt_text": trace.stt_text,
+            "speaker_kind": trace.speaker_kind,
+            "tools": trace.tools,
+            "reply": trace.reply,
+            "timings_ms": trace.timings_ms,
+            "status": "error" if trace.error or trace.hub_status == "failed" else trace.hub_status or "ok",
+            "error": trace.error,
+            "command_capture_skipped": trace.capture_skipped,
+        }
+        await async_write_interaction(self._backend, self._stats, prefix, record, audio)

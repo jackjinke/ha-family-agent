@@ -5,11 +5,14 @@ from contextlib import asynccontextmanager
 import json
 from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, StreamReader
 
 from .const import DEFAULT_HUB_URL, DEFAULT_PACE, DEFAULT_REQUEST_TIMEOUT
 
 SSEEvent = tuple[str, dict[str, Any]]
+
+# The hub sends a heartbeat every 15 seconds when no turns are ready.
+_DIRECT_IDLE_SECONDS = 35
 
 
 class HubError(Exception):
@@ -112,12 +115,13 @@ class HubClient:
         self, method: str, path: str, **kwargs: Any
     ) -> AsyncIterator[ClientResponse]:
         headers = self._headers | kwargs.pop("headers", {})
+        timeout = kwargs.pop("timeout", self._timeout)
         try:
             async with self._session.request(
                 method,
                 self._hub_url + path,
                 headers=headers,
-                timeout=self._timeout,
+                timeout=timeout,
                 allow_redirects=False,
                 raise_for_status=False,
                 **kwargs,
@@ -155,6 +159,23 @@ class HubClient:
             async for line in response.content:
                 if (event := parser.feed(line)) is not None:
                     yield event
+
+    @asynccontextmanager
+    async def direct_collector_stream(self) -> AsyncIterator[StreamReader]:
+        """Open one authenticated subscription, with an idle rather than total timeout."""
+        async with self._request(
+            "GET", "/api/v1/collector/direct",
+            headers={"Accept": "application/octet-stream"},
+            timeout=ClientTimeout(connect=self._timeout.total, sock_read=_DIRECT_IDLE_SECONDS),
+            auto_decompress=False,
+        ) as response:
+            if (
+                response.status != 200
+                or response.content_type != "application/octet-stream"
+                or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            ):
+                raise HubClientError("Invalid direct collector stream response")
+            yield response.content
 
     async def transcribe(self, pcm_bytes: bytes, language: str) -> str:
         """Pass 16 kHz mono PCM16 or WAV through to the hub."""

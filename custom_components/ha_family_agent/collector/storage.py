@@ -83,8 +83,13 @@ class LocalStorageBackend(StorageBackend):
     async def async_write_file(self, rel_path: str, data: bytes, content_type: str) -> None:
         parts = _path_parts(rel_path)
 
+        # A cancelled await cannot stop a filesystem write running in a thread.
+        write = asyncio.create_task(asyncio.to_thread(self._persist, parts[:-1], parts[-1], data))
         try:
-            await asyncio.to_thread(self._persist, parts[:-1], parts[-1], data)
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.gather(write, return_exceptions=True)
+            raise
         except OSError as err:
             raise StorageError("Could not write a local collector artifact") from err
 

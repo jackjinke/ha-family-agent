@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from aiohttp import ClientSession
+
+    from ..hub_client import HubClient
     from .collector import WakeAudioCollector
     from .interactions import SatelliteInteractionRecorder
     from .storage import StorageBackend
@@ -22,6 +27,7 @@ class CollectorRuntime:
     backend: StorageBackend
     uploads: WakeAudioCollector
     recorder: SatelliteInteractionRecorder
+    direct_task: asyncio.Task[None]
 
 
 def get_collector(hass: Any) -> CollectorRuntime | None:
@@ -29,12 +35,13 @@ def get_collector(hass: Any) -> CollectorRuntime | None:
     return hass.data.get(_RUNTIME)
 
 
-def start_collector(hass: Any, config: dict, session: Any) -> None:
-    """Register the opt-in recorder and upload endpoint."""
+def start_collector(hass: Any, config: dict, session: ClientSession, client: HubClient) -> None:
+    """Register the opt-in recorders and upload endpoint."""
     from homeassistant.helpers.dispatcher import async_dispatcher_send
 
     from .collector import CollectorStats, WakeAudioCollector
     from .const import CONF_INGEST_TOKEN, SIGNAL_COLLECTOR_UPDATED
+    from .direct import async_collect_direct_turns
     from .interactions import SatelliteInteractionRecorder
     from .storage import build_backend
     from .view import WakeAudioUploadView
@@ -47,7 +54,10 @@ def start_collector(hass: Any, config: dict, session: Any) -> None:
         hass.http.register_view(WakeAudioUploadView(hass))
         hass.data[_REGISTERED] = True
     recorder.start()
-    hass.data[_RUNTIME] = CollectorRuntime(backend, uploads, recorder)
+    direct_task = hass.async_create_background_task(
+        async_collect_direct_turns(client, backend, stats), "ha_family_agent collector direct stream"
+    )
+    hass.data[_RUNTIME] = CollectorRuntime(backend, uploads, recorder, direct_task)
 
 
 async def async_stop_collector(hass: Any) -> None:
@@ -56,6 +66,11 @@ async def async_stop_collector(hass: Any) -> None:
 
     if (runtime := hass.data.pop(_RUNTIME, None)) is None:
         return
-    await runtime.recorder.async_stop()
-    if isinstance(runtime.backend, SmbStorageBackend):
-        await runtime.backend.async_close()
+    runtime.direct_task.cancel()
+    try:
+        await runtime.recorder.async_stop()
+        with suppress(asyncio.CancelledError):
+            await runtime.direct_task
+    finally:
+        if isinstance(runtime.backend, SmbStorageBackend):
+            await runtime.backend.async_close()
