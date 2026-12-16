@@ -3,6 +3,7 @@ package config
 
 import (
 	"encoding/json"
+	"slices"
 
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 )
@@ -25,6 +26,7 @@ type HubConfig struct {
 	MCP           MCPConfig           `yaml:"mcp"`
 	LANServer     LANServerConfig     `yaml:"lan_server"`
 	Voiceprint    VoiceprintConfig    `yaml:"voiceprint"`
+	WakeVerify    WakeVerifyConfig    `yaml:"wake_verify"`
 }
 
 type HouseholdConfig struct {
@@ -121,6 +123,14 @@ type VoiceprintConfig struct {
 	Margin       float64  `yaml:"margin"`
 }
 
+type WakeVerifyConfig struct {
+	Enabled                 bool     `yaml:"enabled"`
+	ModelVersion            string   `yaml:"model_version"`
+	AcceptedPatterns        []string `yaml:"accepted_patterns"`
+	TimeoutMS               int      `yaml:"timeout_ms"`
+	RequireWhenMediaPlaying bool     `yaml:"require_when_media_playing"`
+}
+
 type NodesConfig struct {
 	AcousticGroups []AcousticGroupConfig `yaml:"acoustic_groups"`
 	Nodes          []NodeConfig          `yaml:"nodes"`
@@ -134,16 +144,20 @@ type AcousticGroupConfig struct {
 }
 
 type NodeConfig struct {
-	NodeID              string              `yaml:"node_id"`
-	RoomID              string              `yaml:"room_id"`
-	HAAreaID            string              `yaml:"ha_area_id"`
-	AcousticGroupID     string              `yaml:"acoustic_group_id"`
-	PrivacyLevel        domain.PrivacyLevel `yaml:"privacy_level"`
-	DefaultSpeechPace   string              `yaml:"default_speech_pace"`
-	DefaultVADSilenceMS int                 `yaml:"default_vad_silence_ms"`
-	QuietHours          QuietWindowConfig   `yaml:"quiet_hours"`
-	OccupancyEntity     string              `yaml:"occupancy_entity"`
-	AssistEntityID      string              `yaml:"assist_entity_id"`
+	NodeID                       string              `yaml:"node_id"`
+	CollectDirectTurns           bool                `yaml:"collect_direct_turns"`
+	VerifyWakeSpeaker            bool                `yaml:"verify_wake_speaker"`
+	RoomID                       string              `yaml:"room_id"`
+	HAAreaID                     string              `yaml:"ha_area_id"`
+	AcousticGroupID              string              `yaml:"acoustic_group_id"`
+	PrivacyLevel                 domain.PrivacyLevel `yaml:"privacy_level"`
+	DefaultSpeechPace            string              `yaml:"default_speech_pace"`
+	DefaultVADSilenceMS          int                 `yaml:"default_vad_silence_ms"`
+	QuietHours                   QuietWindowConfig   `yaml:"quiet_hours"`
+	OccupancyEntity              string              `yaml:"occupancy_entity"`
+	AssistEntityID               string              `yaml:"assist_entity_id"`
+	AmbientMediaEntities         []string            `yaml:"ambient_media_entities"`
+	AmbientMediaInactiveSwitches []string            `yaml:"ambient_media_inactive_switches"`
 }
 
 type QuietWindowConfig struct {
@@ -164,8 +178,10 @@ func (n NodeConfig) ToDomain() domain.NodeProfile {
 		QuietHours: domain.QuietWindow{
 			Start: n.QuietHours.Start, End: n.QuietHours.End, VolumePct: n.QuietHours.VolumePct,
 		},
-		OccupancyEntity: n.OccupancyEntity,
-		AssistEntityID:  n.AssistEntityID,
+		OccupancyEntity:              n.OccupancyEntity,
+		AssistEntityID:               n.AssistEntityID,
+		AmbientMediaEntities:         slices.Clone(n.AmbientMediaEntities),
+		AmbientMediaInactiveSwitches: slices.Clone(n.AmbientMediaInactiveSwitches),
 	}
 }
 

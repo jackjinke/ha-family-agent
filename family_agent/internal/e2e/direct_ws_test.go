@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/identity"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
@@ -855,5 +857,178 @@ func TestDirectWSLocalCueBypassesNetworkAudio(t *testing.T) {
 doneTurn2:
 	if len(order) < 2 || order[0] != "cue:thinking" || order[len(order)-1] != "tts" {
 		t.Fatalf("expected local_cue(thinking) before TTS audio frames, got order=%v", order)
+	}
+}
+
+func TestDirectWSFastToolSkipsSpokenPlaceholder(t *testing.T) {
+	c1 := callItem("act-1", "ha_call_service", `{"domain":"light","service":"turn_off","entity_ids":["light.study_main"]}`)
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			cfg.Hub.Speech.Placeholder.ThinkingGraceMS = 2000
+			cfg.Hub.Speech.Placeholder.GraceMS = 20
+			cfg.Hub.Speech.Placeholder.Phrases = map[string]string{
+				"thinking":        "Wait.",
+				"checking_device": "Checking device.",
+			}
+		},
+		rounds: []llm.ScriptedRound{
+			{OutputItems: []llm.ResponseItem{c1}},
+			textRound("Done."),
+		},
+	})
+	h.home.SetServiceHook(func(ctx context.Context, _ homebus.ServiceCall) error {
+		time.Sleep(60 * time.Millisecond)
+		return nil
+	})
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa, "local_cues": []string{"thinking", "checking_device"}}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "wake_word": "Hey Agent", "snr_db": 15.0}))
+	grant := readWSMsgOfType(t, ws, "wake_grant")
+	turnID := grant["turn_id"].(string)
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "Turn off study light."})
+	must(t, ws.WriteMessage(websocket.BinaryMessage, synthHarmonicPCM16(16000, 200, []float64{300})))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": turnID, "language": "en"}))
+	for {
+		msg := readWSMsgOfType(t, ws, "local_cue", "audio_frame", "turn_done")
+		if msg["type"] == "local_cue" && msg["cue"] == "checking_device" {
+			t.Fatalf("fast tool ha_call_service must not emit checking_device placeholder")
+		}
+		if msg["type"] == "turn_done" {
+			return
+		}
+	}
+}
+
+type fakeWakeTranscriber struct {
+	text  string
+	err   error
+	calls atomic.Int32
+}
+
+func (f *fakeWakeTranscriber) Transcribe(_ context.Context, _ []byte, _ string) (string, error) {
+	f.calls.Add(1)
+	return f.text, f.err
+}
+
+func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+			for i := range cfg.Nodes.Nodes {
+				if cfg.Nodes.Nodes[i].NodeID == sofa {
+					cfg.Nodes.Nodes[i].VerifyWakeSpeaker = true
+					cfg.Nodes.Nodes[i].AmbientMediaEntities = []string{"media_player.living_tv"}
+					cfg.Nodes.Nodes[i].AmbientMediaInactiveSwitches = []string{"switch.living_tv_art_mode"}
+				}
+			}
+			cfg.Hub.Speech.Placeholder.Phrases = map[string]string{"wake_ack": "Yes?"}
+		},
+	})
+	tr := &fakeWakeTranscriber{}
+	verifier, err := direct_ws.NewPatternWakeVerifier(tr, h.home, config.WakeVerifyConfig{
+		Enabled:                 true,
+		AcceptedPatterns:        []string{`hey\s*agent|heyagent`},
+		TimeoutMS:               500,
+		RequireWhenMediaPlaying: true,
+	})
+	must(t, err)
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en",
+		NodeTokens:   map[string]string{sofa: "tok-sofa"},
+		WakeVerifier: verifier,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa, "local_cues": []string{"wake_ack"}}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+
+	probeB64 := base64.StdEncoding.EncodeToString(synthHarmonicPCM16(16000, 600, []float64{300}))
+
+	// 1. Candidate missing probe -> fail-closed wake_yield.
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "confidence": "candidate"}))
+	if y := readWSMsgOfType(t, ws, "wake_yield"); y["reason"] != "missing_probe" {
+		t.Fatalf("expected missing_probe, got %+v", y)
+	}
+
+	// 2. Candidate mismatch -> stage2_rejected.
+	tr.text, tr.err = "random news audio", nil
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 2, "confidence": "candidate", "pcm16_b64": probeB64}))
+	if y := readWSMsgOfType(t, ws, "wake_yield"); y["reason"] != "stage2_rejected" {
+		t.Fatalf("expected stage2_rejected, got %+v", y)
+	}
+
+	// 3. Candidate transcriber error -> fail-closed stage2_error.
+	tr.err = errors.New("daemon timeout")
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 3, "confidence": "candidate", "pcm16_b64": probeB64}))
+	if y := readWSMsgOfType(t, ws, "wake_yield"); y["reason"] != "stage2_error" {
+		t.Fatalf("expected stage2_error, got %+v", y)
+	}
+
+	// 4. Confident with TV off -> skips Stage 2 completely.
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "off"}, false)
+	beforeCalls := tr.calls.Load()
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 4, "confidence": "confident", "pcm16_b64": probeB64}))
+	g := readWSMsgOfType(t, ws, "wake_grant")
+	if tr.calls.Load() != beforeCalls {
+		t.Fatalf("expected Stage 2 skipped while TV is off")
+	}
+	if wp, _ := g["wake_probe"].(bool); wp {
+		t.Fatalf("expected wake_probe omitted when pcm16_b64 was already attached to wake_claim")
+	}
+
+	// 5. local_ack_played=true skips duplicate local_cue("wake_ack") and finishes turn with continue_conversation.
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g["turn_id"], "wake_only": true, "local_ack_played": true, "language": "en"}))
+	msg := readWSMsgOfType(t, ws, "local_cue", "audio_frame", "turn_done")
+	if msg["type"] != "turn_done" || msg["continue_conversation"] != true {
+		t.Fatalf("expected immediate turn_done(continue_conversation=true) with local_ack_played, got %+v", msg)
+	}
+	must(t, ws.WriteJSON(map[string]any{"type": "playback_ack", "turn_id": g["turn_id"], "generation": g["generation"], "status": "completed"}))
+
+	// 6. Confident with TV playing (unmuted) -> Stage 2 runs: mismatch yields, error fails open, art_mode skips.
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "playing", Attributes: map[string]any{"is_volume_muted": false, "volume_level": 0.4}}, false)
+	tr.text, tr.err = "movie dialog", nil
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 5, "confidence": "confident", "pcm16_b64": probeB64}))
+	if y := readWSMsgOfType(t, ws, "wake_yield"); y["reason"] != "stage2_rejected" {
+		t.Fatalf("expected stage2_rejected while TV playing, got %+v", y)
+	}
+	tr.err = errors.New("temporary failure")
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 6, "confidence": "confident", "pcm16_b64": probeB64}))
+	if m := readWSMsgOfType(t, ws, "wake_grant", "wake_yield"); m["type"] != "wake_grant" {
+		t.Fatalf("expected fail-open wake_grant, got %+v", m)
+	}
+	must(t, ws.WriteJSON(map[string]any{"type": "turn_cancel", "reason": "done"}))
+
+	// Art mode active -> skips Stage 2 even if media_player reports "on".
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "on"}, false)
+	h.home.SetEntity(homebus.EntityState{EntityID: "switch.living_tv_art_mode", State: "on"}, false)
+	tr.text, tr.err = "movie dialog", nil
+	beforeCalls = tr.calls.Load()
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 7, "confidence": "confident", "pcm16_b64": probeB64}))
+	if m := readWSMsgOfType(t, ws, "wake_grant", "wake_yield"); m["type"] != "wake_grant" {
+		t.Fatalf("expected wake_grant while art mode on, got %+v", m)
+	}
+	if tr.calls.Load() != beforeCalls {
+		t.Fatalf("expected Stage 2 skipped while art mode switch is on")
+	}
+
+	// 7. Candidate matching normalized text -> wake_grant.
+	tr.text, tr.err = "Hey, Agent!", nil
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 8, "confidence": "candidate", "pcm16_b64": probeB64}))
+	if m := readWSMsgOfType(t, ws, "wake_grant", "wake_yield"); m["type"] != "wake_grant" {
+		t.Fatalf("expected wake_grant for matching candidate, got %+v", m)
 	}
 }

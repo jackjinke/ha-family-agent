@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/brain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
@@ -13,10 +14,9 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 )
 
-// runWakeAckTurn replies immediately with the cached wake_ack phrase ("我在。")
-// when a satellite detects a wake word followed by a pause without immediate speech,
-// then arms FOLLOW_UP_ARMED so the user can speak their command naturally.
-func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc, turnID, leaseID string, gen uint64) {
+// runWakeAckTurn delivers the wake acknowledgment if the satellite hasn't played
+// it yet, then arms the follow-up so the user can speak their command naturally.
+func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc, turnID, leaseID string, gen uint64, localAckPlayed bool) {
 	defer cancel()
 	defer func() {
 		c.mu.Lock()
@@ -50,27 +50,29 @@ func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc
 			text = "Yes?"
 		}
 	}
-	if c.hasLocalCue("wake_ack") {
-		if err := c.sendLocalCue(turnID, leaseID, gen, "wake_ack"); err != nil {
-			c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
-			return
-		}
-	} else {
-		wav, cachedText, ok := c.server.deps.Speech.CachedPlaceholder("wake_ack")
-		if ok && cachedText != "" {
-			text = cachedText
-		}
-		if !ok || len(wav) == 0 {
-			var err error
-			wav, err = c.server.deps.Speech.Synthesize(ctx, text, c.profile.DefaultSpeechPace)
-			if err != nil {
-				c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), false)
+	if !localAckPlayed {
+		if c.hasLocalCue("wake_ack") {
+			if err := c.sendLocalCue(turnID, leaseID, gen, "wake_ack"); err != nil {
+				c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
 				return
 			}
-		}
-		if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", "wake_ack", text, wav); err != nil {
-			c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
-			return
+		} else {
+			wav, cachedText, ok := c.server.deps.Speech.CachedPlaceholder("wake_ack")
+			if ok && cachedText != "" {
+				text = cachedText
+			}
+			if !ok || len(wav) == 0 {
+				var err error
+				wav, err = c.server.deps.Speech.Synthesize(ctx, text, c.profile.DefaultSpeechPace)
+				if err != nil {
+					c.failActiveTurn(turnID, gen, leaseID, "tts_failed", err.Error(), false)
+					return
+				}
+			}
+			if err := c.sendAudioWAV(ctx, turnID, leaseID, gen, "placeholder", "wake_ack", text, wav); err != nil {
+				c.failActiveTurn(turnID, gen, leaseID, "audio_delivery_failed", err.Error(), false)
+				return
+			}
 		}
 	}
 	convID := domain.NewID("conv")
@@ -201,6 +203,7 @@ func (c *nodeConn) runTurn(
 		chunks         chan []byte
 		errCh          chan error
 	}
+	var textQueued atomic.Bool
 	jobsCh := make(chan *audioJob, 16)
 	synthSem := make(chan struct{}, 2)
 	type sendFailure struct {
@@ -211,6 +214,9 @@ func (c *nodeConn) runTurn(
 	sendDone := make(chan *sendFailure, 1)
 	go func() {
 		for job := range jobsCh {
+			if job.kind == "placeholder" && textQueued.Load() {
+				continue
+			}
 			if job.localCue != "" {
 				if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
 					cancel()
@@ -339,12 +345,16 @@ func (c *nodeConn) runTurn(
 		}
 		switch ev.Kind {
 		case brain.EventPlaceholder:
+			if textQueued.Load() {
+				continue
+			}
 			if c.hasLocalCue(ev.PlaceholderKey) {
 				enqueueLocalCue(ev.PlaceholderKey)
 			} else if wav, text, ok := c.server.deps.Speech.CachedPlaceholder(ev.PlaceholderKey); ok && len(wav) > 0 {
 				enqueuePlaceholder(ev.PlaceholderKey, text, wav)
 			}
 		case brain.EventTextClause:
+			textQueued.Store(true)
 			responseText.WriteString(ev.Text)
 			enqueueTTS(ev.Text)
 		case brain.EventContinueConversation:

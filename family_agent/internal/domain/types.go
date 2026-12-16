@@ -124,16 +124,19 @@ func (w QuietWindow) IsActive(localNow time.Time) bool {
 
 // NodeProfile describes spatial placement, acoustic grouping, privacy ceiling, and pacing defaults, not speaker authority.
 type NodeProfile struct {
-	NodeID              string
-	RoomID              string
-	HAAreaID            string
-	AcousticGroupID     string
-	PrivacyLevel        PrivacyLevel
-	DefaultSpeechPace   string
-	DefaultVADSilenceMS int
-	QuietHours          QuietWindow
-	OccupancyEntity     string // Anonymous room occupancy; never identifies a member.
-	AssistEntityID      string
+	VerifyWakeSpeaker            bool
+	NodeID                       string
+	RoomID                       string
+	HAAreaID                     string
+	AcousticGroupID              string
+	PrivacyLevel                 PrivacyLevel
+	DefaultSpeechPace            string
+	DefaultVADSilenceMS          int
+	QuietHours                   QuietWindow
+	OccupancyEntity              string // Anonymous room occupancy; never identifies a member.
+	AssistEntityID               string
+	AmbientMediaEntities         []string
+	AmbientMediaInactiveSwitches []string
 }
 
 // WriteAuthority is derived by the server from the identity and node and constrains memory mutations.

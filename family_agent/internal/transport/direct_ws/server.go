@@ -25,15 +25,17 @@ const (
 )
 
 type Deps struct {
-	Nodes       node.Manager
-	Identity    identity.Resolver
-	Brain       brain.Engine
-	Speech      speech.Provider
-	Language    string
-	NodeTokens  map[string]string // Per-node Bearer tokens keyed by node_id.
-	RequireMTLS bool              // When true, only verified mTLS client certs are accepted.
-	ReadTimeout time.Duration     // Peer liveness read deadline; defaults to 60s.
-	Clock       func() time.Time
+	Collector    *Collector
+	Nodes        node.Manager
+	Identity     identity.Resolver
+	WakeVerifier WakeVerifier
+	Brain        brain.Engine
+	Speech       speech.Provider
+	Language     string
+	NodeTokens   map[string]string // Per-node Bearer tokens keyed by node_id.
+	RequireMTLS  bool              // When true, only verified mTLS client certs are accepted.
+	ReadTimeout  time.Duration     // Peer liveness read deadline; defaults to 60s.
+	Clock        func() time.Time
 }
 
 type Server struct {

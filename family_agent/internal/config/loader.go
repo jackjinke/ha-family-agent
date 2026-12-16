@@ -186,7 +186,19 @@ func (c HubConfig) validate() error {
 	if c.LANServer.Enabled && (strings.TrimSpace(c.LANServer.CertFile) == "" || strings.TrimSpace(c.LANServer.KeyFile) == "") {
 		return errors.New("lan_server.enabled requires both cert_file and key_file")
 	}
+	if c.WakeVerify.Enabled && len(c.WakeVerify.AcceptedPatterns) == 0 {
+		return errors.New("wake_verify.enabled requires at least one pattern in wake_verify.accepted_patterns")
+	}
+	for i, pattern := range c.WakeVerify.AcceptedPatterns {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("wake_verify.accepted_patterns[%d] must not be empty", i)
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			return fmt.Errorf("wake_verify.accepted_patterns[%d]: %w", i, err)
+		}
+	}
 	return nonNegative(
+		numericField{"wake_verify.timeout_ms", c.WakeVerify.TimeoutMS},
 		numericField{"llm.max_tool_rounds", c.LLM.MaxToolRounds},
 		numericField{"llm.timeout_seconds", c.LLM.TimeoutSeconds},
 		numericField{"speech.placeholder.grace_ms", c.Speech.Placeholder.GraceMS},

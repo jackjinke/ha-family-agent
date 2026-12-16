@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type inboundMessage struct {
 	ClaimID           uint32   `json:"claim_id"`
 	ReqID             uint32   `json:"req_id"`
 	WakeWord          string   `json:"wake_word"`
+	Confidence        string   `json:"confidence"`
 	SpeechRMSdB       *float64 `json:"speech_rms_db"`
 	RMSdBFS           *float64 `json:"rms_dbfs"`
 	NoiseFloordB      *float64 `json:"noise_floor_db"`
@@ -35,6 +37,7 @@ type inboundMessage struct {
 	TurnID            string   `json:"turn_id"`
 	Language          string   `json:"language"`
 	WakeOnly          bool     `json:"wake_only"`
+	LocalAckPlayed    bool     `json:"local_ack_played"`
 	Status            string   `json:"status"`
 	Reason            string   `json:"reason"`
 }
@@ -263,6 +266,24 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 	// Fresh wake ALWAYS disarms prior follow-up context and cancels any in-flight claim/turn.
 	c.cancelInFlight(true)
 
+	msg.Confidence = cmp.Or(msg.Confidence, "confident")
+	var probePCM []byte
+	if msg.PCM16 != "" {
+		var err error
+		probePCM, err = decodeWakeProbePCM(msg.PCM16)
+		if err != nil {
+			if msg.Confidence == "candidate" {
+				_ = c.writeJSON(map[string]any{
+					"type":     "wake_yield",
+					"reason":   "invalid_probe",
+					"claim_id": msg.ClaimID,
+				})
+				return
+			}
+			slog.DebugContext(parentCtx, "direct_ws ignored invalid wake claim probe", "node_id", c.profile.NodeID, "error", err)
+		}
+	}
+
 	claimCtx, cancel := context.WithCancel(parentCtx)
 	c.mu.Lock()
 	if c.closed {
@@ -297,21 +318,30 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 
 	go func() {
 		defer cancel()
+		yield := func(reason string) {
+			resp := map[string]any{
+				"type":           "wake_yield",
+				"node_id":        c.profile.NodeID,
+				"group_id":       c.profile.AcousticGroupID,
+				"winner_node_id": "",
+				"generation":     c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID),
+				"reason":         reason,
+			}
+			if msg.ClaimID != 0 {
+				resp["claim_id"] = msg.ClaimID
+			}
+			_ = c.writeJSON(resp)
+		}
+		if verifier := c.server.deps.WakeVerifier; verifier != nil {
+			if ok, reason := verifier.VerifyWake(claimCtx, c.profile, msg.Confidence, probePCM); !ok {
+				yield(reason)
+				return
+			}
+		}
 		res, err := c.server.deps.Nodes.ClaimWake(claimCtx, claim)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				resp := map[string]any{
-					"type":           "wake_yield",
-					"node_id":        c.profile.NodeID,
-					"group_id":       c.profile.AcousticGroupID,
-					"winner_node_id": "",
-					"generation":     c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID),
-					"reason":         "cancelled",
-				}
-				if msg.ClaimID != 0 {
-					resp["claim_id"] = msg.ClaimID
-				}
-				_ = c.writeJSON(resp)
+				yield("cancelled")
 				return
 			}
 			c.sendError("wake_claim_failed", err.Error())
@@ -399,6 +429,13 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 			"ttl_ms":         ttl.Milliseconds(),
 			"turn_id":        turnID,
 			"vad_silence_ms": cmp.Or(c.profile.DefaultVADSilenceMS, 1100),
+		}
+		if c.profile.VerifyWakeSpeaker {
+			if len(probePCM) > 0 {
+				c.startWakeProbeCheck(parentCtx, turnID, res.Generation, probePCM)
+			} else {
+				resp["wake_probe"] = true
+			}
 		}
 		if msg.ClaimID != 0 {
 			resp["claim_id"] = msg.ClaimID
@@ -539,7 +576,7 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 
 	lang := cmp.Or(strings.TrimSpace(msg.Language), c.server.deps.Language)
 	if msg.WakeOnly && !isFollowUp {
-		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen)
+		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen, msg.LocalAckPlayed)
 		return
 	}
 	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, pcm, lang)

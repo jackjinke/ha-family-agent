@@ -7,11 +7,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -110,14 +112,20 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	}()
 
 	idResolver := identity.NewStoreResolver(db, cfg.Members)
-	if hub.Voiceprint.Enabled {
-		var emb identity.VoiceprintEmbedder
-		if strings.EqualFold(hub.Voiceprint.Adapter, "onnx_cmd") && strings.TrimSpace(hub.Voiceprint.Command) != "" {
-			emb = identity.NewCommandONNXEmbedder(hub.Voiceprint.ModelVersion, hub.Voiceprint.Command, hub.Voiceprint.Args...)
-		} else {
-			emb = identity.NewSpectralEmbedder()
+	emb := idResolver.ConfigureVoiceprint(hub.Voiceprint)
+	if closer, ok := emb.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
+	var wakeVerifier direct_ws.WakeVerifier
+	if hub.WakeVerify.Enabled {
+		tr, ok := emb.(direct_ws.WakeTranscriber)
+		if !ok || !slices.Contains(hub.Voiceprint.Args, "--daemon") {
+			return errors.New(`wake_verify requires voiceprint.adapter: "onnx_cmd" with --daemon`)
 		}
-		idResolver.SetVoiceprintEmbedder(emb, hub.Voiceprint.Threshold, hub.Voiceprint.Margin)
+		wakeVerifier, err = direct_ws.NewPatternWakeVerifier(tr, bus, hub.WakeVerify)
+		if err != nil {
+			return fmt.Errorf("initialize wake verifier: %w", err)
+		}
 	}
 	if err := idResolver.SeedFromConfig(ctx); err != nil {
 		return fmt.Errorf("seed household members: %w", err)
@@ -209,13 +217,15 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
 		nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
 		dws := direct_ws.NewServer(direct_ws.Deps{
-			Nodes:       nodeMgr,
-			Identity:    idResolver,
-			Brain:       turnEngine,
-			Speech:      sp,
-			Language:    hub.Household.Language,
-			NodeTokens:  nodeTokens,
-			RequireMTLS: hub.LANServer.RequireMTLS,
+			Collector:    collector,
+			Nodes:        nodeMgr,
+			Identity:     idResolver,
+			WakeVerifier: wakeVerifier,
+			Brain:        turnEngine,
+			Speech:       sp,
+			Language:     hub.Household.Language,
+			NodeTokens:   nodeTokens,
+			RequireMTLS:  hub.LANServer.RequireMTLS,
 		})
 		lanMux := http.NewServeMux()
 		lanMux.Handle("/ws/node", dws.Handler())
