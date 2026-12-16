@@ -38,7 +38,8 @@ class ProximitySocket {
 
  private:
   static constexpr size_t AUDIO_BLOCK_SIZE = 640;
-  static constexpr size_t AUDIO_BLOCK_COUNT = 16;
+  // Buffer up to 1.6 s in PSRAM so the 1.0 s claim prebuffer and any optional wake probe fit without dropping frames.
+  static constexpr size_t AUDIO_BLOCK_COUNT = 80;
   struct AudioBlock {
     uint32_t capture;
     uint16_t size;

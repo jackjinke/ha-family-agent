@@ -9,6 +9,7 @@
 
 #ifdef USE_PROXIMITY_WAKE_WS
 #include <deque>
+#include <mutex>
 #include <vector>
 
 #include "esphome/components/json/json_util.h"
@@ -48,11 +49,12 @@ class ProximityWake : public Component {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-  // I2S worker only. Bounded, non-blocking, and does not allocate.
+  // I2S worker only. Does not allocate.
   void feed_audio(const uint8_t *data, size_t size);
 
   // Main loop only. False means no claim was sent.
-  bool claim_wake(const std::string &phrase);
+  bool claim_wake(const std::string &phrase, bool gentle_vad = false, bool candidate = false);
+  void listen_for_wake_probe(bool listening);
   bool start_follow_up();
   void on_cancel(const char *reason = "key1_cancel");
   void on_playback_done(const char *status);
@@ -82,6 +84,7 @@ class ProximityWake : public Component {
     size_t end{0};
     size_t capacity{0};
     uint32_t generation{0};
+    bool is_placeholder{false};
   };
 
   void handle_message_(JsonObject root);
@@ -89,7 +92,7 @@ class ProximityWake : public Component {
   void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms);
   uint32_t stop_capture_();
   void finish_capture_(bool wake_only);
-  void observe_audio_(const uint8_t *data, size_t size, uint32_t capture);
+  void observe_audio_(const uint8_t *data, size_t size, uint32_t capture, bool allow_wake_only = true);
   void queue_playback_(JsonObject root, uint32_t generation);
   void queue_local_cue_(std::string_view cue_name, uint32_t generation);
   void pump_playback_();
@@ -123,6 +126,15 @@ class ProximityWake : public Component {
   std::string hub_conversation_id_;
   Phase phase_{Phase::IDLE};
   uint32_t claim_sent_at_{0};
+  bool claim_is_candidate_{false};
+  bool claim_sent_probe_{false};
+  static constexpr size_t CLAIM_BUF_CAPACITY = 32000;  // 1 s of 16 kHz mono PCM16.
+  // Serializes the audio producer and VAD state across the prebuffer-to-live handoff.
+  std::mutex claim_buf_mu_;
+  std::atomic<bool> claim_buf_active_{false};
+  AudioBytes claim_buf_;
+  size_t claim_buf_write_{0};
+  size_t claim_buf_valid_{0};
   uint32_t follow_up_sent_at_{0};
   uint32_t capture_started_at_{0};
   uint32_t lease_deadline_ms_{0};
@@ -167,7 +179,8 @@ class ProximityWake : public Component {
   bool played_audio_{false};
 #else
   void feed_audio(const uint8_t *, size_t) {}
-  bool claim_wake(const std::string &) { return false; }
+  bool claim_wake(const std::string &, bool = false, bool = false) { return false; }
+  void listen_for_wake_probe(bool) {}
   bool start_follow_up() { return false; }
   void on_cancel(const char * = "key1_cancel") {}
   void on_playback_done(const char *) {}

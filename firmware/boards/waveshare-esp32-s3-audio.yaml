@@ -9,6 +9,7 @@ substitutions:
   wake_upload_token: ''
   wake_upload_ca_cert_path: ''
   near_miss_active: ${True if nearmiss_model_path and wake_upload_url and wake_upload_token else False}
+  wake_candidate_verify: false
   direct_ws_url: ''
   direct_ws_token: ''
   direct_ws_ca_cert_path: ''
@@ -435,9 +436,44 @@ script:
           id(assistant_response) = true;
           id(assist_microphone_source).stop();
 
+  - id: stop_wake_detection
+    then:
+      - lambda: |-
+          id(wake_heads_detector).stop();
+          id(wake_detector).stop();
+          id(proximity).listen_for_wake_probe(false);
+
+  - id: process_detection
+    parameters:
+      cutoff: int
+      gentle_vad: bool
+      candidate: bool
+    then:
+      - lambda: |-
+          if (id(cancelled) || id(maintenance) || id(microphone_muted).state || id(assist).is_running() ||
+              id(proximity).is_active() || !id(board_speaker).is_stopped() || id(announcement_active)) {
+            return;
+          }
+          const std::string phrase = ${wake_phrase_label | tojson};
+          if (candidate) {
+            id(wake_uploader).on_near_miss_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
+            if (${'true' if wake_candidate_verify else 'false'} && id(proximity).is_configured() &&
+                id(proximity).has_recent_voice(gentle_vad)) {
+              id(route_wake).execute(phrase, gentle_vad, true);
+            }
+          } else {
+            if (id(proximity).is_configured() && !id(proximity).has_recent_voice(gentle_vad)) {
+              ESP_LOGD("assist", "Ignoring quiet-room false wake trigger");
+              return;
+            }
+            id(wake_uploader).on_wake_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
+            id(route_wake).execute(phrase, gentle_vad, false);
+          }
+
   - id: route_wake
     parameters:
       detected_phrase: string
+      candidate: bool
     then:
       - if:
           condition:
@@ -450,14 +486,18 @@ script:
             - lambda: |-
                 id(cancelled) = false;
                 if (id(proximity).is_configured()) {
-                  if (id(proximity).claim_wake(detected_phrase)) {
-                    id(assist_phase) = 1;
+                  if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
+                    if (!candidate) {
+                      id(assist_phase) = 1;
+                    }
                   } else {
                     ESP_LOGW("assist", "Direct wake arbitration unavailable");
-                    id(show_error).execute();
+                    if (!candidate) {
+                      id(show_error).execute();
+                    }
                     id(resume_wake_detection).execute();
                   }
-                } else if (id(ha_ready)) {
+                } else if (!candidate && id(ha_ready)) {
                   // Assist acquires an I2S RX reference before its on_start releases the detector's.
                   id(assistant_response) = false;
                   id(assist_phase) = 1;
@@ -597,6 +637,7 @@ binary_sensor:
               - script.execute:
                   id: route_wake
                   detected_phrase: ''
+                  candidate: false
     on_multi_click:
       - timing:
           - ON for at least 1s
@@ -642,6 +683,7 @@ button:
             - script.execute:
                 id: route_wake
                 detected_phrase: ''
+                candidate: false
   - platform: safe_mode
     name: Restart in safe mode
     entity_category: diagnostic

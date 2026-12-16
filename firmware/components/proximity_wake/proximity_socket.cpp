@@ -78,6 +78,67 @@ bool ProximitySocket::send(std::string message, uint32_t flush_capture) {
   return true;
 }
 
+#ifdef USE_PROXIMITY_WAKE_PROBE
+void ProximitySocket::send_probe(std::string header, WakeSnippet snippet, uint32_t capture) {
+  const auto connection = this->connection();
+  if ((connection & 1U) == 0) {
+    return;
+  }
+  auto *entry = new (std::nothrow) TxMessage{connection, 0, std::move(header), capture,
+                                            std::move(snippet.pcm), snippet.size, snippet.start};
+  if (capture != 0) {
+    this->pending_probe_.store(capture);
+  }
+  if (entry == nullptr || xQueueSend(this->tx_queue_, &entry, 0) != pdPASS) {
+    delete entry;
+    if (capture != 0) {
+      this->pending_probe_.compare_exchange_strong(capture, 0);
+    }
+    ESP_LOGW(TAG, "Could not queue optional wake probe");
+    return;
+  }
+  xTaskNotifyGive(this->tx_task_);
+}
+
+bool ProximitySocket::send_probe_(TxMessage &message) {
+  if (this->capture_.load() != message.probe_capture) {
+    return true;
+  }
+  constexpr char FIELD[] = ",\"pcm16_b64\":\"";
+  auto &header = message.text;
+  header.pop_back();  // Append the payload to the object without allocating a second JSON document.
+  header += FIELD;
+  const size_t payload_capacity = 4 * ((message.probe_size + 2) / 3);
+  AudioBytes text(static_cast<uint8_t *>(
+      heap_caps_malloc(header.size() + payload_capacity + 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  if (!text) {
+    ESP_LOGW(TAG, "Could not allocate optional wake probe message");
+    return true;
+  }
+  memcpy(text.get(), header.data(), header.size());
+  auto *pcm = message.probe_pcm.get();
+  if (message.probe_start != 0) {
+    std::rotate(pcm, pcm + message.probe_start, pcm + message.probe_size);
+  }
+  size_t encoded = 0;
+  const int result = mbedtls_base64_encode(text.get() + header.size(), payload_capacity + 1, &encoded,
+                                          pcm, message.probe_size);
+  message.probe_pcm.reset();
+  if (result != 0) {
+    ESP_LOGW(TAG, "Could not encode optional wake probe");
+    return true;
+  }
+  text.get()[header.size() + encoded] = '"';
+  text.get()[header.size() + encoded + 1] = '}';
+  const size_t text_size = header.size() + encoded + 2;
+  if (message.connection != this->connection() || this->capture_.load() != message.probe_capture) {
+    return true;
+  }
+  return esp_websocket_client_send_text(this->client_, reinterpret_cast<const char *>(text.get()), text_size,
+                                         pdMS_TO_TICKS(SEND_TIMEOUT_MS)) == static_cast<int>(text_size);
+}
+#endif
+
 bool ProximitySocket::receive(AudioBytes &data, size_t &size, uint32_t connection) {
   RxMessage message;
   while (xQueueReceive(this->rx_queue_, &message, 0) == pdPASS) {
@@ -159,6 +220,19 @@ void ProximitySocket::tx_loop_() {
     TxMessage *entry;
     while (xQueueReceive(this->tx_queue_, &entry, 0) == pdPASS) {
       std::unique_ptr<TxMessage> message(entry);
+#ifdef USE_PROXIMITY_WAKE_PROBE
+      if (message->probe_pcm != nullptr) {
+        const bool sent = message->connection != this->connection() || this->send_probe_(*message);
+        if (auto capture = message->probe_capture; capture != 0) {
+          this->pending_probe_.compare_exchange_strong(capture, 0);
+        }
+        if (!sent) {
+          this->restart();
+          break;
+        }
+        continue;
+      }
+#endif
       if (message->connection != this->connection()) {
         continue;
       }
