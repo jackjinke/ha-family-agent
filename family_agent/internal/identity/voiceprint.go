@@ -1,16 +1,12 @@
 package identity
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -22,6 +18,9 @@ const (
 	defaultVoiceprintThreshold = 0.80
 	defaultVoiceprintMargin    = 0.08
 	minVoiceprintPCMBytes      = 6400 // 200 ms at 16 kHz mono PCM16.
+	maxVoiceprintPCMBytes      = 2 * 16000 * 60
+	maxEmbeddingDim            = 4096
+	spectralModelVersion       = "spectral_mel48_v1"
 	spectralBands              = 24
 	spectralSampleRate         = 16000
 	spectralFrameSamples       = 400 // 25 ms
@@ -64,11 +63,14 @@ func NewSpectralEmbedder() *SpectralEmbedder {
 	return e
 }
 
-func (e *SpectralEmbedder) ModelVersion() string { return "spectral_mel48_v1" }
+func (e *SpectralEmbedder) ModelVersion() string { return spectralModelVersion }
 
-func (e *SpectralEmbedder) Embed(_ context.Context, pcm16k []byte) ([]float32, error) {
-	if len(pcm16k) < minVoiceprintPCMBytes {
-		return nil, fmt.Errorf("audio clip too short for voiceprint (%d bytes < %d)", len(pcm16k), minVoiceprintPCMBytes)
+func (e *SpectralEmbedder) Embed(ctx context.Context, pcm16k []byte) ([]float32, error) {
+	if err := validateVoiceprintPCM(pcm16k); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	nSamples := len(pcm16k) / 2
 	samples := make([]float64, nSamples)
@@ -149,54 +151,6 @@ func (e *SpectralEmbedder) Embed(_ context.Context, pcm16k []byte) ([]float32, e
 	return normalizeL2(out)
 }
 
-// CommandONNXEmbedder delegates CPU ONNX embedding extraction to a configured helper executable
-// (stdin JSON {"pcm16_b64":"...","sample_rate":16000} -> stdout JSON {"embedding":[...]}).
-type CommandONNXEmbedder struct {
-	modelVersion string
-	command      string
-	args         []string
-}
-
-func NewCommandONNXEmbedder(modelVersion, command string, args ...string) *CommandONNXEmbedder {
-	if strings.TrimSpace(modelVersion) == "" {
-		modelVersion = "onnx_speaker_v1"
-	}
-	return &CommandONNXEmbedder{modelVersion: modelVersion, command: command, args: args}
-}
-
-func (e *CommandONNXEmbedder) ModelVersion() string { return e.modelVersion }
-
-func (e *CommandONNXEmbedder) Embed(ctx context.Context, pcm16k []byte) ([]float32, error) {
-	if len(pcm16k) < minVoiceprintPCMBytes {
-		return nil, fmt.Errorf("audio clip too short for ONNX voiceprint (%d bytes)", len(pcm16k))
-	}
-	payload, err := json.Marshal(map[string]any{
-		"pcm16_b64":   base64.StdEncoding.EncodeToString(pcm16k),
-		"sample_rate": spectralSampleRate,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.CommandContext(ctx, e.command, e.args...)
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("onnx voiceprint helper failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	var resp struct {
-		Embedding []float32 `json:"embedding"`
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
-		return nil, fmt.Errorf("decode onnx voiceprint output: %w", err)
-	}
-	if len(resp.Embedding) == 0 {
-		return nil, errors.New("onnx voiceprint helper returned empty embedding")
-	}
-	return normalizeL2(resp.Embedding)
-}
-
 // SetVoiceprintEmbedder enables voiceprint speaker identification in Resolve and EnrollSample.
 func (r *StoreResolver) SetVoiceprintEmbedder(embedder VoiceprintEmbedder, threshold, margin float64) {
 	r.embedder = embedder
@@ -213,7 +167,11 @@ func (r *StoreResolver) SetVoiceprintEmbedder(embedder VoiceprintEmbedder, thres
 }
 
 func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInput) (domain.SpeakerContext, bool) {
-	if r.embedder == nil || len(in.AudioPCM16) < minVoiceprintPCMBytes {
+	if r.embedder == nil || validateVoiceprintPCM(in.AudioPCM16) != nil || ctx.Err() != nil {
+		return domain.SpeakerContext{}, false
+	}
+	model := r.embedder.ModelVersion()
+	if model == "" {
 		return domain.SpeakerContext{}, false
 	}
 	probe, err := r.embedder.Embed(ctx, in.AudioPCM16)
@@ -221,11 +179,17 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 		slog.DebugContext(ctx, "voiceprint embedding skipped", "error", err)
 		return domain.SpeakerContext{}, false
 	}
+	probeNorm, err := embeddingNorm(probe)
+	if err != nil {
+		slog.DebugContext(ctx, "invalid voiceprint probe", "error", err)
+		return domain.SpeakerContext{}, false
+	}
 	rows, err := r.db.SQL().QueryContext(ctx, `
-		SELECT m.member_id, m.display_name, m.role, m.speech_pace, m.vad_silence_ms, v.embedding
+		SELECT m.member_id, m.display_name, m.role, m.speech_pace, m.vad_silence_ms,
+		       CASE WHEN typeof(v.embedding) = 'blob' AND length(v.embedding) = ? THEN v.embedding END
 		FROM member_voiceprints v
 		JOIN members m ON m.member_id = v.member_id
-		WHERE m.active = 1 AND v.model_version = ?`, r.embedder.ModelVersion())
+		WHERE m.active = 1 AND v.model_version = ?`, len(probe)*4, model)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.WarnContext(ctx, "voiceprint query failed", "error", err)
@@ -243,19 +207,27 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 		var m MemberRecord
 		var blob []byte
 		if err := rows.Scan(&m.MemberID, &m.DisplayName, &m.Role, &m.SpeechPace, &m.VADSilenceMS, &blob); err != nil {
-			continue
+			slog.WarnContext(ctx, "voiceprint row unreadable", "error", err)
+			return domain.SpeakerContext{}, false
 		}
-		enrolled, err := decodeEmbedding(blob)
-		if err != nil || len(enrolled) != len(probe) {
-			continue
+		sim, valid := scoreVoiceprint(probe, probeNorm, blob)
+		if !valid {
+			// A damaged enrollment may be the runner-up. Do not grant authority from a partial roster.
+			slog.WarnContext(ctx, "invalid enrolled voiceprint", "model_version", model)
+			return domain.SpeakerContext{}, false
 		}
-		sim := cosineSimilarity(probe, enrolled)
 		prev, ok := bestByMember[m.MemberID]
 		if !ok || sim > prev.score {
 			bestByMember[m.MemberID] = memberScore{member: m, score: sim}
 		}
 	}
-	if len(bestByMember) == 0 {
+	if err := rows.Err(); err != nil {
+		if ctx.Err() == nil {
+			slog.WarnContext(ctx, "voiceprint roster incomplete", "error", err)
+		}
+		return domain.SpeakerContext{}, false
+	}
+	if len(bestByMember) == 0 || ctx.Err() != nil {
 		return domain.SpeakerContext{}, false
 	}
 
@@ -274,16 +246,8 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 			hasSecond = true
 		}
 	}
-	threshold := r.vpThreshold
-	if threshold <= 0 {
-		threshold = defaultVoiceprintThreshold
-	}
-	margin := r.vpMargin
-	if margin <= 0 {
-		margin = defaultVoiceprintMargin
-	}
-
-	if best.score >= threshold && (!hasSecond || best.score-second.score >= margin) {
+	threshold, margin := r.vpThreshold, r.vpMargin
+	if best.score >= threshold && (!hasSecond || (best.score > second.score && best.score-second.score >= margin)) {
 		ctxOut := r.identifiedContext(in, best.member)
 		ctxOut.Source = "voiceprint"
 		ctxOut.Confidence = best.score
@@ -299,23 +263,38 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 
 // EnrollSampleWithSource computes and persists an L2-normalized voiceprint embedding for an active member.
 func (r *StoreResolver) EnrollSampleWithSource(ctx context.Context, memberID string, pcm16k []byte, sourceArtifact string) (VoiceprintRecord, error) {
-	if len(pcm16k) == 0 {
-		return VoiceprintRecord{}, errors.New("enrollment sample must not be empty")
-	}
 	emb := r.embedder
 	if emb == nil {
-		emb = NewSpectralEmbedder()
+		return VoiceprintRecord{}, errors.New("voiceprint enrollment requires a configured provider")
+	}
+	if err := validateVoiceprintPCM(pcm16k); err != nil {
+		return VoiceprintRecord{}, err
+	}
+	model := emb.ModelVersion()
+	if model == "" {
+		return VoiceprintRecord{}, errors.New("voiceprint provider has no model version")
 	}
 	vec, err := emb.Embed(ctx, pcm16k)
 	if err != nil {
 		return VoiceprintRecord{}, fmt.Errorf("compute voiceprint embedding: %w", err)
 	}
-	blob := encodeEmbedding(vec)
+	norm, err := embeddingNorm(vec)
+	if err != nil {
+		return VoiceprintRecord{}, fmt.Errorf("invalid enrollment embedding: %w", err)
+	}
+	blob := make([]byte, len(vec)*4)
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(blob[i*4:], math.Float32bits(float32(float64(v)/norm)))
+	}
 	now := time.Now().UTC()
+	sourceArtifact = strings.TrimSpace(sourceArtifact)
 	res, err := r.db.SQL().ExecContext(ctx, `
 		INSERT INTO member_voiceprints (member_id, model_version, embedding, source_artifact, created_at)
-		SELECT member_id, ?, ?, NULLIF(?, ''), ? FROM members WHERE member_id = ? AND active = 1`,
-		emb.ModelVersion(), blob, strings.TrimSpace(sourceArtifact), store.FormatTime(now), memberID)
+		SELECT member_id, ?, ?, NULLIF(?, ''), ? FROM members WHERE member_id = ? AND active = 1
+		AND NOT EXISTS (
+			SELECT 1 FROM member_voiceprints
+			WHERE model_version = ? AND (typeof(embedding) <> 'blob' OR length(embedding) <> ?)
+		)`, model, blob, sourceArtifact, store.FormatTime(now), memberID, model, len(blob))
 	if err != nil {
 		return VoiceprintRecord{}, fmt.Errorf("enroll voiceprint for member %q: %w", memberID, err)
 	}
@@ -324,15 +303,18 @@ func (r *StoreResolver) EnrollSampleWithSource(ctx context.Context, memberID str
 		return VoiceprintRecord{}, err
 	}
 	if affected == 0 {
-		return VoiceprintRecord{}, fmt.Errorf("cannot enroll voiceprint: no active member %q", memberID)
+		return VoiceprintRecord{}, fmt.Errorf("cannot enroll voiceprint: member %q must be active and all enrollments for model %q must have the same dimension", memberID, model)
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return VoiceprintRecord{}, err
+	}
 	return VoiceprintRecord{
 		ID:             id,
 		MemberID:       memberID,
-		ModelVersion:   emb.ModelVersion(),
+		ModelVersion:   model,
 		Dim:            len(vec),
-		SourceArtifact: strings.TrimSpace(sourceArtifact),
+		SourceArtifact: sourceArtifact,
 		CreatedAt:      now,
 	}, nil
 }
@@ -371,53 +353,52 @@ func (r *StoreResolver) DeleteVoiceprint(ctx context.Context, id int64) (bool, e
 	return n > 0, err
 }
 
-func encodeEmbedding(vec []float32) []byte {
-	buf := make([]byte, len(vec)*4)
-	for i, v := range vec {
-		binary.LittleEndian.PutUint32(buf[i*4:i*4+4], math.Float32bits(v))
+func validateVoiceprintPCM(pcm []byte) error {
+	if size := len(pcm); size < minVoiceprintPCMBytes || size > maxVoiceprintPCMBytes || size%2 != 0 {
+		return fmt.Errorf("invalid 16 kHz PCM16 voiceprint clip length (%d bytes)", size)
 	}
-	return buf
+	return nil
 }
 
-func decodeEmbedding(buf []byte) ([]float32, error) {
-	if len(buf) == 0 || len(buf)%4 != 0 {
-		return nil, errors.New("corrupt embedding byte length")
+func embeddingNorm(vec []float32) (float64, error) {
+	if len(vec) < 2 || len(vec) > maxEmbeddingDim {
+		return 0, fmt.Errorf("invalid voiceprint embedding dimension %d", len(vec))
 	}
-	vec := make([]float32, len(buf)/4)
-	for i := range vec {
-		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4 : i*4+4]))
-	}
-	return vec, nil
-}
-
-func normalizeL2(vec []float32) ([]float32, error) {
 	var sum float64
 	for _, v := range vec {
 		sum += float64(v) * float64(v)
 	}
-	norm := math.Sqrt(sum)
-	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
-		return nil, errors.New("zero-energy voiceprint embedding")
+	if sum == 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, errors.New("voiceprint embedding must have finite nonzero energy")
 	}
-	out := make([]float32, len(vec))
-	for i, v := range vec {
-		out[i] = float32(float64(v) / norm)
-	}
-	return out, nil
+	return math.Sqrt(sum), nil
 }
 
-func cosineSimilarity(a, b []float32) float64 {
-	var dot, na, nb float64
-	for i := range a {
-		fa, fb := float64(a[i]), float64(b[i])
-		dot += fa * fb
-		na += fa * fa
-		nb += fb * fb
+func normalizeL2(vec []float32) ([]float32, error) {
+	norm, err := embeddingNorm(vec)
+	if err != nil {
+		return nil, err
 	}
-	if na == 0 || nb == 0 {
-		return 0
+	for i, v := range vec {
+		vec[i] = float32(float64(v) / norm)
 	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+	return vec, nil
+}
+
+func scoreVoiceprint(probe []float32, probeNorm float64, blob []byte) (float64, bool) {
+	if len(blob) != len(probe)*4 {
+		return 0, false
+	}
+	var dot, sum float64
+	for i, v := range probe {
+		e := float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:])))
+		dot += float64(v) * e
+		sum += e * e
+	}
+	if sum == 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, false
+	}
+	return max(-1, min(1, dot/(probeNorm*math.Sqrt(sum)))), true
 }
 
 func hzToMel(hz float64) float64  { return 2595.0 * math.Log10(1.0+hz/700.0) }

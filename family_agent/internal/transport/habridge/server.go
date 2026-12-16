@@ -48,6 +48,7 @@ type Deps struct {
 	DeniedDomains        []string
 	APIToken             string
 	IngressUI            http.Handler
+	DirectCollector      http.Handler
 	IsTrustedIngressPeer func(remoteAddr string) bool
 }
 type Server struct {
@@ -63,6 +64,9 @@ func NewServer(deps Deps) *Server {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/health", s.health)
 	api.HandleFunc("POST /api/v1/turn/stream", s.turnStream)
+	if deps.DirectCollector != nil {
+		api.Handle("GET /api/v1/collector/direct", deps.DirectCollector)
+	}
 	api.HandleFunc("POST /api/v1/stt", s.stt)
 	api.HandleFunc("POST /api/v1/tts", s.tts)
 	api.HandleFunc("POST /api/v1/wake/claim", s.claimWake)
@@ -634,6 +638,10 @@ func (s *Server) enrollVoiceprint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pcm := raw
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "audio/wav") && !speech.IsWAV(raw) {
+		writeError(w, http.StatusBadRequest, "invalid WAV sample")
+		return
+	}
 	if speech.IsWAV(raw) {
 		normalized, nerr := speech.NormalizeWAVTo16kMonoPCM16(raw)
 		if nerr != nil {
@@ -709,7 +717,9 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request) {
-	schedules, err := s.deps.Scheduler.List(r.Context(), scheduler.ListFilter{IncludeInactive: true})
+	schedules, err := s.deps.Scheduler.List(r.Context(), scheduler.ListFilter{
+		IncludeInactive: true, Visibility: scheduler.ScheduleVisibility{ExcludePrivate: true},
+	})
 	if err != nil {
 		requestFailure(w, r, http.StatusInternalServerError, "list schedules", err)
 		return

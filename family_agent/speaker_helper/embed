@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=${0%/*}
+exec "$root/ld.so" --inhibit-cache --library-path "$root/lib" "$root/speaker-embed" "$@"

@@ -16,10 +16,20 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 )
 
+// VoicePrincipal deliberately carries no authority across audio segments.
+// A nil prior means command-only verification, not an unknown speaker.
+type VoicePrincipal struct {
+	Kind     domain.IdentityKind
+	MemberID string
+}
+
+const VoiceConflict = "voice_conflict"
+
 type IdentityInput struct {
 	Node       domain.NodeProfile
 	HAUserID   string // Set only by an authenticated Home Assistant transport.
 	AudioPCM16 []byte
+	Prior      *VoicePrincipal
 	TurnID     string
 }
 
@@ -63,6 +73,21 @@ func NewStoreResolver(db *store.DB, cfg config.MembersConfig) *StoreResolver {
 	}
 }
 
+// ConfigureVoiceprint selects the same validated provider for live and offline resolution.
+func (r *StoreResolver) ConfigureVoiceprint(cfg config.VoiceprintConfig) VoiceprintEmbedder {
+	var emb VoiceprintEmbedder
+	if cfg.Enabled {
+		switch cfg.Adapter {
+		case "spectral":
+			emb = NewSpectralEmbedder()
+		case "onnx_cmd":
+			emb = NewCommandONNXEmbedder(cfg.ModelVersion, cfg.Command, cfg.Args...)
+		}
+	}
+	r.SetVoiceprintEmbedder(emb, cfg.Threshold, cfg.Margin)
+	return emb
+}
+
 func (r *StoreResolver) SeedFromConfig(ctx context.Context) error {
 	if len(r.cfg.Members) == 0 {
 		return nil
@@ -104,10 +129,22 @@ func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.Sp
 			slog.WarnContext(ctx, "could not look up authenticated speaker", "error", err)
 		}
 	}
-	if vpCtx, ok := r.resolveByVoiceprint(ctx, in); ok {
-		return vpCtx
+	current, ok := r.resolveByVoiceprint(ctx, in)
+	if !ok {
+		current = r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
 	}
-	return r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
+	if prior := in.Prior; prior != nil {
+		// Never borrow the wake speaker's role. Missing evidence cannot be
+		// repaired by a self-claim, or by a different speaker in a follow-up.
+		if prior.Kind == domain.IdentityIdentified {
+			if current.Kind != domain.IdentityIdentified || prior.MemberID != current.MemberID {
+				return r.unverifiedContext(in, domain.IdentityAmbiguous, VoiceConflict)
+			}
+		} else if current.Kind == domain.IdentityIdentified {
+			return r.unverifiedContext(in, domain.IdentityAmbiguous, "unverified_initiator")
+		}
+	}
+	return current
 }
 
 // BuildAmbiguousContext gives a borderline voiceprint match no member authority.

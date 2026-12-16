@@ -1,0 +1,200 @@
+package e2e
+
+import (
+	"encoding/base64"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/identity"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
+)
+
+func TestPersonalReminderTimeAnswerBelongsToVerifiedMember(t *testing.T) {
+	results := writeArtifact(t, "a time-only follow-up inherits only its own verified personal reminder", map[string]any{
+		"creator": adult, "other": otherAdult, "answer": "明天下午三点",
+	})
+	const args = `{"kind":"one_shot","title":"Package","message":"Collect package","trigger_at":"2032-01-02T15:00:00Z"}`
+	for _, tc := range []struct {
+		name, who        string
+		fresh, delivered bool
+	}{
+		{"same member", adult, false, true},
+		{"other member", otherAdult, false, false},
+		{"new wake", adult, true, false},
+		{"guest", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t, hubOptions{configure: withReminderBindings, rounds: []llm.ScriptedRound{
+				textRound("什么时候提醒你？"), toolRound(callItem("schedule", "schedule_create", args)), textRound("Done."),
+			}})
+			now := time.Date(2032, 1, 1, 15, 0, 0, 0, time.UTC)
+			h.scheduler.SetClock(func() time.Time { return now })
+			question := h.run(t, h.directInput(t, sofa, adult, "帮我设置一个提醒，去取快递。", ""))
+			question.continued(t, true)
+			in := h.directInput(t, sofa, tc.who, "明天下午三点", question.audit.HubConversationID)
+			in.ContinuationVerified = !tc.fresh
+			h.run(t, in)
+			now = now.Add(24 * time.Hour)
+			must(t, h.scheduler.Tick(h.ctx))
+			got := h.home.RecordedNotifications()
+			results[tc.name] = got
+			if tc.delivered {
+				if len(got) != 1 || got[0].Service != "mobile_app_adult_1" || got[0].Message != "Collect package" {
+					t.Fatalf("incorrect personal delivery: %+v", got)
+				}
+			} else if len(got) > 0 {
+				t.Fatalf("time fragment was treated as authority: %+v", got)
+			}
+			if len(h.home.RecordedAnnouncements()) != 0 {
+				t.Fatal("private request was broadcast")
+			}
+		})
+	}
+}
+
+func TestDirectWSPairedVoiceAndSpeakerChange(t *testing.T) {
+	results := writeArtifact(t, "speaker-bound wake, command and follow-ups", map[string]any{"first": adult, "other": otherAdult, "child": child})
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.Nodes {
+				cfg.Nodes.Nodes[i].VerifyWakeSpeaker = true
+			}
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].ElectionWindowMS = 50
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+			cfg.Hub.Memory.SameNodeWindowSeconds = 120
+			cfg.Hub.Household.Language = "en"
+		},
+		rounds: []llm.ScriptedRound{
+			textRound("What time?"), textRound("Welcome."), textRound("Hello."),
+			textRound("Which story?"), textRound("Let's read."), textRound("Welcome back."),
+		},
+	})
+	h.identity.SetVoiceprintEmbedder(identity.NewSpectralEmbedder(), .85, .08)
+	a := synthHarmonicPCM16(16000, 650, []float64{160, 480, 1100})
+	b := synthHarmonicPCM16(16000, 650, []float64{2100, 4300, 6100})
+	kid := synthHarmonicPCM16(16000, 650, []float64{360, 1080, 2700})
+	for id, pcm := range map[string][]byte{adult: a, otherAdult: b, child: kid} {
+		must(t, h.identity.EnrollSample(h.ctx, id, pcm))
+		h.seedFact(t, study, id, memory.MemoryWrite{Scope: domain.ScopeMember, OwnerID: id, Content: "preference_" + id, Tags: "preference", Sensitivity: domain.SensitivityNormal})
+	}
+	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en", NodeTokens: map[string]string{study: "test"}}).Handler())
+	defer srv.Close()
+	ws, _, err := dialDirectWS(t, srv.URL, study, "test")
+	must(t, err)
+	defer ws.Close()
+	type msg = map[string]any
+	grant := func() msg {
+		t.Helper()
+		must(t, ws.WriteJSON(msg{"type": "wake_claim", "snr_db": 26.0}))
+		g := readWSMsgOfType(t, ws, "wake_grant")
+		if g["wake_probe"] != true {
+			t.Fatalf("probe not requested: %v", g)
+		}
+		return g
+	}
+	probe := func(g msg, pcm []byte) {
+		t.Helper()
+		must(t, ws.WriteJSON(msg{"type": "wake_probe", "turn_id": g["turn_id"], "lease_id": g["lease_id"], "generation": g["generation"], "pcm16_b64": base64.StdEncoding.EncodeToString(pcm)}))
+	}
+	say := func(g msg, pcm []byte, txt string) msg {
+		t.Helper()
+		h.voice.SetBehavior(speech.FakeBehavior{Transcript: txt})
+		if pcm != nil {
+			must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+		}
+		must(t, ws.WriteJSON(msg{"type": "audio_end", "turn_id": g["turn_id"], "wake_only": pcm == nil}))
+		_, done := readAudioFramesUntilTurnDone(t, ws)
+		must(t, ws.WriteJSON(msg{"type": "playback_ack", "turn_id": g["turn_id"], "lease_id": g["lease_id"], "generation": g["generation"], "status": "confirmed_completed"}))
+		return done
+	}
+	next := func(done msg) msg {
+		t.Helper()
+		must(t, ws.WriteJSON(msg{"type": "follow_up_start", "hub_conversation_id": done["hub_conversation_id"]}))
+		return readWSMsgOfType(t, ws, "follow_up_ack")
+	}
+	assertPrincipal := func(done msg, member string) {
+		t.Helper()
+		got := sqlValue[string](t, h, `SELECT COALESCE(member_id,'') FROM turn_audit WHERE turn_id=?`, done["turn_id"])
+		if got != member {
+			t.Fatalf("speaker = %q, want %q for %v", got, member, done)
+		}
+		results[done["turn_id"].(string)] = msg{"speaker": got, "reply": done["response_text"]}
+	}
+	conflict := func(done msg) {
+		t.Helper()
+		assertPrincipal(done, "")
+		if !strings.Contains(done["response_text"].(string), "wake me again") || done["continue_conversation"] != false {
+			t.Fatalf("did not stop on speaker change: %v", done)
+		}
+	}
+	// A wake-only acknowledgment isn't authority, but must retain evidence for the first command.
+	g := grant()
+	probe(g, a)
+	cue := say(g, nil, "")
+	first := say(next(cue), a, "Remind me about my preference.")
+	assertPrincipal(first, adult)
+	conflict(say(next(first), b, "At three tomorrow."))
+	if len(h.model.Requests()) != 1 {
+		t.Fatal("cross-speaker completion reached the model")
+	}
+	g = grant()
+	probe(g, a)
+	probe(g, b)
+	if readWSMsgOfType(t, ws, "error")["code"] != "unexpected_wake_probe" {
+		t.Fatal("accepted a second wake sample")
+	}
+	conflict(say(g, b, "Send it to me."))
+	if len(h.model.Requests()) != 1 {
+		t.Fatal("conflicting wake/command reached the model")
+	}
+	old := g
+	g = grant()
+	probe(old, b)
+	if readWSMsgOfType(t, ws, "error")["code"] != "unexpected_wake_probe" {
+		t.Fatal("stale probe crossed leases")
+	}
+	assertPrincipal(say(g, b, "I am Adult Two, what is my preference?"), "")
+	g = grant()
+	probe(g, []byte{1, 2, 3})
+	if readWSMsgOfType(t, ws, "error")["code"] != "invalid_wake_probe" {
+		t.Fatal("accepted partial PCM")
+	}
+	assertPrincipal(say(g, a, "My preference?"), "")
+	g = grant()
+	probe(g, kid)
+	story := say(g, kid, "A story about my preference.")
+	assertPrincipal(story, child)
+	follow := next(story)
+	if follow["vad_silence_ms"] != float64(h.cfg.Members.RoleDefaults[domain.RoleChild].VADSilenceMS) {
+		t.Fatalf("child pause not applied: %v", follow)
+	}
+	final := say(follow, kid, "A short one.")
+	assertPrincipal(final, child)
+	if final["hub_conversation_id"] != story["hub_conversation_id"] {
+		t.Fatal("child follow-up lost its history")
+	}
+	g = grant()
+	probe(g, b)
+	assertPrincipal(say(g, b, "My preference?"), otherAdult)
+	requests := h.model.Requests()
+	if len(requests) != 6 {
+		t.Fatalf("model requests: %d", len(requests))
+	}
+	for i, owner := range []string{adult, "", "", child, child, otherAdult} {
+		for _, id := range []string{adult, child, otherAdult} {
+			if strings.Contains(requests[i].Instructions, "preference_"+id) != (owner == id) {
+				t.Fatalf("request %d had incorrect member memory for %s", i, id)
+			}
+		}
+	}
+}
