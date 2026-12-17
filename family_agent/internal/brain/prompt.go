@@ -301,6 +301,7 @@ func appendRoleAndFollowUp(b *strings.Builder, role domain.Role, canFollowUp, ca
 	} else {
 		b.WriteString("Continued listening is unavailable for this turn. Give the best standalone response.\n")
 	}
+	b.WriteString("If the speaker clearly indicates they did not mean to wake you, were talking to someone else, or have nothing else for you (and no tool action is needed), reply with the exact token [[SILENT]] and nothing else so the device closes silently.\n")
 }
 
 func appendMemoryFacts(b *strings.Builder, packet memory.MemoryPacket) {

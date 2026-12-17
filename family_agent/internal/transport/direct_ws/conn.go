@@ -17,32 +17,33 @@ import (
 )
 
 type inboundMessage struct {
-	Type              string   `json:"type"`
-	NodeID            string   `json:"node_id"`
-	FirmwareVersion   string   `json:"firmware_version"`
-	LocalCues         []string `json:"local_cues"`
-	ClaimID           uint32   `json:"claim_id"`
-	ReqID             uint32   `json:"req_id"`
-	WakeWord          string   `json:"wake_word"`
-	Confidence        string   `json:"confidence"`
-	PCM16             string   `json:"pcm16_b64"`
-	ProbeUnavailable  bool     `json:"probe_unavailable"`
-	SpeechRMSdB       *float64 `json:"speech_rms_db"`
-	RMSdBFS           *float64 `json:"rms_dbfs"`
-	NoiseFloordB      *float64 `json:"noise_floor_db"`
-	SNRdB             *float64 `json:"snr_db"`
-	ClientTSMS        int64    `json:"client_ts_ms"`
-	HubConversationID string   `json:"hub_conversation_id"`
-	LeaseID           string   `json:"lease_id"`
-	Generation        uint64   `json:"generation"`
-	LeaseGeneration   uint64   `json:"lease_generation"`
-	TurnID            string   `json:"turn_id"`
-	Language          string   `json:"language"`
-	WakeOnly          bool     `json:"wake_only"`
-	LocalAckPlayed    bool     `json:"local_ack_played"`
-	SilentAck         bool     `json:"silent_ack"`
-	Status            string   `json:"status"`
-	Reason            string   `json:"reason"`
+	Type                string   `json:"type"`
+	NodeID              string   `json:"node_id"`
+	FirmwareVersion     string   `json:"firmware_version"`
+	LocalCues           []string `json:"local_cues"`
+	ClaimID             uint32   `json:"claim_id"`
+	ReqID               uint32   `json:"req_id"`
+	WakeWord            string   `json:"wake_word"`
+	Confidence          string   `json:"confidence"`
+	PCM16               string   `json:"pcm16_b64"`
+	ProbeUnavailable    bool     `json:"probe_unavailable"`
+	SpeechRMSdB         *float64 `json:"speech_rms_db"`
+	RMSdBFS             *float64 `json:"rms_dbfs"`
+	NoiseFloordB        *float64 `json:"noise_floor_db"`
+	SNRdB               *float64 `json:"snr_db"`
+	ClientTSMS          int64    `json:"client_ts_ms"`
+	HubConversationID   string   `json:"hub_conversation_id"`
+	LeaseID             string   `json:"lease_id"`
+	Generation          uint64   `json:"generation"`
+	LeaseGeneration     uint64   `json:"lease_generation"`
+	TurnID              string   `json:"turn_id"`
+	Language            string   `json:"language"`
+	WakeOnly            bool     `json:"wake_only"`
+	LocalAckPlayed      bool     `json:"local_ack_played"`
+	LocalThinkingPlayed bool     `json:"local_thinking_played"`
+	SilentAck           bool     `json:"silent_ack"`
+	Status              string   `json:"status"`
+	Reason              string   `json:"reason"`
 }
 
 type nodeConn struct {
@@ -625,7 +626,7 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen, msg.LocalAckPlayed, msg.SilentAck)
 		return
 	}
-	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, pcm, lang)
+	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, msg.LocalThinkingPlayed, pcm, lang)
 }
 
 func (c *nodeConn) isCurrentTurn(turnID string, gen uint64) bool {

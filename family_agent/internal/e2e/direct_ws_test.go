@@ -1073,3 +1073,85 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 		t.Fatalf("expected immediate silent turn_done(continue_conversation=false), got %+v", silentDone)
 	}
 }
+
+func TestDirectWSSilentDismissalAndLocalThinking(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+			cfg.Hub.Speech.Placeholder.ThinkingGraceMS = 40
+			if cfg.Hub.Speech.Placeholder.Phrases == nil {
+				cfg.Hub.Speech.Placeholder.Phrases = map[string]string{}
+			}
+			cfg.Hub.Speech.Placeholder.Phrases["thinking"] = "稍等。"
+		},
+		rounds: []llm.ScriptedRound{
+			{TextDeltas: []string{"[", "[", "SILENT", "]]."}, OutputItems: []llm.ResponseItem{{Type: "message", Role: "assistant", Content: "[[SILENT]]."}}},
+			{Delay: 120 * time.Millisecond, TextDeltas: []string{"好的，已打开。"}},
+		},
+	})
+	must(t, h.voice.WarmPlaceholders(h.ctx))
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa, "local_cues": []string{"wake_ack", "thinking"}}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+
+	pcm := synthHarmonicPCM16(16000, 160, []float64{300})
+	// 1. Standalone dismissal phrase closes silently with 0 LLM calls and releases lease immediately (no playback_ack needed).
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "没事了。"})
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "confidence": "confident"}))
+	g1 := readWSMsgOfType(t, ws, "wake_grant")
+	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g1["turn_id"], "local_thinking_played": true}))
+	var m1 map[string]any
+	must(t, ws.ReadJSON(&m1))
+	if m1["type"] != "turn_done" || m1["silent"] != true || m1["continue_conversation"] != false || m1["response_text"] != "" {
+		t.Fatalf("expected silent turn_done for fast-path dismissal, got %+v", m1)
+	}
+	if got := len(h.model.Requests()); got != 0 {
+		t.Fatalf("expected 0 LLM calls for fast-path dismissal, got %d", got)
+	}
+
+	// 2. Arbitrary dismissal answered by LLM with streamed [[SILENT]] also closes silently (and duplicate OutputItems don't break it).
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "我刚才是跟别人说话呢。"})
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 2, "confidence": "confident"}))
+	g2 := readWSMsgOfType(t, ws, "wake_grant")
+	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g2["turn_id"], "local_thinking_played": true}))
+	var m2 map[string]any
+	must(t, ws.ReadJSON(&m2))
+	if m2["type"] != "turn_done" || m2["silent"] != true || m2["continue_conversation"] != false || m2["response_text"] != "" {
+		t.Fatalf("expected silent turn_done for [[SILENT]] reply, got %+v", m2)
+	}
+
+	// 3. Compound utterance ("算了，还是打开吧。") is NOT swallowed by dismissal fast-path, and local_thinking_played suppresses duplicate thinking cue.
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "算了，还是打开吧。"})
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 3, "confidence": "confident"}))
+	g3 := readWSMsgOfType(t, ws, "wake_grant")
+	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g3["turn_id"], "local_thinking_played": true}))
+	var ttsFrames int
+	for {
+		msg := readWSMsgOfType(t, ws, "local_cue", "audio_frame", "turn_done")
+		if msg["type"] == "local_cue" && msg["cue"] == "thinking" {
+			t.Fatalf("unexpected duplicate local_cue(thinking) when local_thinking_played=true")
+		}
+		if msg["type"] == "audio_frame" {
+			ttsFrames++
+		}
+		if msg["type"] == "turn_done" {
+			if msg["response_text"] != "好的，已打开。" || ttsFrames == 0 {
+				t.Fatalf("expected normal spoken reply for compound utterance, got %+v (ttsFrames=%d)", msg, ttsFrames)
+			}
+			break
+		}
+	}
+}

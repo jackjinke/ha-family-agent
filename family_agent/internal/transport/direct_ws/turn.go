@@ -67,12 +67,13 @@ func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc
 		c.speaker.reset()
 		cap := c.takeCaptureLocked()
 		c.mu.Unlock()
-		cap.finish(brain.PlaybackUnobserved, "")
+		cap.finish(brain.PlaybackConfirmedCompleted, "")
 		_ = c.writeJSON(map[string]any{
 			"type":                  "turn_done",
 			"turn_id":               turnID,
 			"generation":            gen,
 			"continue_conversation": false,
+			"silent":                true,
 			"response_text":         "",
 		})
 		c.releaseLeaseAndBroadcast(leaseID)
@@ -148,6 +149,7 @@ func (c *nodeConn) runTurn(
 	gen uint64,
 	convID string,
 	isFollowUp bool,
+	localThinkingPlayed bool,
 	pcm []byte,
 	language string,
 ) {
@@ -398,7 +400,10 @@ func (c *nodeConn) runTurn(
 		return true
 	}
 
-	var brainErr string
+	var (
+		brainErr     string
+		sentAnyAudio bool
+	)
 	for ev := range events {
 		if !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
 			cancel()
@@ -409,18 +414,24 @@ func (c *nodeConn) runTurn(
 		}
 		switch ev.Kind {
 		case brain.EventPlaceholder:
-			if textQueued.Load() {
+			if textQueued.Load() || (localThinkingPlayed && ev.PlaceholderKey == "thinking") {
 				continue
 			}
 			if c.hasLocalCue(ev.PlaceholderKey) {
-				enqueueLocalCue(ev.PlaceholderKey)
+				if enqueueLocalCue(ev.PlaceholderKey) {
+					sentAnyAudio = true
+				}
 			} else if wav, text, ok := c.server.deps.Speech.CachedPlaceholder(ev.PlaceholderKey); ok && len(wav) > 0 {
-				enqueuePlaceholder(ev.PlaceholderKey, text, wav)
+				if enqueuePlaceholder(ev.PlaceholderKey, text, wav) {
+					sentAnyAudio = true
+				}
 			}
 		case brain.EventTextClause:
 			textQueued.Store(true)
 			responseText.WriteString(ev.Text)
-			enqueueTTS(ev.Text)
+			if enqueueTTS(ev.Text) {
+				sentAnyAudio = true
+			}
 		case brain.EventContinueConversation:
 			wantContinue = ev.Continue
 		case brain.EventGenerationDone:
@@ -472,6 +483,33 @@ func (c *nodeConn) runTurn(
 	c.stopHeartbeatLocked()
 	c.activeTurnID = ""
 	c.turnCancel = nil
+	if responseText.Len() == 0 && !wantContinue && !sentAnyAudio {
+		c.activeLeaseID = ""
+		c.activeGen = 0
+		c.speaker.reset()
+		c.armedTurnID = ""
+		c.armedConvID = ""
+		c.armedLeaseID = ""
+		c.armedGen = 0
+		if t := c.capture; t != nil {
+			t.delivered = time.Now()
+			t.Timings["processing_ms"] = time.Since(sttStart).Milliseconds()
+		}
+		cap := c.takeCaptureLocked()
+		c.mu.Unlock()
+		cap.finish(brain.PlaybackConfirmedCompleted, "")
+		_ = c.writeJSON(map[string]any{
+			"type":                  "turn_done",
+			"turn_id":               turnID,
+			"hub_conversation_id":   finalConvID,
+			"generation":            gen,
+			"continue_conversation": false,
+			"silent":                true,
+			"response_text":         "",
+		})
+		c.releaseLeaseAndBroadcast(leaseID)
+		return
+	}
 	c.pendingAckTurnID = turnID
 	c.pendingAckLeaseID = leaseID
 	c.pendingAckGen = gen

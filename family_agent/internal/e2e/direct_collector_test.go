@@ -144,7 +144,7 @@ func TestDirectCollectorTurnBoundaries(t *testing.T) {
 	ack(first["turn_id"], "confirmed_completed")
 	must(t, ws.WriteJSON(map[string]any{"type": "follow_up_start", "hub_conversation_id": done["hub_conversation_id"]}))
 	second := readWSMsgOfType(t, ws, "follow_up_ack")
-	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "不用了。"})
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "帮我打开吧。"})
 	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm[320:]))
 	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": second["turn_id"]}))
 	_, _ = readAudioFramesUntilTurnDone(t, ws)
@@ -155,7 +155,7 @@ func TestDirectCollectorTurnBoundaries(t *testing.T) {
 		t.Fatalf("incomplete first turn: %v", m)
 	}
 	m = read(second["turn_id"], pcm[320:])
-	if m["parent_turn_id"] != first["turn_id"] || m["is_follow_up"] != true || m["hub_conversation_id"] != done["hub_conversation_id"] || m["stt_text"] != "不用了。" || m["reply"] != "好的。" || m["status"] != "cancelled" || m["generation_status"] != "succeeded" || len(m["tools"].([]any)) != 0 {
+	if m["parent_turn_id"] != first["turn_id"] || m["is_follow_up"] != true || m["hub_conversation_id"] != done["hub_conversation_id"] || m["stt_text"] != "帮我打开吧。" || m["reply"] != "好的。" || m["status"] != "cancelled" || m["generation_status"] != "succeeded" || len(m["tools"].([]any)) != 0 {
 		t.Fatalf("incorrect follow-up: %v", m)
 	}
 

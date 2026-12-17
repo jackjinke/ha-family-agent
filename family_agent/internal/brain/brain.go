@@ -395,6 +395,7 @@ type turnRun struct {
 	audit                  TurnAudit
 	assistant              strings.Builder
 	touchedPrivate         bool
+	silent                 bool
 	emittedAudio           bool
 	emittedText            bool
 	emittedToolPlaceholder bool
@@ -405,7 +406,9 @@ func (r *turnRun) run(ctx context.Context) {
 	defer close(r.events)
 	err := ctx.Err()
 	if err == nil {
-		if r.in.Speaker.Source == identity.VoiceConflict {
+		if isDismissal(r.in.Transcript) {
+			r.silent = true
+		} else if r.in.Speaker.Source == identity.VoiceConflict {
 			// Do not let a new voice complete another person's action, even
 			// if the fragment would be executable on its own.
 			text := "I couldn't verify the same speaker. Please wake me again and repeat the full request."
@@ -428,7 +431,7 @@ func (r *turnRun) run(ctx context.Context) {
 	}
 	in, e := r.in, r.engine
 	assistant := strings.TrimSpace(r.assistant.String())
-	if err == nil && in.Speaker.Source != identity.VoiceConflict {
+	if err == nil && !r.silent && in.Speaker.Source != identity.VoiceConflict {
 		err = e.mem.AppendSessionTurn(ctx, memory.SessionTurn{
 			HubConversationID: in.HubConversationID, HAConversationID: in.HAConversationID, TurnIndex: in.TurnIndex,
 			RoomID: in.Node.RoomID, NodeID: in.Node.NodeID, SpeakerKind: in.Speaker.Kind, MemberID: r.audit.MemberID,
@@ -452,7 +455,7 @@ func (r *turnRun) run(ctx context.Context) {
 
 	succeeded := r.audit.GenerationStatus == GenSucceeded
 	e.mu.Lock()
-	if pending, awaitingPlayback := e.pendingAck[in.TurnID]; succeeded && awaitingPlayback {
+	if pending, awaitingPlayback := e.pendingAck[in.TurnID]; succeeded && !r.silent && awaitingPlayback {
 		pending.turn = memory.CompletedTurn{
 			TurnID: in.TurnID, HubConversationID: in.HubConversationID, Node: in.Node, Speaker: in.Speaker,
 			WriteAuthority: in.Speaker.Policy.WriteAuthority, UserText: in.Transcript, AssistantText: assistant,
@@ -466,7 +469,7 @@ func (r *turnRun) run(ctx context.Context) {
 
 	// Arm before publishing: the receiver may start a new turn as soon as
 	// it sees the continuation event.
-	wantContinue := succeeded && ctx.Err() == nil && r.canFollowUp() && wantsFollowUp(assistant)
+	wantContinue := succeeded && ctx.Err() == nil && !r.silent && r.canFollowUp() && wantsFollowUp(assistant)
 	wantContinue = e.finishFollowUp(r, wantContinue, finishedAt.Add(r.followUpTTL))
 	if succeeded && r.emit(ctx, TurnEvent{Kind: EventContinueConversation, Continue: wantContinue}) != nil && wantContinue {
 		e.disarmFollowUp(in)
@@ -640,7 +643,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	var seenCalls map[string]struct{}
 	for round := 0; ; round++ {
-		items, err := r.streamRound(ctx, llm.Request{
+		items, err := r.streamRound(ctx, round == 0 && !r.emittedText, llm.Request{
 			Model: e.model, ReasoningEffort: e.reasoningEffort, Instructions: instructions, Input: workingInput, Tools: specs, Store: false,
 		})
 		if err != nil {
@@ -686,7 +689,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 }
 
-func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.ResponseItem, error) {
+func (r *turnRun) streamRound(ctx context.Context, allowSilent bool, req llm.Request) ([]llm.ResponseItem, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -723,7 +726,9 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 	var splitter ClauseSplitter
 	var items []llm.ResponseItem
 	var seenText bool
-	pushText := func(text string) error {
+	holdingSilent := allowSilent
+	var silentBuf strings.Builder
+	emitRaw := func(text string) error {
 		if text == "" {
 			return nil
 		}
@@ -739,6 +744,22 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 			}
 		}
 		return nil
+	}
+	pushText := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		if holdingSilent {
+			silentBuf.WriteString(text)
+			if isSilentSentinelPrefixOrMatch(silentBuf.String()) {
+				return nil
+			}
+			holdingSilent = false
+			buffered := silentBuf.String()
+			silentBuf.Reset()
+			return emitRaw(buffered)
+		}
+		return emitRaw(text)
 	}
 	for {
 		select {
@@ -772,13 +793,26 @@ func (r *turnRun) streamRound(ctx context.Context, req llm.Request) ([]llm.Respo
 				if len(event.OutputItems) > 0 {
 					items = event.OutputItems
 				}
-				if !seenText {
+				if !seenText && silentBuf.Len() == 0 {
 					for _, item := range items {
 						if item.Type == "message" && item.Role == "assistant" {
 							if err := pushText(item.Content); err != nil {
 								return nil, err
 							}
 						}
+					}
+				}
+				if holdingSilent {
+					holdingSilent = false
+					buffered := silentBuf.String()
+					silentBuf.Reset()
+					if isSilentSentinel(buffered) {
+						r.silent = true
+						r.assistant.Reset()
+						return items, nil
+					}
+					if err := emitRaw(buffered); err != nil {
+						return nil, err
 					}
 				}
 				if clause := splitter.Flush(); clause != "" {
