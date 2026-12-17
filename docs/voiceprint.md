@@ -52,6 +52,8 @@ Changing the model or Sherpa-ONNX version changes the enrollment namespace; re-e
 
 For paired verification, include short examples of the actual wake phrase as well as distinct, longer commands from each consenting speaker. A recognizer may match long speech reliably yet reject the same person's short wake. Lowering the threshold to compensate can admit a stranger. Repeat the offline checks against untouched probes before enabling a new model, threshold or enrollment set.
 
+When wake and command audio identify two different enrolled members, the hub rejects the turn (`voice_conflict`) with a neutral restart instruction. When the wake identifies a member but command audio is weak or unverified, the turn degrades to `unenrolled` (`unverified_command`) so non-personal home controls still run without member memory, write authority, or personal follow-up inheritance.
+
 ## Optional daemon offline ASR and two-stage wake verification (`wake_verify`)
 
 In `--daemon` mode, the same helper process can load a local SenseVoice ONNX model to verify short wake probes (`0.3–15` seconds of 16 kHz mono PCM16) via the `transcribe` op before wake arbitration.
@@ -103,7 +105,7 @@ wake_verify:
 `accepted_patterns` are Go regular expressions matched against the lowercased transcript with punctuation and whitespace stripped. `timeout_ms` defaults to `800`.
 
 - **Candidate wakes (`confidence: "candidate"`)**: always run Stage 2 and fail closed (`wake_yield` with `stage2_rejected`, `stage2_error`, `missing_probe`, or `invalid_probe`).
-- **Confident wakes (`confidence: "confident"`)**: bypass Stage 2 unless `require_when_media_playing: true` and an entity in the node's `ambient_media_entities` is active (`playing`, `buffering`, or `on`, not muted, and `volume_level != 0`) while none of `ambient_media_inactive_switches` is `on`. A missing probe or transcriber timeout/error fails open (`stage2_fail_open`); a transcribed mismatch fails closed (`stage2_rejected`).
+- **Confident wakes (`confidence: "confident"`)**: sent lightweight without an inline probe and bypass Stage 2 unless `require_when_media_playing: true` and an entity in the node's `ambient_media_entities` is active (`playing`, `buffering`, or `on`, not muted, and `volume_level != 0`) while none of `ambient_media_inactive_switches` is `on`. When Stage 2 is needed, the hub replies `wake_need_probe` and the node answers with its frozen probe (`pcm16_b64`) or `probe_unavailable: true`. A missing or unavailable probe or a transcriber timeout/error fails open (`stage2_fail_open`); a transcribed mismatch fails closed (`stage2_rejected`).
 
 ## Synthetic packaging check
 

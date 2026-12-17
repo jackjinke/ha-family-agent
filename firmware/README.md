@@ -2,9 +2,11 @@
 
 The shared board package targets the Waveshare ESP32-S3-AUDIO-Board-EN with
 16 MB flash and 8 MB octal PSRAM. It uses one I²S bus for microphone and
-speaker, so follow-up capture waits 120 ms after playback stops (and wake
-re-arming waits 450 ms for reverberation to decay). Key1 starts or cancels a
-turn; hold it to toggle microphone mute. Key2 and Key3 adjust speaker volume.
+speaker, so follow-up capture waits 120 ms after playback stops and discards
+the leading 80 ms (2560 bytes of 16 kHz mono PCM16) to drop I²S/codec startup
+transients (and wake re-arming waits 450 ms for reverberation to decay). Key1
+starts or cancels a turn; hold it to toggle microphone mute. Key2 and Key3
+adjust speaker volume.
 ## Private node overlay
 
 1. Copy [`examples/node.example.yaml`](examples/node.example.yaml) into your
@@ -130,23 +132,29 @@ latency, detection accuracy, or arena size.
 `direct_ws_wake_probe: true` enables a separate, temporary 1.6 s pre-wake
 buffer of 16 kHz mono PCM16 in PSRAM. It does not enable the recording
 collector. When claiming an acoustic wake (`wake_claim`), the node freezes
-the buffer and embeds the raw little-endian PCM16 inline as `pcm16_b64`
-alongside `confidence` (`"confident"` or `"candidate"`). This lets the hub
-run Stage 2 `wake_verify` before arbitration and, when `verify_wake_speaker:
-true`, reuse that probe for speaker verification without requesting a second
-post-grant `wake_probe` upload. If a `wake_grant` explicitly requests
-`wake_probe: true` without an inline probe, the node falls back to sending
-one post-grant `wake_probe` text message carrying `turn_id`, `lease_id`,
-`generation`, and `pcm16_b64` before command audio. The node discards the
-buffer on mute, cancellation, or lost arbitration. Manual starts and
-follow-ups do not send a probe. No score or probe result changes the node's
-wake authority; the hub handles identity verification separately.
+the buffer alongside `confidence` (`"confident"` or `"candidate"`). Candidate
+claims embed the raw little-endian PCM16 inline as `pcm16_b64`, whereas
+`confident` claims are sent lightweight without an inline probe; only if
+Stage 2 verification is needed (such as active ambient media) does the hub
+reply `wake_need_probe`, and the node answers with the frozen `pcm16_b64` or
+`probe_unavailable: true` (fail-open). When `verify_wake_speaker: true`, the
+hub reuses any probe already sent during claiming, or requests
+`wake_probe: true` in `wake_grant` for one post-grant `wake_probe` text
+message carrying `turn_id`, `lease_id`, `generation`, and `pcm16_b64` before
+command audio. The node discards the buffer on mute, cancellation, or lost
+arbitration. Manual starts and follow-ups do not send a probe. No score or
+probe result changes the node's wake authority; the hub handles identity
+verification separately.
 
 Set `wake_candidate_verify: true` (board default `false`, requires
 `direct_ws_wake_probe: true` and hub `wake_verify.enabled: true`) to forward
-candidate wake detections with `confidence: "candidate"` for silent Stage 2
-verification. During candidate claims, the node gives no audio or LED
-feedback until `wake_grant`, and unverified candidates silently yield.
+candidate wake detections with `confidence: "candidate"` for Stage 2
+verification. Candidate detections wait through a 240 ms holdoff before
+claiming and are promoted or superseded if a `confident` detection arrives.
+During candidate verification (`assist_phase=5`), the node gives no audio
+feedback and shows a soft breathing ice-cyan LED ring, silently yielding if
+unverified; once listening (`assist_phase=2`), the ring switches to a brighter
+sky-blue ring with a 2-LED white-cyan comet.
 
 ## Encrypted ESPHome OTA
 
