@@ -32,12 +32,12 @@ substitutions:
   # hub_wake_probe: true
   # Forward candidate wake detections silently for hub Stage 2 wake_verify (default false; requires hub_wake_probe: true).
   # wake_candidate_verify: false
-  # Pre-wake uploads are optional. Post-wake recording is configured separately
-  # in the HA integration and via collect_turns in the hub's nodes.yaml.
-  # wake_upload_url: 'https://example.invalid/api/ha_family_agent/collector/upload'
-  # wake_upload_token: !secret wake_upload_token
-  # wake_upload_ca_cert_path: certs/lan-ca.crt
+  # Pre-wake/near-miss uploads are optional and reuse the hub_url host and
+  # hub_ca_cert_path / hub_client_* (or hub_token) credentials via POST /upload/wake.
+  # Enable collector.enabled in hub.yaml (and collect_turns in nodes.yaml for turns).
+  # wake_upload_enabled: true
   # nearmiss_model_path: models/near_miss.json
+
 
 packages:
   waveshare_board: !include ../boards/waveshare-esp32-s3-audio.yaml

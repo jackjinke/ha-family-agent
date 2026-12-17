@@ -724,18 +724,20 @@ CREATE INDEX idx_tool_audit_turn ON tool_audit(turn_id, id);
 
 ## 8. Collector Artifact Contract & Wake-Word Toolkit Boundary
 
-### Opt-In Collector (`custom_components/ha_family_agent/collector/`)
-Disabled by default; enabled via the HACS integration config flow with selectable storage sink (`local` `/media`, `smb`, or `webdav`). Every artifact follows one uniform layout:
+### Opt-In Collector (`family_agent/internal/transport/nodelink/collector.go`)
+Disabled by default; enabled in `hub.yaml` (`collector.enabled: true` with an absolute `collector.dir`, such as `/share/<mount>/voice-satellite` backed by an HAOS Supervisor `share` network-storage mount via `map: ["addon_config:ro", "share:rw"]`, or any host-mounted directory). Every artifact follows one uniform layout written via `os.OpenRoot` + `O_CREAT|O_EXCL` (symlink-escape safe, no `smbprotocol` or HA Core involvement):
 
 ```text
 <root>/<node_id>/<YYYY-MM-DD>/
-├── <UTC_TS>_<clip_id>_prewake.wav         # 16 kHz mono PCM16 pre-roll uploaded after idle
+├── <UTC_TS>_<clip_id>_prewake.wav         # 16 kHz mono PCM16 pre-roll uploaded after idle (or under nearmiss/)
+├── <UTC_TS>_<clip_id>_prewake.json        # pre-wake/near-miss metadata sidecar
 ├── <UTC_TS>_<run_id>_command.wav          # post-wake command audio streamed to ASR
 └── <UTC_TS>_<run_id>_interaction.json     # schema_version, node_id, room_id, conversation_id,
                                            # stt_text, speaker_kind, tools, reply, timings_ms, status
 ```
 
-For `nodelink`, `collect_turns` is off by default per Node. An enabled HA collector subscribes with the bridge Bearer token to `GET /api/v1/collector/direct`; neither satellite authentication nor Ingress grants access. One live subscriber receives only opted-in Turns granted during that subscription. The hub never spools raw audio to disk. A bounded in-memory queue drops excess Turns instead of blocking playback; disconnects discard queued audio. The stream uses a big-endian uint32 JSON length (0 = heartbeat), up to 256 KiB UTF-8 JSON and `pcm_bytes` raw 16 kHz mono PCM16-LE bytes. The integration writes the WAV before its sidecar. The 2 MiB WAV cap does not limit ASR.
+- **Pre-wake / near-miss uploads**: satellites with `wake_upload_enabled: true` post directly to `POST /upload/wake` on the `nodelink` LAN TLS server (`:8443`), reusing the exact same mTLS client certificate (or per-node Bearer token) as `/ws/node` (no extra upload token and no HA Core HTTP route). `X-Device-Id`, if sent, must match the authenticated `node_id`. Uploads return HTTP 404 when `collector.enabled` is false.
+- **Command turns**: `collect_turns` is off by default per Node. A bounded in-memory queue (8 entries) drops excess Turns instead of blocking playback and writes WAV before its `_interaction.json` sidecar asynchronously. The 2 MiB WAV cap does not limit ASR. Diagnostics are served on `GET /api/v1/collector/stats` (Bearer or trusted Ingress read-only; no audio, text, paths, or credentials).
 
 Each submitted Turn uses `run_id = hub_turn_id`. `parent_turn_id` identifies the prompting Turn of a follow-up even when identity checks require a new `hub_conversation_id`. `status` covers the whole Turn; `generation_status` and `playback_status` distinguish a generated answer from confirmed delivery. Tool records carry names, call IDs and allow/error outcomes, not arguments, provider error details or results. Timings are milliseconds: `capture_ms` spans grant to audio submission, `stt_ms` covers recognition, `generation_ms` and `ttfa_ms` come from the brain (including placeholders), `processing_ms` spans recognition through audio delivery, `ack_wait_ms` measures the wait for playback disposition, and `total_ms` spans grant to termination. Stages may overlap or be absent on failure. Wake-only acknowledgements have no command PCM; a cancelled listening window with no submission produces no artifact.
 
@@ -757,7 +759,8 @@ Standalone `uv` Python project isolated from Go and HA Core:
 - **Supervisor paths**:
   - `/data/options.json` holds Add-on UI options configured in Home Assistant Supervisor (pointing to YAML overlay paths, log level, API key env/secret references).
   - `/data/family_agent.db` and `/data/placeholders/` hold persistent runtime state automatically included in HAOS backups.
-  - Dedicated `map: ["addon_config:ro"]` mount (exposing only `/addon_configs/<slug>/` read-only at `/config`, never global HA `config:ro` or unrelated secrets) supplies declarative household YAML overlays (`hub.yaml`, `nodes.yaml`, `members.yaml`, `ha-policy.yaml`).
+  - `map: ["addon_config:ro", "share:rw"]` exposes `/addon_configs/<slug>/` read-only at `/config` (never global HA `config:ro` or unrelated secrets) for declarative YAML overlays, plus `/share` read-write for optional HAOS-mounted network storage (`share` usage, hidden from HA Media Browser) used by `collector.dir`.
+
 - **Private Household Overlay**: Personal deployments (e.g., a private `homelab` repo) pin a release tag of `ha-family-agent` and maintain only declarative YAML, per-node ~20-line ESPHome manifests referencing `firmware/boards/...`, private `secrets/`, and private `wakeword/` recipes/audio/weights.
 
 ### Phased Rollout & Roadmap

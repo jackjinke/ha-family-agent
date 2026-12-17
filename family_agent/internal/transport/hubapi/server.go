@@ -46,7 +46,7 @@ type Deps struct {
 	MCP                  *tools.MCPManager
 	APIToken             string
 	IngressUI            http.Handler
-	DirectCollector      http.Handler
+	CollectorStats       func() any
 	IsTrustedIngressPeer func(remoteAddr string) bool
 }
 type Server struct {
@@ -62,9 +62,7 @@ func NewServer(deps Deps) *Server {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/health", s.health)
 	api.HandleFunc("POST /api/v1/turn/stream", s.turnStream)
-	if deps.DirectCollector != nil {
-		api.Handle("GET /api/v1/collector/direct", deps.DirectCollector)
-	}
+	api.HandleFunc("GET /api/v1/collector/stats", s.collectorStats)
 
 	api.HandleFunc("GET /api/v1/nodes", s.listNodes)
 	api.HandleFunc("GET /api/v1/members", s.listMembers)
@@ -137,7 +135,7 @@ func (s *Server) authorized(r *http.Request) bool {
 		if r.Method != http.MethodDelete {
 			return false
 		}
-	case r.URL.Path == "/api/v1/nodes", r.URL.Path == "/api/v1/memories", r.URL.Path == "/api/v1/schedules", r.URL.Path == "/api/v1/audit":
+	case r.URL.Path == "/api/v1/nodes", r.URL.Path == "/api/v1/memories", r.URL.Path == "/api/v1/schedules", r.URL.Path == "/api/v1/audit", r.URL.Path == "/api/v1/collector/stats":
 		if !read {
 			return false
 		}
@@ -181,6 +179,14 @@ func (p *supervisorPeers) trusted(remoteAddr string) bool {
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) collectorStats(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.CollectorStats == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deps.CollectorStats())
 }
 
 type TurnRequest struct {
@@ -317,8 +323,6 @@ func writeEvent(w http.ResponseWriter, event brain.TurnEvent, supportsContinuati
 	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Kind, body)
 	return err
 }
-
-
 
 func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	profiles := s.deps.Nodes.ListProfiles()

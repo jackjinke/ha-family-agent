@@ -14,12 +14,12 @@ substitutions:
   wake_v8_confusable_cutoff: 180
   wake_v8_candidate_cutoff: 115
   nearmiss_model_path: ''
-  wake_upload_url: ''
-  wake_upload_token: ''
-  wake_upload_ca_cert_path: ''
+  wake_upload_enabled: false
+  wake_upload_active: ${wake_upload_enabled and hub_url != ''}
+  wake_upload_url: ${hub_url.split('?')[0].replace('wss://', 'https://', 1).replace('/ws/node', '/upload/wake', 1) if wake_upload_active else ''}
   stock_wake: ${wake_v8_mode == 'scalar' and personal_wake_path == ''}
-  legacy_near_miss_active: ${stock_wake and nearmiss_model_path != '' and wake_upload_url != '' and wake_upload_token != ''}
-  near_miss_active: ${(legacy_near_miss_active or not stock_wake) and wake_upload_url != '' and wake_upload_token != ''}
+  legacy_near_miss_active: ${stock_wake and nearmiss_model_path != '' and wake_upload_active}
+  near_miss_active: ${(legacy_near_miss_active or not stock_wake) and wake_upload_active}
   hub_wake_probe: false
   wake_candidate_verify: false
   hub_url: ''
@@ -128,11 +128,13 @@ external_components:
 wake_audio_upload:
   id: wake_uploader
   url: ${wake_upload_url}
-  token: ${wake_upload_token}
-  ca_certificate_path: ${wake_upload_ca_cert_path}
+  token: ${hub_token}
+  ca_certificate_path: ${hub_ca_cert_path}
+  client_cert_path: ${hub_client_cert_path}
+  client_key_path: ${hub_client_key_path}
   device_id: ${node_id}
   firmware_version: ${firmware_version}
-  enabled: ${True if wake_upload_url and wake_upload_token else False}
+  enabled: ${wake_upload_active}
   near_miss_enabled: ${near_miss_active}
 
 proximity_wake:

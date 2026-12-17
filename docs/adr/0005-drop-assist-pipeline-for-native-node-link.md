@@ -11,7 +11,8 @@ Voice nodes now connect directly to the Go hub over authenticated LAN WebSocket 
 ## Considered Options
 
 - **Keep dual-track Assist + `nodelink`**: Rejected because maintaining two transport semantics (unobserved vs. confirmed playback, anonymous stock satellites vs. explicit `FollowUpStart`, and `prefer_local_intents` startup guards) complicated every feature without benefiting dedicated nodes.
-- **Remove `custom_components/ha_family_agent/` entirely**: Rejected because Home Assistant Ingress does not forward an individual non-admin user ID to add-on backends, whereas HA's authenticated WebSocket API (`ws_api.py`) supplies verified `connection.user.id` for member profile queries and voiceprint enrollment. Keeping a thin non-Assist integration also preserves the opt-in `collector/` and runtime config flow.
+- **Remove `custom_components/ha_family_agent/` entirely**: Rejected because Home Assistant Ingress does not forward an individual non-admin user ID to add-on backends, whereas HA's authenticated WebSocket API (`ws_api.py`) supplies verified `connection.user.id` for member profile queries and voiceprint enrollment. Keeping a thin non-Assist integration also preserves the runtime MCP config flow. (The opt-in audio collector now lives directly in the Go hub over mTLS `:8443` and HAOS `share:rw`, leaving the integration dependency-free.)
+
 - **Adopt an emerging standardized satellite protocol immediately**: Deferred. The hub's `Transport` seam (`internal/transport`) remains protocol-agnostic so a future standardized community satellite protocol can be added as a separate adapter alongside `nodelink` without rewriting core modules (`node`, `identity`, `memory`, `scheduler`, `brain`, `tools`).
 
 ## Consequences

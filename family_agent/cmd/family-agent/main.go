@@ -100,7 +100,6 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		return fmt.Errorf("initialize Home Assistant guard: %w", err)
 	}
 
-
 	db, err := store.Open(hub.Storage.SQLitePath)
 	if err != nil {
 		return fmt.Errorf("open family agent store: %w", err)
@@ -160,7 +159,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	turnEngine := brain.NewTurnEngine(db, memStore, reg, llmClient, sp, hub, tz)
 	apiToken := optionSecret(opts.APIToken, "FAMILY_AGENT_API_TOKEN")
 	if apiToken == "" {
-		slog.Error("Hub API endpoints (/api/v1/turn/stream, /api/v1/collector/direct, etc.) return 401 until api_token or FAMILY_AGENT_API_TOKEN is configured; the HA Ingress UI remains accessible via the trusted Supervisor peer")
+		slog.Error("Hub API endpoints (/api/v1/turn/stream, /api/v1/nodes, etc.) return 401 until api_token or FAMILY_AGENT_API_TOKEN is configured; the HA Ingress UI remains accessible via the trusted Supervisor peer")
 	}
 	workersCtx, stopWorkers := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -168,7 +167,16 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		stopWorkers()
 		workers.Wait()
 	}()
-	collector := nodelink.NewCollector(workersCtx, db, cfg.Nodes.Nodes)
+	collectorDir := ""
+	if hub.Collector.Enabled {
+		collectorDir = hub.Collector.Dir
+	}
+	collector := nodelink.NewCollector(workersCtx, db, collectorDir, cfg.Nodes.Nodes)
+	defer func() {
+		stopWorkers()
+		collector.Wait()
+	}()
+
 	nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
 	nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
 	nlServer := nodelink.NewServer(nodelink.Deps{
@@ -185,17 +193,17 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	schedEngine.SetAnnouncer(nlServer)
 
 	apiServer := hubapi.NewServer(hubapi.Deps{
-		DB:              db,
-		Nodes:           nodeMgr,
-		Identity:        idResolver,
-		Memory:          memStore,
-		Scheduler:       schedEngine,
-		Brain:           turnEngine,
-		Bus:             bus,
-		MCP:             mcpMgr,
-		APIToken:        apiToken,
-		IngressUI:       web.NewHandler(),
-		DirectCollector: collector,
+		DB:             db,
+		Nodes:          nodeMgr,
+		Identity:       idResolver,
+		Memory:         memStore,
+		Scheduler:      schedEngine,
+		Brain:          turnEngine,
+		Bus:            bus,
+		MCP:            mcpMgr,
+		APIToken:       apiToken,
+		IngressUI:      web.NewHandler(),
+		CollectorStats: func() any { return collector.Stats() },
 	})
 
 	var listenerConfig net.ListenConfig
@@ -216,7 +224,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		}
 	})
 
-	// LAN TLS server serving nodelink (/ws/node) with TLS 1.2+ and optional mTLS.
+	// LAN TLS server serving nodelink (/ws/node and /upload/wake) with TLS 1.2+ and optional mTLS.
 	var (
 		lanServer   *http.Server
 		lanListener net.Listener
@@ -226,8 +234,6 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		if tlsErr != nil {
 			return fmt.Errorf("configure LAN TLS server: %w", tlsErr)
 		}
-		lanMux := http.NewServeMux()
-		lanMux.Handle("/ws/node", nlServer.Handler())
 		lanAddr := cmp.Or(opts.LANListenAddr, hub.LANServer.ListenAddr, ":8443")
 		rawLn, lnErr := listenerConfig.Listen(ctx, "tcp", lanAddr)
 		if lnErr != nil {
@@ -235,7 +241,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		}
 		lanListener = tls.NewListener(rawLn, tlsCfg)
 		lanServer = &http.Server{
-			Handler:           lanMux,
+			Handler:           nlServer.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       2 * time.Minute,
 		}
@@ -320,8 +326,6 @@ func optionSecret(option, envName string) string {
 	}
 	return config.ResolveEnvSecret(envName, "")
 }
-
-
 
 // resolveNodeTokens builds the per-node credential map from explicit config, env vars,
 // and (for single-node households only) the add-on's shared node_token option.

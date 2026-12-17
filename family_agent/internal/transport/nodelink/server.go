@@ -70,10 +70,26 @@ func NewServer(deps Deps) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws/node", s.handleNodeWS)
+	mux.HandleFunc("POST /upload/wake", s.handleWakeUpload)
 	return mux
 }
 
+func (s *Server) handleWakeUpload(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := s.authenticate(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, `{"error":"node authentication required"}`, http.StatusUnauthorized)
+		return
+	}
+	if _, exists := s.deps.Nodes.Profile(nodeID); !exists {
+		http.Error(w, `{"error":"unknown node"}`, http.StatusForbidden)
+		return
+	}
+	s.deps.Collector.HandleWakeUpload(w, r, nodeID)
+}
+
 func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+
 	nodeID, ok := s.authenticate(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")

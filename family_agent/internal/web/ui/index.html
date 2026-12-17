@@ -432,9 +432,20 @@
         const ok = health.status === 'ok';
         list.replaceChildren();
         list.hidden = true;
+        let summary = ok ? 'Hub is running. Entity exposure is enforced by ha-policy.yaml.' : 'Hub status needs attention.';
+        try {
+          const stats = await readJSON('./api/v1/collector/stats');
+          if (stats && stats.enabled) {
+            summary += ` Collector active (wake: ${stats.wake_uploads || 0}, near-miss: ${stats.near_miss_uploads || 0}, turns: ${stats.interactions || 0}).`;
+            if (stats.last_storage_error) {
+              summary += ` Last storage error: ${stats.last_storage_error}.`;
+            }
+          }
+        } catch (_) {}
         panel.dataset.state = ok ? 'healthy' : 'warning';
-        state.textContent = ok ? 'Hub is running. Entity exposure is enforced by ha-policy.yaml.' : 'Hub status needs attention.';
+        state.textContent = summary;
       } catch (error) {
+
         panel.dataset.state = 'warning';
         state.textContent = `Hub status could not be verified (${error.message}). Reload this page to try again.`;
       }

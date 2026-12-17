@@ -5,14 +5,11 @@ from contextlib import asynccontextmanager
 import json
 from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, StreamReader
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
 from .const import DEFAULT_HUB_URL, DEFAULT_REQUEST_TIMEOUT
 
 SSEEvent = tuple[str, dict[str, Any]]
-
-# The hub sends a heartbeat every 15 seconds when no turns are ready.
-_DIRECT_IDLE_SECONDS = 35
 
 
 class HubError(Exception):
@@ -160,22 +157,7 @@ class HubClient:
                 if (event := parser.feed(line)) is not None:
                     yield event
 
-    @asynccontextmanager
-    async def direct_collector_stream(self) -> AsyncIterator[StreamReader]:
-        """Open one authenticated subscription, with an idle rather than total timeout."""
-        async with self._request(
-            "GET", "/api/v1/collector/direct",
-            headers={"Accept": "application/octet-stream"},
-            timeout=ClientTimeout(connect=self._timeout.total, sock_read=_DIRECT_IDLE_SECONDS),
-            auto_decompress=False,
-        ) as response:
-            if (
-                response.status != 200
-                or response.content_type != "application/octet-stream"
-                or response.headers.get("Content-Encoding", "identity").lower() != "identity"
-            ):
-                raise HubClientError("Invalid direct collector stream response")
-            yield response.content
+
 
 
 

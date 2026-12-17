@@ -119,3 +119,10 @@ wake_verify:
   #   - "heyagent"
   timeout_ms: 800
   require_when_media_playing: false
+
+collector:
+  # Optional: persist pre-wake/near-miss uploads (POST /upload/wake on :8443) and
+  # opted-in nodelink command turns (collect_turns: true in nodes.yaml) directly to
+  # a local or HAOS-mounted network share (e.g. /share/<mount>/voice-satellite).
+  enabled: false
+  dir: "/share/ha_family_agent"

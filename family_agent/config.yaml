@@ -19,7 +19,8 @@ ports:
 ports_description:
   "8443/tcp": "LAN TLS server for mTLS nodelink voice nodes"
 
-map: ["addon_config:ro"]
+map: ["addon_config:ro", "share:rw"]
+
 options:
   config_dir: "/config"
   log_level: "info"

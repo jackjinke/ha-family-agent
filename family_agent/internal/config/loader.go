@@ -210,6 +210,13 @@ func (c HubConfig) validate() error {
 	if c.LANServer.Enabled && (strings.TrimSpace(c.LANServer.CertFile) == "" || strings.TrimSpace(c.LANServer.KeyFile) == "") {
 		return errors.New("lan_server.enabled requires both cert_file and key_file")
 	}
+	if c.Collector.Enabled {
+		dir := strings.TrimSpace(c.Collector.Dir)
+		if dir == "" || !filepath.IsAbs(dir) || strings.ContainsRune(dir, '\x00') {
+			return errors.New("collector.enabled requires an absolute collector.dir path")
+		}
+	}
+
 	if c.WakeVerify.Enabled && len(c.WakeVerify.AcceptedPatterns) == 0 {
 		return errors.New("wake_verify.enabled requires at least one pattern in wake_verify.accepted_patterns")
 	}

@@ -70,17 +70,17 @@ adjust speaker volume.
      duplicate `thinking` cue. If the hub responds with `turn_done` carrying
      `silent: true` (e.g., dismissal / false wake), the node finishes draining
      any active earcon and returns to idle without sending `playback_ack`.
-6. Wake recording is opt-in: set both `wake_upload_url` and
-   `wake_upload_token` to enable uploads. Use an HTTPS collector and set
-   `wake_upload_ca_cert_path` if it uses your LAN CA. For passive near misses,
-   also set `nearmiss_model_path` to a local model manifest with
-   `wake_word: "__near_miss__"`. Without this second manifest, only full wake
-   events are collected. Microphone mute and OTA suspend wake capture and
-   discard pending uploads.
-   These settings control pre-wake uploads only. To save submitted `nodelink`
-   commands and follow-ups, enable the HA integration collector and set
+6. Wake recording is opt-in: set `wake_upload_enabled: true` in the node
+   manifest and enable `collector.enabled: true` (with `collector.dir`) in the
+   hub's `hub.yaml`. Uploads automatically target `POST /upload/wake` on the
+   `hub_url` host (`:8443`) using the existing `hub_ca_cert_path` and mTLS
+   client credentials (or `hub_token`)—no separate upload token or HA Core HTTP
+   route is needed. For passive near misses, also set `nearmiss_model_path` to
+   a local model manifest with `wake_word: "__near_miss__"`. Microphone mute
+   and OTA suspend wake capture and discard pending uploads.
+   To also save submitted `nodelink` commands and follow-ups, set
    `collect_turns: true` for that node in the hub's `nodes.yaml`.
-   The hub uses the same audio it sends for recognition; no OTA is needed.
+
 
 ## Personal wake matching (optional)
 

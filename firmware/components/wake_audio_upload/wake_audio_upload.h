@@ -19,6 +19,10 @@ class WakeAudioUpload : public Component {
   void set_url(const std::string &url) { this->url_ = url; }
   void set_token(const std::string &token) { this->token_ = token; }
   void set_ca_certificate(const char *certificate) { this->ca_certificate_ = certificate; }
+  void set_client_credentials(const char *cert, const char *key) {
+    this->client_cert_ = cert;
+    this->client_key_ = key;
+  }
   void set_device_id(const std::string &device_id) { this->device_id_ = device_id; }
   void set_firmware_version(const std::string &version) { this->firmware_version_ = version; }
   void set_pre_roll_ms(uint32_t ms) { this->pre_roll_ms_ = ms; }
@@ -66,6 +70,9 @@ class WakeAudioUpload : public Component {
   std::string url_;
   std::string token_;
   const char *ca_certificate_{nullptr};
+  const char *client_cert_{nullptr};
+  const char *client_key_{nullptr};
+
   std::string device_id_;
   std::string firmware_version_;
   uint32_t pre_roll_ms_{20000};

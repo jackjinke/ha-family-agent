@@ -1,6 +1,6 @@
 # HA Family Agent
 
-The add-on runs the Family Agent hub. Voice nodes connect directly over LAN WebSocket (`nodelink`), while the thin companion HACS integration provides authenticated HA WebSocket commands, runtime MCP configuration, and opt-in turn/audio collection.
+The add-on runs the Family Agent hub (including optional direct-to-disk audio/turn collection). Voice nodes connect directly over LAN TLS (`nodelink`), while the thin companion HACS integration provides authenticated HA WebSocket commands and runtime MCP configuration.
 
 ## Configuration
 
@@ -8,7 +8,7 @@ Put the four required YAML files in `/addon_configs/<slug>/` on your Home Assist
 
 | File | What to configure |
 | --- | --- |
-| `hub.yaml` | Household language/timezone, optional Go prompt/state templates, LLM & speech/placeholder settings, LAN TLS, voiceprint, and `wake_verify` |
+| `hub.yaml` | Household language/timezone, optional Go prompt/state templates, LLM & speech/placeholder settings, LAN TLS, voiceprint, `wake_verify`, and optional `collector` (`enabled`, `dir`) |
 | `nodes.yaml` | Voice satellites, acoustic groups, fallback room/area IDs, quiet hours, default VAD silence, and optional ambient media entities (`ambient_media_entities`, `ambient_media_inactive_switches`) |
 | `members.yaml` | Household members and the policy for unenrolled voices |
 | `ha-policy.yaml` | Fail-closed entity exposure (`exposed_domains`, `exposed_entities`, `denied_entities`), `domain_rules`, `entity_rules`, room/node-scoped allowlists (`scope`, `allowed_rooms`, `allowed_nodes`), parameter invariants, and approved scripts |
@@ -28,13 +28,14 @@ Use **Member voiceprints** to preview, enroll or remove approved single-speaker 
 
 1. In HACS, add `https://github.com/jackjinke/ha-family-agent` as a custom repository of type **Integration**, install **HA Family Agent**, and restart Home Assistant.
 2. In **Settings → Devices & services**, add the **HA Family Agent** integration. Use the add-on's internal URL, `http://<add-on-hostname>:8099`, substituting the hostname shown on the add-on's info page. The add-on's **Network** port mapping is not required for this connection. Do not expose `hubapi` to the internet.
-3. Optional: click **Configure** on the integration entry to add or remove runtime HTTP **MCP servers** (stored in Hub SQLite and reloaded live) or configure the opt-in audio collector.
+3. Optional: click **Configure** on the integration entry to add or remove runtime HTTP **MCP servers** (stored in Hub SQLite and reloaded live).
 4. Declare `exposed_domains`, `exposed_entities`, and optional `denied_entities` in `ha-policy.yaml` (entity visibility is fail-closed and owned by policy, not Home Assistant Assist).
 5. Assign each ESPHome voice node device to its Home Assistant **Area**; the hub dynamically resolves live node areas for prompt location, room memory scopes, `/api/v1/nodes`, and turn audit records.
 
 Open **Family Agent** in the Home Assistant sidebar to confirm hub health and view online nodes.
 
-For `nodelink` diagnostics, enable the integration collector **and** set `collect_turns: true` on each participating node in `nodes.yaml` (default `false`). Restart the add-on. The integration stores each submitted command and follow-up as a WAV plus a matching trace including transcript, reply, tool decisions, timing and playback status. Protect the destination and the add-on API token: the live feed contains private audio. See the [deployment guide](https://github.com/jackjinke/ha-family-agent/blob/main/docs/DEPLOYMENT.md) for limits and verification.
+For `nodelink` diagnostics, mount a **Share** network storage volume in HAOS (mapped at `/share`), set `collector.enabled: true` and `collector.dir` in `hub.yaml`, and set `collect_turns: true` on each participating node in `nodes.yaml` (default `false`). Restart the add-on. The hub writes each submitted command and follow-up WAV + trace directly to disk, and accepts pre-wake uploads on `POST /upload/wake` (`:8443`, mTLS/token) when `wake_upload_enabled: true` is set on the node. View counters on the Ingress **Hub Health** card (`GET /api/v1/collector/stats`). See the [deployment guide](https://github.com/jackjinke/ha-family-agent/blob/main/docs/DEPLOYMENT.md) for details.
+
 
 ## NodeLink WebSocket TLS (`:8443`)
 

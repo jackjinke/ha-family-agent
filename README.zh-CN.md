@@ -6,7 +6,7 @@
 
 **HA Family Agent** 是一个面向 **Home Assistant** 的开源、轻量级 **Go** 家庭语音 AI 中心及配套硬件/唤醒词工具箱。它将分布在全屋多个房间的 ESP32-S3 语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
 
-> **项目当前状态**：四大支柱均已完成实现并通过离线全链路验证：Go 核心中心（`go test -race ./...` 与 `CGO_ENABLED=0` 双架构交叉编译）、HACS 轻量集成与可选采集器（`pytest`）、支持内置加密 OTA 与 `nodelink` 的 Waveshare ESP32-S3 通用固件包（`esphome config`），以及 Recipe 驱动的 `wakeword/` 工具箱（`pytest`）。
+> **项目当前状态**：四大支柱均已完成实现并通过离线全链路验证：Go 核心中心（`go test -race ./...` 与 `CGO_ENABLED=0` 双架构交叉编译）、零依赖极薄 HACS 集成（`pytest`）、支持内置加密 OTA 与 `nodelink` 的 Waveshare ESP32-S3 通用固件包（`esphome config`），以及 Recipe 驱动的 `wakeword/` 工具箱（`pytest`）。
 
 ---
 
@@ -29,8 +29,8 @@
 
 ```mermaid
 flowchart LR
-    Nodes["ESP32-S3 房间节点\n(多房间 / 声学邻近组)"] <-->|"nodelink WSS/mTLS (:8443)\n(语音回合 + 主动播报)"| Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools)"]
-    Bridge["HACS 集成\n(鉴权 WS API + 可选采集器)"] <-->|"hubapi HTTP (:8099)"| Hub
+    Nodes["ESP32-S3 房间节点\n(多房间 / 声学邻近组)"] <-->|"nodelink TLS/mTLS (:8443)\n(回合 / 播报 / 唤醒上传)"| Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools / collector)"]
+    Bridge["HACS 集成\n(鉴权 WS API + MCP 配置)"] <-->|"hubapi HTTP (:8099)"| Hub
     Hub <-->|"Supervisor 本地 API (<2ms)"| HA["Home Assistant Core\n(设备、房间、传感器、通知)"]
     Hub <--> AI["Responses API LLM\n+ MiMo / 流式语音\n+ 可选 MCP 工具"]
     Hub --- DB[("单文件 SQLite WAL\n/data/family_agent.db")]
@@ -45,7 +45,7 @@ flowchart LR
 | 支柱 | 目录 | 职责 | 运行位置 |
 |---|---|---|---|
 | **家庭 Agent 中心** | `family_agent/` | Go Home Assistant Add-on：6 个深模块、声明式 `haguard`、SQLite L0–L3 记忆、定时调度器、Responses API 循环与内嵌 HA Ingress 管理页 | HAOS 预编译多架构容器（~25–45 MB 内存） |
-| **HA 集成** | `custom_components/ha_family_agent/` | 极薄非 Assist 配套集成：鉴权 HA WebSocket 命令（`ws_api.py`）、配置/MCP 管理与默认关闭的 `nodelink` 语音与轨迹采集（含追问，支持本地 `/media` / SMB / WebDAV） | Home Assistant Core（Python） |
+| **HA 集成** | `custom_components/ha_family_agent/` | 零依赖极薄非 Assist 配套集成：鉴权 HA WebSocket 命令（`ws_api.py`）与运行时 MCP 配置 | Home Assistant Core（Python） |
 | **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、`proximity_wake`） | ESP32-S3（ESPHome） |
 | **唤醒词套件** | `wakeword/` | Recipe 驱动的多人群 TTS 合成、流式 INT8 `microWakeWord` 训练、仅验证集校准与 Fail-closed 物理 HIL 评测/压测平台 | 开发工作站（`uv` Python） |
 
@@ -55,7 +55,7 @@ HAOS Add-on 清单（`family_agent/config.yaml`、`Dockerfile`）与 HACS 集成
 本仓库保持完全通用、不含任何私有家庭信息。部署到你自己的家时，只需提供声明式配置文件（通过 HAOS Add-on 的 `/data/options.json` 与专属 `addon_config:ro` 配置挂载目录，或在独立私有 `homelab` 仓库中锁定本仓发布版本 tag）：
 
 1. **安装 Add-on**：在 Home Assistant 的「设置 → 加载项 → 仓库」中添加 `https://github.com/jackjinke/ha-family-agent`，安装 **HA Family Agent**（通过与版本匹配的 `image:` 直接拉取 `ghcr.io` 预编译镜像，不在 HAOS 上编译），并填入你的 `hub.yaml`、`nodes.yaml`、`members.yaml`、`ha-policy.yaml` 及可选的 `prompt.tmpl` / `state.tmpl`（参考 [`family_agent/examples/`](./family_agent/examples/)）。
-2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（提供鉴权 WS 档案/声纹录入命令、热增删外部 MCP Server 与可选音频采集器）。
+2. **安装 HACS 集成**：在 HACS 中添加同一仓库地址，安装 **HA Family Agent**，完成本地 Add-on 连接（提供鉴权 WS 档案/声纹录入命令与热增删外部 MCP Server）。
 3. **配置实体暴露与节点区域**：在 `ha-policy.yaml` 中声明 `exposed_domains` / `exposed_entities`（及可选 `denied_entities`，无需配置 Assist 管线），并在 HA 设备页将 ESPHome 节点分配到对应 **区域（Area）**（Hub 通过 ESPHome 原生 `api:` 实时动态跟随）。
 4. **刷入 `nodelink` 节点固件与可选自定义唤醒词**：在 Linux 工作站上使用 `wakeword/` 配合私有 `recipe.yaml` 完成自定义唤醒词训练、校准与物理 HIL 验证（所有真实录音与 `.tflite` 模型权重均留在私有目录中），并通过 `firmware/`（`hub_*` 替换项）部署多节点邻近唤醒、支持相对音量衰减的主动播报、固件 Flash 内置提示音与 Noise 加密 OTA。
 

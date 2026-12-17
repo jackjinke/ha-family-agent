@@ -47,9 +47,11 @@ void WakeAudioUpload::setup() {
       this->near_miss_pre_roll_bytes_ + this->near_miss_holdoff_bytes_);
   const bool url_valid =
       this->url_.rfind("http://", 0) == 0 || this->url_.rfind("https://", 0) == 0;
-  if (!url_valid || this->token_.empty()) {
+  const bool has_auth = !this->token_.empty() ||
+                        (this->client_cert_ != nullptr && this->client_key_ != nullptr);
+  if (!url_valid || !has_auth) {
     this->configured_ = false;
-    ESP_LOGI(TAG, "Inactive: wake_upload_url or wake_upload_token is not configured");
+    ESP_LOGI(TAG, "Inactive: collector URL or credentials (mTLS/token) not configured");
     return;
   }
 
@@ -96,7 +98,7 @@ void WakeAudioUpload::setup() {
   BaseType_t ok = xTaskCreate(
       &WakeAudioUpload::upload_task_entry_,
       "wake_upload",
-      6144,
+      8192,
       this,
       tskIDLE_PRIORITY + 1,
       &this->upload_task_);
@@ -482,6 +484,8 @@ bool WakeAudioUpload::upload_snapshot_(
   cfg.keep_alive_enable = false;
   cfg.disable_auto_redirect = true;
   cfg.cert_pem = this->ca_certificate_;
+  cfg.client_cert_pem = this->client_cert_;
+  cfg.client_key_pem = this->client_key_;
 #ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
   if (cfg.cert_pem == nullptr && this->url_.rfind("https://", 0) == 0) {
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -501,7 +505,10 @@ bool WakeAudioUpload::upload_snapshot_(
                                      : this->firmware_version_;
 
   char buf[48];
-  esp_http_client_set_header(client, "Authorization", auth.c_str());
+  if (!this->token_.empty()) {
+    esp_http_client_set_header(client, "Authorization", auth.c_str());
+  }
+
   esp_http_client_set_header(client, "Content-Type", "audio/wav");
   esp_http_client_set_header(client, "X-Device-Id", this->device_id_.c_str());
   esp_http_client_set_header(client, "X-Trigger-Kind", meta.trigger_kind.c_str());

@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **HA Family Agent** is an open-source, lightweight **Go** voice-agent hub and hardware/training toolkit for **Home Assistant**. It turns multiple ESP32-S3 voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
 
-> **Project Status**: Implemented and verified with offline end-to-end tests across all four pillars: Go Hub (`go test -race ./...` and dual-arch `CGO_ENABLED=0` builds), HACS Integration + Opt-In Collector (`pytest`), generic Waveshare ESP32-S3 ESPHome Firmware with encrypted OTA & `nodelink` (`esphome config`), and recipe-driven `wakeword/` Toolkit (`pytest`).
+> **Project Status**: Implemented and verified with offline end-to-end tests across all four pillars: Go Hub (`go test -race ./...` and dual-arch `CGO_ENABLED=0` builds), thin HACS Integration (`pytest`), generic Waveshare ESP32-S3 ESPHome Firmware with encrypted OTA & `nodelink` (`esphome config`), and recipe-driven `wakeword/` Toolkit (`pytest`).
 
 ---
 
@@ -29,8 +29,8 @@ A `nodelink` satellite can also [match up to 12 approved pronunciations](firmwar
 
 ```mermaid
 flowchart LR
-    Nodes["ESP32-S3 Nodes\n(Multi-Room / Acoustic Groups)"] <-->|"nodelink WSS/mTLS (:8443)\n(Turns + Announcements)"| Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools)"]
-    Bridge["HACS Integration\n(Auth WS API + Opt-in Collector)"] <-->|"hubapi HTTP (:8099)"| Hub
+    Nodes["ESP32-S3 Nodes\n(Multi-Room / Acoustic Groups)"] <-->|"nodelink TLS/mTLS (:8443)\n(Turns, Announcements, Wake Uploads)"| Hub["Go HA Add-on\n(node / identity / memory /\nscheduler / brain / tools / collector)"]
+    Bridge["HACS Integration\n(Auth WS API + MCP Options)"] <-->|"hubapi HTTP (:8099)"| Hub
     Hub <-->|"Supervisor API (<2ms)"| HA["Home Assistant Core\n(Devices, Areas, Sensors, Notify)"]
     Hub <--> AI["Responses API LLM\n+ MiMo / Streaming Speech\n+ Optional MCP Tools"]
     Hub --- DB[("Single SQLite WAL\n/data/family_agent.db")]
@@ -45,7 +45,7 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 | Pillar | Path | Purpose | Runtime |
 |---|---|---|---|
 | **Family Agent Hub** | `family_agent/` | Go Home Assistant Local Add-on: 6 deep core modules, declarative `haguard`, SQLite L0–L3 memory, scheduler, Responses API loop, and embedded HA Ingress UI | Prebuilt multi-arch Go container on HAOS (~25–45 MB RAM) |
-| **HA Integration** | `custom_components/ha_family_agent/` | Thin non-Assist companion: authenticated HA WebSocket commands (`ws_api.py`), options/MCP flow, and opt-in `nodelink` audio + trace collection, including follow-ups (local / SMB / WebDAV) | Home Assistant Core (Python) |
+| **HA Integration** | `custom_components/ha_family_agent/` | Zero-dependency, non-Assist companion: authenticated HA WebSocket commands (`ws_api.py`) and runtime MCP options flow | Home Assistant Core (Python) |
 | **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, `proximity_wake`) | ESP32-S3 (`ESPHome`) |
 | **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
 
@@ -55,7 +55,8 @@ The HAOS Add-on (`family_agent/config.yaml`, `Dockerfile`) and thin HACS integra
 Keep this repository completely generic and household-agnostic. Deploy your own home by providing declarative configuration (via HAOS Add-on `/data/options.json` + the dedicated `addon_config:ro` mount, or from a separate private homelab repository referencing a pinned release tag):
 
 1. **Install the Add-on**: Add `https://github.com/jackjinke/ha-family-agent` as a custom Add-on repository in Home Assistant Settings → Add-ons, install **HA Family Agent** (pulls the version-matched prebuilt `ghcr.io` image via `image:`; no compilation on HAOS), and supply your `hub.yaml`, `nodes.yaml`, `members.yaml`, `ha-policy.yaml`, and optional `prompt.tmpl` / `state.tmpl` (see [`family_agent/examples/`](./family_agent/examples/)).
-2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (for authenticated WS profile/enrollment commands, optional runtime MCP servers, and the opt-in audio/interaction collector).
+2. **Install the HACS Integration**: Add the same repository URL in HACS, install **HA Family Agent**, and configure the local Add-on connection (for authenticated WS profile/enrollment commands and optional runtime MCP servers).
+
 3. **Configure Entity Exposure & Node Areas**: Declare `exposed_domains` / `exposed_entities` (and optional `denied_entities`) in `ha-policy.yaml` (no Assist pipeline setup is required), and assign each ESPHome node device to its Home Assistant **Area** (tracked dynamically by the Hub via ESPHome's native `api:`).
 4. **Flash `nodelink` Satellites & Optional Custom Wake Word**: Use `wakeword/` on a Linux workstation with your own private `recipe.yaml` to train, calibrate, and physically HIL-verify a custom wake word (keeping all recordings and `.tflite` weights private), and flash `firmware/` (`hub_*` substitutions) for multi-node proximity wake, proactive announcements with relative volume attenuation, built-in Flash audio cues, and Noise-encrypted OTA.
 

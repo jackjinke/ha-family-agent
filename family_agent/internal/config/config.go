@@ -27,6 +27,12 @@ type HubConfig struct {
 	LANServer     LANServerConfig     `yaml:"lan_server"`
 	Voiceprint    VoiceprintConfig    `yaml:"voiceprint"`
 	WakeVerify    WakeVerifyConfig    `yaml:"wake_verify"`
+	Collector     CollectorConfig     `yaml:"collector"`
+}
+
+type CollectorConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Dir     string `yaml:"dir"`
 }
 
 type HouseholdConfig struct {
@@ -229,7 +235,6 @@ type HAPolicyConfig struct {
 	ApprovedScripts              map[string]ApprovedScriptConfig    `yaml:"approved_scripts"`
 	RoleOverrides                map[domain.Role]RoleOverrideConfig `yaml:"role_overrides"`
 }
-
 
 type DomainRuleConfig struct {
 	AllowedServices []string                     `yaml:"allowed_services"`

@@ -114,19 +114,23 @@ Place `ca.crt`, `server.crt`, and `server.key` in `<private-config>/certs/` (mou
 2. In **Settings → Devices & services → Add integration**, select **HA Family Agent**:
    - Hub URL: `http://<addon-hostname>:8099` (from the Add-on Info page; no public port mapping needed).
    - Bearer token: the `api_token` set in the Add-on Configuration tab.
-3. **Optional runtime MCP servers & collector**: open **Configure** on the **HA Family Agent** integration entry to add/remove HTTP MCP servers (persisted in Hub SQLite and hot-reloaded without restarting the Add-on) or enable the opt-in wake audio collector (Local, WebDAV, or SMB3 via `smbprotocol` declared in `manifest.json`).
+3. **Optional runtime MCP servers**: open **Configure** on the **HA Family Agent** integration entry to add/remove HTTP MCP servers (persisted in Hub SQLite and hot-reloaded without restarting the Add-on).
 4. **Configure declarative entity exposure**: in `ha-policy.yaml`, list the domains and entities visible to the hub under `exposed_domains` and `exposed_entities` (plus optional `denied_entities`). Exposure is fail-closed—no Home Assistant Assist pipeline or Assist entity-exposure toggles are used.
 5. **Assign satellite areas**: in **Settings → Devices & services → ESPHome**, assign each voice satellite device to its physical Home Assistant **Area**. The Hub resolves each satellite's live HA Area dynamically via `HomeSnapshot` and applies it automatically to prompt location, room memory scopes, `/api/v1/nodes`, and `turn_audit`.
 
 ---
 
-### Collect `nodelink` commands and follow-ups (optional)
+### Collect pre-wake clips and `nodelink` turns (optional)
 
-Update both the Add-on and the HACS integration, then restart Core to load the integration. Enable the integration's collector and select a private destination. In `nodes.yaml`, set `collect_turns: true` **only on consenting nodes** and restart the Add-on. The default is `false`; no new satellite firmware or storage credentials on the hub are needed. Use a trusted internal network or TLS for the bridge: the Add-on bearer token can subscribe to live command audio from opted-in nodes.
+Collection runs directly inside the Go hub (not the HACS integration). On HAOS, mount your NAS share in **Settings → System → Storage → Add network storage** with usage **Share** (so recordings stay out of the HA Media Browser); the Add-on maps `/share` read-write via `map: ["addon_config:ro", "share:rw"]`. Outside HAOS, mount or point to any local absolute directory.
 
-Each submitted command, including each follow-up, produces a `_command.wav` and a matching `_interaction.json` under `<node_id>/<UTC date>/`. Check `parent_turn_id` to follow a prompt and answer, and `hub_conversation_id` for the conversation the hub actually used. A wake-only cue has a trace but no command WAV. The collector retains valid audio even on speech recognition errors; it does not record abandoned listening windows. WAVs over 2 MiB are skipped, not truncated. Check `command_capture_skipped` and the collector storage error sensor.
+1. In `hub.yaml`, enable `collector.enabled: true` and set `collector.dir` to an absolute path (for example, `/share/example_nas/voice-collector`).
 
-These files can contain private speech and replies. Limit access and set a retention policy on the destination. Disabling the integration collector stops new collection; it does not delete existing files. There is no backfill after a disconnection or a storage outage. Pre-wake uploads remain a separate firmware option.
+2. For command and follow-up capture, set `collect_turns: true` **only on consenting nodes** in `nodes.yaml` (default `false`) and restart the Add-on.
+3. For pre-wake / near-miss uploads, set `wake_upload_enabled: true` in the node's ESPHome manifest; it automatically posts to `POST /upload/wake` on the `hub_url` host (`:8443`), reusing the existing mTLS client cert (or `hub_token`).
+
+Each submitted command produces `_command.wav` (skipped if `> 2 MiB`, check `command_capture_skipped`) and `_interaction.json` under `<node_id>/<UTC date>/`; pre-wake uploads write `_prewake.wav` / `_prewake.json` (and under `nearmiss/` for near misses). Counters and `last_storage_error` appear in the **Family Agent** Ingress UI (and `GET /api/v1/collector/stats`). Disabling `collector.enabled` stops new writes and returns HTTP 404 on `/upload/wake` without deleting existing files.
+
 
 ## 5. Flash ESP32-S3 Satellite Firmware (`nodelink`)
 
