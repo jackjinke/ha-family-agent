@@ -1,12 +1,31 @@
-# Waveshare ESP32-S3 voice node
+# ESP32-S3 voice nodes
 
-The shared board package targets the Waveshare ESP32-S3-AUDIO-Board-EN with
-16 MB flash and 8 MB octal PSRAM. It uses one I²S bus for microphone and
-speaker, so follow-up capture waits 120 ms after playback stops and discards
-the leading 80 ms (2560 bytes of 16 kHz mono PCM16) to drop I²S/codec startup
-transients (and wake re-arming waits 450 ms for reverberation to decay). Key1
-starts or cancels a turn; hold it to toggle microphone mute. Key2 and Key3
-adjust speaker volume.
+Two shared board packages are provided (both use 16 MB flash, 8 MB octal PSRAM,
+ESP-IDF 5.5.6, and the same node-manifest substitution contract):
+
+- **[`boards/waveshare-esp32-s3-audio.yaml`](boards/waveshare-esp32-s3-audio.yaml)**
+  (Waveshare ESP32-S3-AUDIO-Board-EN): single shared I²S bus (half-duplex), so
+  follow-up capture waits 120 ms after playback stops and discards the leading
+  80 ms (2560 bytes of 16 kHz mono PCM16) to drop I²S/codec startup transients
+  (wake re-arming waits 450 ms for reverberation to decay). Key1 starts or
+  cancels a turn (hold to toggle mute); Key2/Key3 adjust speaker volume.
+- **[`boards/home-assistant-voice-pe.yaml`](boards/home-assistant-voice-pe.yaml)**
+  (Home Assistant Voice Preview Edition): XMOS XU316 DSP (pinned `voice_kit`
+  component, I²C `0x42`, firmware `1.3.1`) clocking separate TX (48 kHz stereo
+  32-bit → TI AIC3204 DAC + internal amp + 3.5 mm jack) and RX (16 kHz stereo
+  32-bit) I²S buses with on-board hardware AEC. Demuxes channel 0 (`AGC`) to
+  `proximity_wake` for far-field STT/VAD and channel 1 (`NS`, no AGC, scaled in
+  Q25 by `wake_channel_gain`, default `4`) to wake detection and
+  `wake_audio_upload`. Enables `proximity_wake.full_duplex: true` for instant
+  wake-word barge-in during playback/announcements (short 30 ms follow-up /
+  80 ms idle re-arm; `turn_cancel` with `reason: "fresh_wake"` bypasses the
+  hub's acoustic-group cooldown while preserving the pre-wake probe). Adds a
+  48 kHz stereo `mixer` + `resampler` pipeline exposing a Home Assistant
+  `media_player` that ducks 20 dB during active turns/announcements, 3.5 mm
+  jack-plug detection, hardware mute slide-switch override, rotary volume dial,
+  center button (`double_press`/`triple_press`/`long_press` events), optional
+  `XMOS VNR` diagnostic sensor, and a power-gated 12-LED RGB ring (`GPIO45`).
+
 ## Private node overlay
 
 1. Copy [`examples/node.example.yaml`](examples/node.example.yaml) into your

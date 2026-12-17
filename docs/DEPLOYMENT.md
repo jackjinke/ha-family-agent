@@ -11,7 +11,7 @@ Every example file in this repository uses **neutral placeholder values**—neve
 | Placeholder in Repo | Where It Appears | Replace With |
 |---|---|---|
 | `Example Home` | `family_agent/examples/hub.example.yaml` | Your household display name |
-| `Hey Agent` / `hey_agent` | `firmware/boards/waveshare-esp32-s3-audio.yaml`, `firmware/examples/node.example.yaml`, `wakeword/recipe.example.yaml` | Your wake phrase label and local microWakeWord model path |
+| `Hey Agent` / `hey_agent` | `firmware/boards/{waveshare-esp32-s3-audio,home-assistant-voice-pe}.yaml`, `firmware/examples/node.example.yaml`, `wakeword/recipe.example.yaml` | Your wake phrase label and local microWakeWord model path |
 | `api.example.invalid`, `speech.example.invalid`, `example.invalid` | `hub.example.yaml`, `node.example.yaml` | Your Responses API LLM endpoint, speech endpoint, and optional collector URL |
 | `192.0.2.10` / `192.0.2.20` (RFC 5737) | `hub.example.yaml`, `node.example.yaml`, `recipe.example.yaml` | Your HAOS LAN IP / optional MCP host IP |
 | `living_room`, `primary_bedroom`, `study`, `kids_room` | `nodes.example.yaml`, `ha-policy.example.yaml` | Your Home Assistant area IDs (fallback when HA device area is unassigned) |

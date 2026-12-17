@@ -276,8 +276,8 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		c.sendError("node_mismatch", "wake_claim node_id does not match authenticated node")
 		return
 	}
-	// Fresh wake ALWAYS disarms prior follow-up context and cancels any in-flight claim/turn.
-	c.cancelInFlight(true)
+	// Fresh wake ALWAYS disarms prior follow-up context and cancels any in-flight claim/turn without self-cooldown.
+	c.cancelInFlightWithCooldown(true, false)
 
 	msg.Confidence = cmp.Or(msg.Confidence, "confident")
 	var probePCM []byte
@@ -656,10 +656,19 @@ func (c *nodeConn) isLeaseValidForGeneration(leaseID string, gen uint64) bool {
 }
 
 func (c *nodeConn) releaseLeaseAndBroadcast(leaseID string) {
+	c.releaseLeaseWithCooldown(leaseID, true)
+}
+
+func (c *nodeConn) releaseLeaseWithCooldown(leaseID string, applyCooldown bool) {
+
 	if leaseID == "" {
 		return
 	}
-	c.server.deps.Nodes.ReleaseLease(leaseID)
+	if applyCooldown {
+		c.server.deps.Nodes.ReleaseLease(leaseID)
+	} else {
+		c.server.deps.Nodes.ReleaseLeaseImmediate(leaseID)
+	}
 	groupGen := c.server.deps.Nodes.GroupGeneration(c.profile.AcousticGroupID)
 	if groupGen > 0 {
 		c.server.broadcastGeneration(c.profile.AcousticGroupID, groupGen, "")
@@ -681,7 +690,8 @@ func (c *nodeConn) handleTurnCancel(msg inboundMessage) {
 	}
 	c.mu.Unlock()
 	// cancelInFlight settles any unacknowledged active/pending turn without modifying an already-confirmed armedTurnID.
-	c.cancelInFlight(true)
+	c.cancelInFlightWithCooldown(true, msg.Reason != "fresh_wake")
+
 }
 
 func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
@@ -919,6 +929,10 @@ func (c *nodeConn) stopExpiryWatchLocked() {
 }
 
 func (c *nodeConn) cancelInFlight(releaseLease bool) {
+	c.cancelInFlightWithCooldown(releaseLease, true)
+}
+func (c *nodeConn) cancelInFlightWithCooldown(releaseLease, applyCooldown bool) {
+
 	c.mu.Lock()
 	claimCancel := c.claimCancel
 	turnCancel := c.turnCancel
@@ -972,7 +986,7 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 		c.server.deps.Brain.AcknowledgePlayback(unackedTurnID, brain.PlaybackOutcome{Status: brain.PlaybackCancelled})
 	}
 	if releaseLease && leaseID != "" {
-		c.releaseLeaseAndBroadcast(leaseID)
+		c.releaseLeaseWithCooldown(leaseID, applyCooldown)
 	}
 }
 
@@ -983,4 +997,3 @@ func (c *nodeConn) shutdown() {
 	c.mu.Unlock()
 	c.cancelInFlight(true)
 }
-

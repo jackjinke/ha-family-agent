@@ -58,6 +58,8 @@ type Manager interface {
 	LeaseGeneration(leaseID string) (uint64, bool)
 	GroupGeneration(groupID string) uint64
 	ReleaseLease(leaseID string)
+	ReleaseLeaseImmediate(leaseID string)
+
 	Profile(nodeID string) (domain.NodeProfile, bool)
 	ListProfiles() []domain.NodeProfile
 	SetNodeOnline(nodeID string, online bool)
@@ -97,9 +99,9 @@ func NewHubManager(db *store.DB, bus homebus.Bus, cfg config.NodesConfig, tz *ti
 		db:       db,
 		bus:      bus,
 		tz:       tz,
-		nodes:  make([]nodeState, len(cfg.Nodes)),
-		byID:   make(map[string]*nodeState, len(cfg.Nodes)),
-		groups: make(map[string]*acousticGroup, len(cfg.AcousticGroups)),
+		nodes:    make([]nodeState, len(cfg.Nodes)),
+		byID:     make(map[string]*nodeState, len(cfg.Nodes)),
+		groups:   make(map[string]*acousticGroup, len(cfg.AcousticGroups)),
 		now:      time.Now,
 		leases:   make(map[string]*acousticGroup),
 		presence: make(map[string]presenceHistory),
@@ -191,8 +193,6 @@ func (m *HubManager) Profile(nodeID string) (domain.NodeProfile, bool) {
 	}
 	return domain.NodeProfile{}, false
 }
-
-
 
 func (m *HubManager) ListProfiles() []domain.NodeProfile {
 	profiles := make([]domain.NodeProfile, len(m.nodes))

@@ -1191,3 +1191,46 @@ func TestDirectWSThinkingPulseOnSlowLLM(t *testing.T) {
 		t.Fatalf("unexpected turn_done: %+v", done)
 	}
 }
+
+func TestDirectWSFreshWakeBargeInSkipsCooldown(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 5000
+			}
+		},
+	})
+	srv := nodelink.NewServer(nodelink.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en-US",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+
+	// Start a turn, then barge in with turn_cancel(reason="fresh_wake") + immediate wake_claim.
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "confidence": "confident"}))
+	g1 := readWSMsgOfType(t, ws, "wake_grant")
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "turn_cancel", "turn_id": g1["turn_id"], "lease_id": g1["lease_id"], "reason": "fresh_wake",
+	}))
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 2, "confidence": "confident"}))
+	g2 := readWSMsgOfType(t, ws, "wake_grant", "wake_yield", "error")
+	if g2["type"] != "wake_grant" || uint64(g2["claim_id"].(float64)) != 2 {
+		t.Fatalf("expected barge-in wake_grant for claim 2, got %+v", g2)
+	}
+
+	// Normal manual cancel still enforces the 5 s cooldown.
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "turn_cancel", "turn_id": g2["turn_id"], "lease_id": g2["lease_id"], "reason": "center_button_cancel",
+	}))
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 3, "confidence": "confident"}))
+	y := readWSMsgOfType(t, ws, "wake_yield")
+	if uint64(y["claim_id"].(float64)) != 3 {
+		t.Fatalf("expected cooldown wake_yield for claim 3, got %+v", y)
+	}
+}

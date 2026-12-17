@@ -104,19 +104,21 @@ bool ProximityWake::send_(const char *type, const json::json_build_t &fields, ui
 
 void ProximityWake::listen_for_wake_probe(bool listening) {
 #ifdef USE_PROXIMITY_WAKE_PROBE
-  this->wake_probe_.listen(listening && this->ws_connected() && !this->is_active());
+  this->wake_probe_.listen(listening && this->ws_connected() && (!this->is_active() || this->can_barge_in()));
 #endif
 }
 
 bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool candidate) {
   const bool promoting = this->is_candidate_claim() && !candidate;
   if (!promoting && this->is_active()) {
-    this->on_cancel("fresh_wake");
+    this->on_cancel("fresh_wake", true);
   }
   if (!this->ws_connected()) {
+    this->clear_turn_();
     this->listen_for_wake_probe(false);
     return false;
   }
+
   if (++this->next_claim_id_ == 0) {
     ++this->next_claim_id_;
   }
@@ -213,7 +215,7 @@ bool ProximityWake::start_follow_up() {
   return true;
 }
 
-void ProximityWake::on_cancel(const char *reason) {
+void ProximityWake::on_cancel(const char *reason, bool preserve_probe) {
   const bool was_announcing = this->phase_ == Phase::ANNOUNCING;
   const bool had_turn = this->is_active();
   this->phase_ = Phase::IDLE;
@@ -228,10 +230,10 @@ void ProximityWake::on_cancel(const char *reason) {
       root["reason"] = reason;
     });
   }
-  this->clear_turn_();
+  this->clear_turn_(preserve_probe);
 }
 
-void ProximityWake::clear_turn_() {
+void ProximityWake::clear_turn_(bool preserve_probe) {
   this->phase_ = Phase::IDLE;
   this->claim_id_ = 0;
   this->gentle_vad_for_claim_ = false;
@@ -245,8 +247,11 @@ void ProximityWake::clear_turn_() {
     this->capture_discard_bytes_ = 0;
   }
 #ifdef USE_PROXIMITY_WAKE_PROBE
-  this->wake_probe_.take(false);
+  if (!preserve_probe) {
+    this->wake_probe_.take(false);
+  }
 #endif
+
   this->active_generation_ = 0;
   this->lease_id_.clear();
   this->turn_id_.clear();
@@ -764,7 +769,7 @@ void ProximityWake::pump_playback_() {
       this->playback_.pop_front();
       continue;
     }
-    if (!this->microphone_->is_stopped()) {
+    if (!this->full_duplex_ && !this->microphone_->is_stopped()) {
       return;
     }
     const uint32_t now = millis();

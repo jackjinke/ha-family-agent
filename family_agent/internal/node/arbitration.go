@@ -314,26 +314,34 @@ func (m *HubManager) expireLeaseLocked(group *acousticGroup, now time.Time) {
 	}
 }
 
-func (m *HubManager) ReleaseLease(leaseID string) {
+func (m *HubManager) ReleaseLease(leaseID string)          { m.releaseByID(leaseID, true) }
+func (m *HubManager) ReleaseLeaseImmediate(leaseID string) { m.releaseByID(leaseID, false) }
+
+func (m *HubManager) releaseByID(leaseID string, applyCooldown bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if group := m.leases[leaseID]; group != nil {
 		now := m.now()
 		if group.lease.active(now) {
-			m.releaseLease(group, now)
+			m.releaseLease(group, now, applyCooldown)
 		} else {
 			m.expireLeaseLocked(group, now)
 		}
 	}
 }
 
-func (m *HubManager) releaseLease(group *acousticGroup, now time.Time) {
+func (m *HubManager) releaseLease(group *acousticGroup, now time.Time, applyCooldown bool) {
 	if group.lease.id != "" {
 		delete(m.leases, group.lease.id)
 		group.lease = wakeLease{}
 		group.generation++
 	}
-	group.cooldownUntil = now.Add(group.cooldown)
+	if applyCooldown {
+		group.cooldownUntil = now.Add(group.cooldown)
+	} else {
+		group.cooldownUntil = time.Time{}
+	}
+
 }
 func (m *HubManager) SetNodeOnline(nodeID string, online bool) {
 	m.mu.Lock()
@@ -354,7 +362,8 @@ func (m *HubManager) SetNodeOnline(nodeID string, online bool) {
 	group.onlineNodes--
 	now := m.now()
 	if group.lease.node == n && group.lease.active(now) {
-		m.releaseLease(group, now)
+		m.releaseLease(group, now, true)
+
 	}
 	if b := group.ballot; b != nil {
 		for i, c := range b.claims {

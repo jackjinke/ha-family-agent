@@ -26,6 +26,8 @@ CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_LANGUAGE = "language"
 CONF_CUES = "cues"
 CONF_WAKE_PROBE = "wake_probe"
+CONF_FULL_DUPLEX = "full_duplex"
+
 
 SAMPLE_RATE = 16000
 EVENTS = (
@@ -94,6 +96,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_LANGUAGE, default="en"): cv.string_strict,
             cv.Optional(CONF_CUES, default={}): cv.Schema({cv.string_strict: cv.file_}),
             cv.Optional(CONF_WAKE_PROBE, default=False): cv.boolean,
+            cv.Optional(CONF_FULL_DUPLEX, default=False): cv.boolean,
+
             **{cv.Optional(event): automation.validate_automation(single=True) for event in EVENTS},
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -130,6 +134,9 @@ async def to_code(config):
     cg.add(var.set_language(config[CONF_LANGUAGE]))
     if config[CONF_WAKE_PROBE]:
         cg.add_define("USE_PROXIMITY_WAKE_PROBE")
+    if config[CONF_FULL_DUPLEX]:
+        cg.add(var.set_full_duplex(True))
+
 
     cues = _build_local_cues(config.get(CONF_CUES) or {})
     _emit_cues_header(cues)

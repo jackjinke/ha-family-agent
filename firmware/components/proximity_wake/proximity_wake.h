@@ -49,7 +49,9 @@ class ProximityWake : public Component {
   void set_language(const std::string &language) { this->language_ = language; }
   void set_microphone(microphone::Microphone *mic) { this->microphone_ = mic; }
   void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
+  void set_full_duplex(bool enabled) { this->full_duplex_ = enabled; }
   void add_local_cue(const char *name, const uint8_t *pcm, size_t size);
+
 
   void setup() override;
   void loop() override;
@@ -63,12 +65,17 @@ class ProximityWake : public Component {
   bool claim_wake(const std::string &phrase, bool gentle_vad = false, bool candidate = false);
   void listen_for_wake_probe(bool listening);
   bool start_follow_up();
-  void on_cancel(const char *reason = "key1_cancel");
+  void on_cancel(const char *reason = "key1_cancel", bool preserve_probe = false);
+
   void on_playback_done(const char *status);
   bool ws_connected() const;
   bool is_configured() const { return true; }
   bool is_active() const { return this->phase_ != Phase::IDLE; }
   bool is_announcing() const { return this->phase_ == Phase::ANNOUNCING; }
+  bool can_barge_in() const {
+    return this->full_duplex_ && (this->phase_ == Phase::PROCESSING || this->phase_ == Phase::ANNOUNCING);
+  }
+
   bool is_candidate_claim() const { return this->phase_ == Phase::CLAIMING && this->claim_is_candidate_; }
   bool was_candidate_wake() const { return this->claim_is_candidate_; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
@@ -112,7 +119,8 @@ class ProximityWake : public Component {
   void queue_local_cue_(std::string_view cue_name, uint32_t generation);
   void pump_playback_();
   void stop_playback_();
-  void clear_turn_();
+  void clear_turn_(bool preserve_probe = false);
+
   bool renew_lease_(uint32_t sent_at, uint32_t ttl_ms);
   bool expire_lease_(uint32_t now);
   void fail_turn_(const char *reason);
@@ -210,8 +218,10 @@ class ProximityWake : public Component {
   bool turn_done_{false};
   bool silent_done_{false};
   bool continue_conversation_{false};
+  bool full_duplex_{false};
   bool played_audio_{false};
   bool played_reply_{false};
+
 #endif
   Trigger<> wake_grant_;
   Trigger<> ready_;
