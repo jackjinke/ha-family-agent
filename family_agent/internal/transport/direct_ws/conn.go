@@ -40,6 +40,7 @@ type inboundMessage struct {
 	Language          string   `json:"language"`
 	WakeOnly          bool     `json:"wake_only"`
 	LocalAckPlayed    bool     `json:"local_ack_played"`
+	SilentAck         bool     `json:"silent_ack"`
 	Status            string   `json:"status"`
 	Reason            string   `json:"reason"`
 }
@@ -621,7 +622,7 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 
 	lang := cmp.Or(strings.TrimSpace(msg.Language), c.server.deps.Language)
 	if msg.WakeOnly && !isFollowUp {
-		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen, msg.LocalAckPlayed)
+		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen, msg.LocalAckPlayed, msg.SilentAck)
 		return
 	}
 	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, pcm, lang)

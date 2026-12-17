@@ -17,7 +17,9 @@ import (
 
 // runWakeAckTurn delivers the wake acknowledgment if the satellite hasn't played
 // it yet, then arms the follow-up so the user can speak their command naturally.
-func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc, turnID, leaseID string, gen uint64, localAckPlayed bool) {
+// When silentAck is true (e.g. a low-confidence candidate wake with no command),
+// it closes the turn silently without audio and without arming follow-up.
+func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc, turnID, leaseID string, gen uint64, localAckPlayed, silentAck bool) {
 	defer cancel()
 	defer func() {
 		c.mu.Lock()
@@ -50,6 +52,31 @@ func (c *nodeConn) runWakeAckTurn(ctx context.Context, cancel context.CancelFunc
 		} else {
 			text = "Yes?"
 		}
+	}
+	if silentAck {
+		c.mu.Lock()
+		if !c.isCurrentTurnLocked(turnID, gen) {
+			c.mu.Unlock()
+			return
+		}
+		c.stopHeartbeatLocked()
+		c.activeTurnID = ""
+		c.activeLeaseID = ""
+		c.activeGen = 0
+		c.turnCancel = nil
+		c.speaker.reset()
+		cap := c.takeCaptureLocked()
+		c.mu.Unlock()
+		cap.finish(brain.PlaybackUnobserved, "")
+		_ = c.writeJSON(map[string]any{
+			"type":                  "turn_done",
+			"turn_id":               turnID,
+			"generation":            gen,
+			"continue_conversation": false,
+			"response_text":         "",
+		})
+		c.releaseLeaseAndBroadcast(leaseID)
+		return
 	}
 	if !localAckPlayed {
 		if c.hasLocalCue("wake_ack") {

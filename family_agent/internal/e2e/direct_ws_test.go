@@ -1060,9 +1060,16 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 		t.Fatalf("expected Stage 2 skipped while art mode switch is on")
 	}
 
-	// 10. Candidate matching normalized text -> wake_grant.
+	// 10. Candidate matching normalized text -> wake_grant; wake_only with silent_ack closes silently without cue or follow-up.
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 10, "confidence": "candidate", "pcm16_b64": probeB64}))
-	if m := readWSMsgOfType(t, ws, "wake_grant", "wake_yield"); m["type"] != "wake_grant" {
-		t.Fatalf("expected wake_grant for matching candidate, got %+v", m)
+	cg := readWSMsgOfType(t, ws, "wake_grant", "wake_yield")
+	if cg["type"] != "wake_grant" {
+		t.Fatalf("expected wake_grant for matching candidate, got %+v", cg)
+	}
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": cg["turn_id"], "wake_only": true, "silent_ack": true}))
+	var silentDone map[string]any
+	must(t, ws.ReadJSON(&silentDone))
+	if silentDone["type"] != "turn_done" || silentDone["continue_conversation"] != false || silentDone["response_text"] != "" {
+		t.Fatalf("expected immediate silent turn_done(continue_conversation=false), got %+v", silentDone)
 	}
 }

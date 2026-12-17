@@ -294,3 +294,73 @@ func TestDirectWSPairedWakeUnverifiedCommandDegrades(t *testing.T) {
 	}
 	assertModel(3, false)
 }
+
+func TestDirectWSTrustEnrolledPairMode(t *testing.T) {
+	type msg = map[string]any
+	results := writeArtifact(t, "trust_enrolled prefers the identified command speaker and falls back to the identified wake speaker", map[string]any{
+		"adult": adult, "other_adult": otherAdult,
+	})
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.Nodes {
+				if cfg.Nodes.Nodes[i].NodeID == study {
+					cfg.Nodes.Nodes[i].VerifyWakeSpeaker = true
+				}
+			}
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].ElectionWindowMS = 50
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+			cfg.Hub.Household.Language = "en"
+		},
+		rounds: []llm.ScriptedRound{textRound("Done."), textRound("Done."), textRound("Done."), textRound("Done.")},
+	})
+	h.identity.ConfigureVoiceprint(config.VoiceprintConfig{
+		Enabled:   true,
+		Adapter:   "spectral",
+		Threshold: 0.95,
+		Margin:    0.08,
+		PairMode:  "trust_enrolled",
+	})
+	a := synthHarmonicPCM16(16000, 650, []float64{160, 480, 1100})
+	b := synthHarmonicPCM16(16000, 650, []float64{2100, 4300, 6100})
+	unknown := synthHarmonicPCM16(16000, 650, []float64{360, 1080, 2700})
+	must(t, h.identity.EnrollSample(h.ctx, adult, a))
+	must(t, h.identity.EnrollSample(h.ctx, otherAdult, b))
+
+	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
+		Language: "en", NodeTokens: map[string]string{study: "test"},
+	}).Handler())
+	defer srv.Close()
+	ws, _, err := dialDirectWS(t, srv.URL, study, "test")
+	must(t, err)
+	defer ws.Close()
+
+	var claimID int
+	runCase := func(wakePCM, cmdPCM []byte, text, wantMember string) {
+		t.Helper()
+		claimID++
+		must(t, ws.WriteJSON(msg{"type": "wake_claim", "claim_id": claimID, "snr_db": 26.0, "pcm16_b64": base64.StdEncoding.EncodeToString(wakePCM)}))
+		g := readWSMsgOfType(t, ws, "wake_grant")
+		h.voice.SetBehavior(speech.FakeBehavior{Transcript: text})
+		must(t, ws.WriteMessage(websocket.BinaryMessage, cmdPCM))
+		must(t, ws.WriteJSON(msg{"type": "audio_end", "turn_id": g["turn_id"]}))
+		_, done := readAudioFramesUntilTurnDone(t, ws)
+		must(t, ws.WriteJSON(msg{"type": "playback_ack", "turn_id": g["turn_id"], "lease_id": g["lease_id"], "generation": g["generation"], "status": "confirmed_completed"}))
+		got := sqlValue[string](t, h, `SELECT COALESCE(member_id,'') FROM turn_audit WHERE turn_id=?`, done["turn_id"])
+		results[text] = got
+		if got != wantMember {
+			t.Fatalf("%q: audited member=%q, want %q", text, got, wantMember)
+		}
+	}
+
+	// A wakes + weak command -> trusts A (prior fallback).
+	runCase(a, unknown, "Remember the keys are by the door.", adult)
+	// A wakes + B commands -> trusts B (command speaker, no conflict).
+	runCase(a, b, "Turn off the light.", otherAdult)
+	// Weak wake + A commands -> trusts A.
+	runCase(unknown, a, "Where are the keys?", adult)
+	// Weak wake + weak command -> remains unenrolled.
+	runCase(unknown, unknown, "Turn on the lamp.", "")
+}

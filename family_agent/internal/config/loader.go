@@ -204,6 +204,9 @@ func (c HubConfig) validate() error {
 	if math.IsNaN(c.Voiceprint.Margin) || c.Voiceprint.Margin < 0 || c.Voiceprint.Margin >= 1 {
 		return fmt.Errorf("voiceprint.margin must be in [0, 1), got %v", c.Voiceprint.Margin)
 	}
+	if mode := strings.TrimSpace(c.Voiceprint.PairMode); mode != "" && mode != "strict" && mode != "trust_enrolled" {
+		return fmt.Errorf("voiceprint.pair_mode must be strict or trust_enrolled, got %q", c.Voiceprint.PairMode)
+	}
 	if c.LANServer.Enabled && (strings.TrimSpace(c.LANServer.CertFile) == "" || strings.TrimSpace(c.LANServer.KeyFile) == "") {
 		return errors.New("lan_server.enabled requires both cert_file and key_file")
 	}

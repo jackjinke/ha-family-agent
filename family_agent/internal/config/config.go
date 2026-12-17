@@ -121,6 +121,7 @@ type VoiceprintConfig struct {
 	Args         []string `yaml:"args"`
 	Threshold    float64  `yaml:"threshold"`
 	Margin       float64  `yaml:"margin"`
+	PairMode     string   `yaml:"pair_mode"`
 }
 
 type WakeVerifyConfig struct {

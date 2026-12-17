@@ -60,6 +60,7 @@ type StoreResolver struct {
 	embedder    VoiceprintEmbedder
 	vpThreshold float64
 	vpMargin    float64
+	vpPairMode  string
 }
 
 var _ Resolver = (*StoreResolver)(nil)
@@ -85,6 +86,7 @@ func (r *StoreResolver) ConfigureVoiceprint(cfg config.VoiceprintConfig) Voicepr
 		}
 	}
 	r.SetVoiceprintEmbedder(emb, cfg.Threshold, cfg.Margin)
+	r.vpPairMode = strings.TrimSpace(cfg.PairMode)
 	return emb
 }
 
@@ -134,6 +136,24 @@ func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.Sp
 		current = r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
 	}
 	if prior := in.Prior; prior != nil {
+		if r.vpPairMode == "trust_enrolled" {
+			// Trust whichever enrolled household member is positively identified,
+			// preferring the command speaker (with their own role) and falling
+			// back to the identified wake/prior speaker when the command is too
+			// short or quiet to re-verify on its own.
+			if current.Kind == domain.IdentityIdentified {
+				return current
+			}
+			if prior.Kind == domain.IdentityIdentified && prior.MemberID != "" {
+				if member, found, err := r.GetMember(ctx, prior.MemberID); err == nil && found && member.Active {
+					out := r.identifiedContext(in, member)
+					out.Source = "voiceprint_prior"
+					out.Confidence = 0
+					return out
+				}
+			}
+			return current
+		}
 		if prior.Kind == domain.IdentityIdentified {
 			// Only a different identified member is a conflict. Weak or missing
 			// command evidence cannot borrow the prior speaker's authority.
