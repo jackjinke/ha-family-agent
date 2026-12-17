@@ -705,10 +705,9 @@ void ProximityWake::queue_playback_(JsonObject root, uint32_t generation) {
   }
   const bool is_placeholder = strcmp(root["kind"] | "", "placeholder") == 0;
   if (!is_placeholder) {
-    // Drop any unstarted queued placeholders so the real reply plays immediately.
+    // Drop unstarted queued placeholders while letting any already-started cue finish cleanly.
     for (auto it = this->playback_.begin(); it != this->playback_.end();) {
-      const bool unstarted = it->offset == 0 && !(it == this->playback_.begin() && this->played_audio_);
-      if (it->is_placeholder && unstarted) {
+      if (it->is_placeholder && it->offset == 0) {
         this->playback_bytes_ -= it->capacity;
         it = this->playback_.erase(it);
       } else {
@@ -735,6 +734,12 @@ void ProximityWake::queue_local_cue_(std::string_view cue_name, uint32_t generat
         this->playback_queued_at_ = millis();
       }
       const bool is_placeholder = cue_name != "wake_ack" && cue_name != "turn_error";
+      if (is_placeholder &&
+          (this->played_reply_ || this->turn_done_ ||
+           std::any_of(this->playback_.begin(), this->playback_.end(),
+                       [](const PlaybackChunk &c) { return !c.is_placeholder; }))) {
+        return;
+      }
       this->playback_.push_back(PlaybackChunk{nullptr, cue.pcm, 0, cue.size, 0, generation, is_placeholder});
       return;
     }

@@ -33,18 +33,19 @@ adjust speaker volume.
    Trying to start a turn without the hub pulses the error light.
 4. **Built-in Flash audio cues (`local_cue`)**: `proximity_wake` compiles four
    soft non-verbal PCM16 earcons directly into Flash `.rodata` (0 bytes extra
-   RAM): a softer `thinking` (300 ms two-note drop for 1 s LLM wait),
-   `thinking_pulse` (160 ms pulse at 5 s and every 4 s during slow MCP tools),
-   `turn_error` (300 ms descending tone played locally if a turn fails during
-   `PROCESSING` before any audio has played), and a default `wake_ack` chime
-   (220 ms). To override them or bake spoken tool bridges locally with zero
-   network audio transfer, add a `proximity_wake: cues:` map pointing to local
-   16-bit PCM WAV files (`wake_ack`, `checking_device`, `checking_info`,
-   `thinking`, `thinking_pulse`, or `turn_error`). ESPHome trims
-   leading/trailing silence at compile time and advertises all packed keys in
-   `local_cues` on `hello`. When real TTS `audio_frame`s arrive, the node
-   discards any unstarted queued placeholder chunks so the answer plays
-   immediately.
+   RAM): a softer `thinking` (300 ms two-note chime played immediately on spoken
+   `audio_end`), `thinking_pulse` (1.9 s soft velvet add9 sway reserved for long
+   waits — emitted at 4 s and repeated every 6 s across slow LLM or tool runs
+   until the first reply clause is ready), `turn_error` (300 ms descending tone
+   played locally if a turn fails during `PROCESSING` before any real reply
+   audio plays), and a default `wake_ack` chime (220 ms). To override them or
+   bake spoken tool bridges locally with zero network audio transfer, add a
+   `proximity_wake: cues:` map pointing to local 16-bit PCM WAV files
+   (`wake_ack`, `checking_device`, `checking_info`, `thinking`,
+   `thinking_pulse`, or `turn_error`). ESPHome trims leading/trailing silence at
+   compile time and advertises all packed keys in `local_cues` on `hello`. When
+   real TTS `audio_frame`s arrive, any already-started cue finishes playing
+   before speaking, while unstarted queued placeholder chunks are dropped.
 5. **Wake pause, `CLAIMING` pre-buffer, and local `wake_ack`**:
    - During `CLAIMING` (while awaiting multi-node arbitration or Stage 2
      verification), the node records into a 1.0 s (32 KB) PSRAM ring

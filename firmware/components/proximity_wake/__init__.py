@@ -164,6 +164,95 @@ def _synth_two_note_chime(notes, duration_ms, peak=0.22):
     return struct.pack(f"<{total}h", *(max(-32767, min(32767, int(round(x * scale)))) for x in buf))
 
 
+def _biquad(samples: list[float], fc: float, highpass: bool = False, q: float = 0.65) -> list[float]:
+    w0 = 2.0 * math.pi * fc / SAMPLE_RATE
+    cw, sw = math.cos(w0), math.sin(w0)
+    alpha = sw / (2.0 * q)
+    if highpass:
+        b0, b1, b2 = (1.0 + cw) * 0.5, -(1.0 + cw), (1.0 + cw) * 0.5
+    else:
+        b0, b1, b2 = (1.0 - cw) * 0.5, 1.0 - cw, (1.0 - cw) * 0.5
+    inv_a0 = 1.0 / (1.0 + alpha)
+    b0 *= inv_a0
+    b1 *= inv_a0
+    b2 *= inv_a0
+    a1 = (-2.0 * cw) * inv_a0
+    a2 = (1.0 - alpha) * inv_a0
+    out = [0.0] * len(samples)
+    x1 = x2 = y1 = y2 = 0.0
+    for i, xi in enumerate(samples):
+        yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1 = x1, xi
+        y2, y1 = y1, yi
+        out[i] = yi
+    return out
+
+
+def _synth_velvet_sway(notes, duration_ms: int, peak: float) -> bytes:
+    """Warm, feathered-attack Rhodes/add9 sway for long-running wait feedback."""
+    total = int(SAMPLE_RATE * duration_ms / 1000)
+    buf = [0.0] * total
+    att_n = max(1, int(SAMPLE_RATE * 0.036))
+    tau = 0.32
+    r_det = 2.0 ** (3.5 / 1200.0)
+    vib_w = 2.0 * math.pi * 3.2 / SAMPLE_RATE
+    vib_scale = 4.0 / 1200.0
+    vib_tau = 0.18 * SAMPLE_RATE
+    harmonics = ((1.0, 1.0, 1.0), (2.0, 0.24, 0.52), (3.0, 0.04, 0.22))
+    two_pi_sr = 2.0 * math.pi / SAMPLE_RATE
+    for start_s, freq, gain in notes:
+        i0 = int(SAMPLE_RATE * start_s)
+        n = min(int(SAMPLE_RATE * 1.40), total - i0)
+        if n <= 0:
+            continue
+        phase = 0.0
+        for k in range(n):
+            vib = vib_scale * (1.0 - math.exp(-k / vib_tau)) * math.sin(vib_w * k)
+            phase += two_pi_sr * freq * (2.0 ** vib)
+            att = 0.5 * (1.0 - math.cos(math.pi * k / att_n)) if k < att_n else 1.0
+            t = k / float(SAMPLE_RATE)
+            e1 = math.exp(-t / (tau * harmonics[0][2]))
+            sig = e1 * (math.sin(phase) + 0.38 * math.sin(phase * r_det + 0.7))
+            sig += harmonics[1][1] * math.exp(-t / (tau * harmonics[1][2])) * math.sin(2.0 * phase)
+            sig += harmonics[2][1] * math.exp(-t / (tau * harmonics[2][2])) * math.sin(3.0 * phase)
+            buf[i0 + k] += gain * att * sig
+    # Faint warm low swell anchoring the phrase on small speakers via its octave overtone.
+    w_swell = 2.0 * math.pi / max(1, total)
+    w_c3 = two_pi_sr * 130.81
+    w_c4 = two_pi_sr * 261.63
+    for i in range(total):
+        swell = 0.5 - 0.5 * math.cos(w_swell * i)
+        buf[i] += 0.08 * (0.20 + 0.80 * swell) * (math.sin(w_c3 * i) + 0.45 * math.sin(w_c4 * i))
+    buf = _biquad(buf, 980.0, highpass=False, q=0.62)
+    # Damped short-room diffusion tail.
+    wet = [0.0] * total
+    for delay_s, g in (
+        (0.031, 0.44), (0.053, 0.36), (0.079, 0.29), (0.113, 0.22),
+        (0.163, 0.16), (0.227, 0.11), (0.311, 0.07), (0.409, 0.04),
+    ):
+        d = int(SAMPLE_RATE * delay_s)
+        for i in range(d, total):
+            wet[i] += g * buf[i - d]
+    wet = _biquad(wet, 1100.0, highpass=False, q=0.65)
+    buf = [b + 0.34 * w for b, w in zip(buf, wet)]
+    buf = _biquad(buf, 95.0, highpass=True, q=0.707)
+    mean = sum(buf) / max(1, total)
+    buf = [x - mean for x in buf]
+    fi = min(int(SAMPLE_RATE * 0.030), total // 4)
+    fo = min(int(SAMPLE_RATE * 0.220), total // 4)
+    for k in range(fi):
+        buf[k] *= 0.5 * (1.0 - math.cos(math.pi * k / fi))
+    for k in range(fo):
+        buf[total - 1 - k] *= 0.5 * (1.0 - math.cos(math.pi * k / fo))
+    max_abs = max((abs(x) for x in buf), default=1.0) or 1.0
+    inv_norm = 1.0 / math.tanh(1.10)
+    scale = peak * 32767.0 * inv_norm
+    return struct.pack(
+        f"<{total}h",
+        *(max(-32767, min(32767, int(round(math.tanh(1.10 * x / max_abs) * scale)))) for x in buf),
+    )
+
+
 def _load_wav_pcm16(path: Path) -> bytes:
     with wave.open(str(path), "rb") as wf:
         ch = wf.getnchannels()
@@ -218,10 +307,10 @@ def _build_local_cues(user_cues: dict):
             duration_ms=300,
             peak=0.15,
         ),
-        "thinking_pulse": _synth_two_note_chime(
-            [(0, 440.00, 60.0, 1.00)],
-            duration_ms=160,
-            peak=0.10,
+        "thinking_pulse": _synth_velvet_sway(
+            [(0.06, 220.00, 0.58), (0.27, 261.63, 0.76), (0.49, 329.63, 0.86), (0.73, 293.66, 0.64)],
+            duration_ms=1900,
+            peak=0.26,
         ),
         "turn_error": _synth_two_note_chime(
             [(0, 392.00, 75.0, 0.90), (110, 311.13, 100.0, 0.95)],
