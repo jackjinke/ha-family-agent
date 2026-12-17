@@ -406,9 +406,7 @@ func (r *turnRun) run(ctx context.Context) {
 	defer close(r.events)
 	err := ctx.Err()
 	if err == nil {
-		if isDismissal(r.in.Transcript) {
-			r.silent = true
-		} else if r.in.Speaker.Source == identity.VoiceConflict {
+		if r.in.Speaker.Source == identity.VoiceConflict {
 			// Do not let a new voice complete another person's action, even
 			// if the fragment would be executable on its own.
 			text := "I couldn't verify the same speaker. Please wake me again and repeat the full request."

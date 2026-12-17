@@ -1105,8 +1105,8 @@ func TestDirectWSSilentDismissalAndLocalThinking(t *testing.T) {
 	_ = readWSMsgOfType(t, ws, "hello_ack")
 
 	pcm := synthHarmonicPCM16(16000, 160, []float64{300})
-	// 1. Standalone dismissal phrase closes silently with 0 LLM calls and releases lease immediately (no playback_ack needed).
-	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "没事了。"})
+	// 1. Dismissal answered by LLM with streamed [[SILENT]] closes silently and releases lease immediately (no playback_ack needed).
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "我刚才是跟别人说话呢。"})
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "confidence": "confident"}))
 	g1 := readWSMsgOfType(t, ws, "wake_grant")
 	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
@@ -1114,27 +1114,12 @@ func TestDirectWSSilentDismissalAndLocalThinking(t *testing.T) {
 	var m1 map[string]any
 	must(t, ws.ReadJSON(&m1))
 	if m1["type"] != "turn_done" || m1["silent"] != true || m1["continue_conversation"] != false || m1["response_text"] != "" {
-		t.Fatalf("expected silent turn_done for fast-path dismissal, got %+v", m1)
-	}
-	if got := len(h.model.Requests()); got != 0 {
-		t.Fatalf("expected 0 LLM calls for fast-path dismissal, got %d", got)
+		t.Fatalf("expected silent turn_done for [[SILENT]] reply, got %+v", m1)
 	}
 
-	// 2. Arbitrary dismissal answered by LLM with streamed [[SILENT]] also closes silently (and duplicate OutputItems don't break it).
-	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "我刚才是跟别人说话呢。"})
+	// 2. Subsequent wake succeeds immediately without playback_ack, and local_thinking_played suppresses duplicate thinking cue.
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "帮我打开吧。"})
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 2, "confidence": "confident"}))
-	g2 := readWSMsgOfType(t, ws, "wake_grant")
-	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
-	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g2["turn_id"], "local_thinking_played": true}))
-	var m2 map[string]any
-	must(t, ws.ReadJSON(&m2))
-	if m2["type"] != "turn_done" || m2["silent"] != true || m2["continue_conversation"] != false || m2["response_text"] != "" {
-		t.Fatalf("expected silent turn_done for [[SILENT]] reply, got %+v", m2)
-	}
-
-	// 3. Compound utterance ("算了，还是打开吧。") is NOT swallowed by dismissal fast-path, and local_thinking_played suppresses duplicate thinking cue.
-	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "算了，还是打开吧。"})
-	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 3, "confidence": "confident"}))
 	g3 := readWSMsgOfType(t, ws, "wake_grant")
 	must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
 	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g3["turn_id"], "local_thinking_played": true}))
