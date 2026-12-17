@@ -382,12 +382,18 @@ void ProximityWake::finish_capture_(bool wake_only) {
   this->phase_ = Phase::PROCESSING;
   this->playback_queued_at_ = 0;
   bool local_ack = false;
+  bool local_thinking = false;
   // Low-confidence candidate wakes that yield no speech close silently without wake_ack audio.
   const bool silent_ack = wake_only && this->claim_is_candidate_;
   if (wake_only && !silent_ack) {
     const size_t before = this->playback_.size();
     this->queue_local_cue_("wake_ack", this->active_generation_);
     local_ack = this->playback_.size() > before;
+  } else if (!wake_only) {
+    // Signal end-of-recording immediately with the local Flash thinking earcon.
+    const size_t before = this->playback_.size();
+    this->queue_local_cue_("thinking", this->active_generation_);
+    local_thinking = this->playback_.size() > before;
   }
   if (this->send_("audio_end", [&](JsonObject root) {
         root["turn_id"] = this->turn_id_;
@@ -397,6 +403,9 @@ void ProximityWake::finish_capture_(bool wake_only) {
         }
         if (local_ack) {
           root["local_ack_played"] = true;
+        }
+        if (local_thinking) {
+          root["local_thinking_played"] = true;
         }
         if (silent_ack) {
           root["silent_ack"] = true;
@@ -610,13 +619,15 @@ void ProximityWake::handle_message_(JsonObject root) {
       return;
     }
     if (this->is_active()) {
-      if (this->phase_ == Phase::PROCESSING && !this->played_audio_ && !this->turn_done_) {
+      const char *code = root["code"] | "hub_error";
+      if (this->phase_ == Phase::PROCESSING && !this->played_reply_ && !this->turn_done_ &&
+          strcmp(code, "empty_transcript") != 0) {
         const size_t before = this->playback_.size();
         this->queue_local_cue_("turn_error", this->active_generation_);
         if (this->playback_.size() > before) {
           this->turn_done_ = true;
           this->continue_conversation_ = false;
-          ESP_LOGW(TAG, "Hub turn error (%s); playing local turn_error cue", root["code"] | "hub_error");
+          ESP_LOGW(TAG, "Hub turn error (%s); playing local turn_error cue", code);
           return;
         }
       }
@@ -661,9 +672,11 @@ void ProximityWake::handle_message_(JsonObject root) {
     this->queue_local_cue_(root["cue"] | "", generation);
   } else if (type == "turn_done") {
     this->turn_done_ = true;
+    this->silent_done_ = root["silent"] | false;
     this->hub_conversation_id_ = root["hub_conversation_id"] | "";
     this->continue_conversation_ = (root["continue_conversation"] | false) && !this->hub_conversation_id_.empty();
-    if (!this->continue_conversation_ && this->playback_.empty() && !this->playback_open_ && !this->played_audio_) {
+    if (!this->continue_conversation_ && this->playback_.empty() && !this->playback_open_ &&
+        (this->silent_done_ || !this->played_audio_)) {
       this->clear_turn_();
       this->turn_idle_.trigger();
     }
@@ -770,7 +783,12 @@ void ProximityWake::pump_playback_() {
     // at the sink as well as on receipt. Never wait on the ESPHome main loop.
     const size_t written = this->speaker_->play(chunk.data + chunk.offset, chunk.end - chunk.offset, 0);
     chunk.offset += written;
-    this->played_audio_ |= written != 0;
+    if (written != 0) {
+      this->played_audio_ = true;
+      if (!chunk.is_placeholder) {
+        this->played_reply_ = true;
+      }
+    }
     if (chunk.offset != chunk.end) {
       return;
     }
@@ -790,6 +808,12 @@ void ProximityWake::pump_playback_() {
     }
     return;
   }
+  if (this->silent_done_ && !this->continue_conversation_) {
+    // Hub already closed and released the lease on silent dismissal; do not emit playback_ack.
+    this->clear_turn_();
+    this->turn_idle_.trigger();
+    return;
+  }
   this->on_playback_done(this->played_audio_ && this->draining_ ? "confirmed_completed" : "failed");
 }
 
@@ -798,8 +822,10 @@ void ProximityWake::stop_playback_() {
   this->playback_bytes_ = 0;
   this->playback_queued_at_ = 0;
   this->turn_done_ = false;
+  this->silent_done_ = false;
   this->continue_conversation_ = false;
   this->played_audio_ = false;
+  this->played_reply_ = false;
   this->draining_ = false;
   if (this->playback_open_) {
     this->playback_open_ = false;

@@ -193,8 +193,10 @@ class ProximityWake : public Component {
   bool playback_open_{false};
   bool draining_{false};
   bool turn_done_{false};
+  bool silent_done_{false};
   bool continue_conversation_{false};
   bool played_audio_{false};
+  bool played_reply_{false};
 #else
   void feed_audio(const uint8_t *, size_t) {}
   bool claim_wake(const std::string &, bool = false, bool = false) { return false; }
