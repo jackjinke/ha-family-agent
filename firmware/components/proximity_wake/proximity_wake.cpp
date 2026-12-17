@@ -20,7 +20,6 @@ static constexpr char TAG[] = "proximity_wake";
 static constexpr unsigned WINDOW_SAMPLES = 320;                   // 20 ms at 16 kHz.
 static constexpr size_t WINDOW_BYTES = WINDOW_SAMPLES * sizeof(int16_t);
 static constexpr unsigned WAKE_TAIL_GUARD_WINDOWS = 6;            // 120 ms ignore wake tail/click.
-static constexpr unsigned FOLLOW_UP_GUARD_WINDOWS = 2;            // 40 ms ignore ES7210 RX startup transient.
 static constexpr unsigned SPEECH_ONSET_WINDOWS = 2;               // 40 ms consecutive speech after wake.
 static constexpr unsigned FOLLOW_UP_ONSET_WINDOWS = 2;            // 40 ms consecutive speech on follow-up.
 static constexpr unsigned START_SILENCE_WINDOWS_FOLLOW_UP = 375;  // 7.50 s wait during follow-up.
@@ -110,7 +109,8 @@ void ProximityWake::listen_for_wake_probe(bool listening) {
 }
 
 bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool candidate) {
-  if (this->is_active()) {
+  const bool promoting = this->is_candidate_claim() && !candidate;
+  if (!promoting && this->is_active()) {
     this->on_cancel("fresh_wake");
   }
   if (!this->ws_connected()) {
@@ -126,51 +126,67 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
   this->gentle_vad_for_claim_ = gentle_vad;
   this->claim_is_candidate_ = candidate;
   this->claim_sent_probe_ = false;
-  {
-    std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
-    if (!this->claim_buf_) {
-      this->claim_buf_.reset(static_cast<uint8_t *>(
-          heap_caps_malloc(CLAIM_BUF_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  this->claim_phrase_ = phrase;
+  if (!promoting) {
+    {
+      std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
+      if (!this->claim_buf_) {
+        this->claim_buf_.reset(static_cast<uint8_t *>(
+            heap_caps_malloc(CLAIM_BUF_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+      }
+      this->claim_buf_write_ = this->claim_buf_valid_ = 0;
+      if (this->claim_buf_) {
+        this->claim_buf_active_.store(true, std::memory_order_release);
+      }
     }
-    this->claim_buf_write_ = this->claim_buf_valid_ = 0;
-    if (this->claim_buf_) {
-      this->claim_buf_active_.store(true, std::memory_order_release);
-    }
-  }
-  const float rms = this->published_rms_.load(std::memory_order_relaxed);
-  const float noise = this->published_noise_.load(std::memory_order_relaxed);
-  const auto fields = [&](JsonObject root) {
-    root["node_id"] = this->node_id_;
-    root["wake_word"] = phrase;
-    root["confidence"] = this->claim_is_candidate_ ? "candidate" : "confident";
-    root["speech_rms_db"] = rms;
-    root["rms_dbfs"] = rms;
-    root["noise_floor_db"] = noise;
-    root["snr_db"] = rms - noise;
-    root["client_ts_ms"] = this->claim_sent_at_;
-    root["claim_id"] = this->claim_id_;
-  };
 #ifdef USE_PROXIMITY_WAKE_PROBE
-  this->wake_probe_.freeze(!phrase.empty());
-  if (!phrase.empty() && !this->microphone_->get_mute_state()) {
-    auto snippet = this->wake_probe_.take(true);
-    if (snippet.pcm) {
-      auto header = json::build_json([&](JsonObject root) {
-        root["type"] = "wake_claim";
-        fields(root);
-      });
-      this->socket_.send_probe(std::move(header), std::move(snippet), 0);
-      this->claim_sent_probe_ = true;
-      return true;
-    }
+    const bool acoustic_wake = !phrase.empty() && !this->microphone_->get_mute_state();
+    this->wake_probe_.freeze(acoustic_wake);
+#endif
+  }
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  if (candidate && this->send_claim_probe_()) {
+    return true;
   }
 #endif
-  if (!this->send_("wake_claim", fields)) {
+  if (!this->send_("wake_claim", [this](JsonObject root) { this->set_claim_fields_(root); })) {
     this->clear_turn_();
     return false;
   }
   return true;
 }
+
+void ProximityWake::set_claim_fields_(JsonObject root) const {
+  const float rms = this->published_rms_.load(std::memory_order_relaxed);
+  const float noise = this->published_noise_.load(std::memory_order_relaxed);
+  root["node_id"] = this->node_id_;
+  root["claim_id"] = this->claim_id_;
+  root["confidence"] = this->claim_is_candidate_ ? "candidate" : "confident";
+  if (!this->claim_phrase_.empty()) {
+    root["wake_word"] = this->claim_phrase_;
+  }
+  root["speech_rms_db"] = rms;
+  root["rms_dbfs"] = rms;
+  root["noise_floor_db"] = noise;
+  root["snr_db"] = rms - noise;
+  root["client_ts_ms"] = this->claim_sent_at_;
+}
+
+#ifdef USE_PROXIMITY_WAKE_PROBE
+bool ProximityWake::send_claim_probe_() {
+  auto snippet = this->wake_probe_.take(true);
+  if (!snippet.pcm) {
+    return false;
+  }
+  auto header = json::build_json([this](JsonObject root) {
+    root["type"] = "wake_claim";
+    this->set_claim_fields_(root);
+  });
+  this->socket_.send_probe(std::move(header), std::move(snippet), 0);
+  this->claim_sent_probe_ = true;
+  return true;
+}
+#endif
 
 bool ProximityWake::start_follow_up() {
   if (!this->follow_up_armed()) {
@@ -217,12 +233,17 @@ void ProximityWake::clear_turn_() {
   this->claim_id_ = 0;
   this->gentle_vad_for_claim_ = false;
   this->claim_is_candidate_ = this->claim_sent_probe_ = false;
+  this->claim_phrase_.clear();
   this->claim_buf_active_.store(false, std::memory_order_release);
+  this->stop_capture_();
   {
     std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
     this->claim_buf_write_ = this->claim_buf_valid_ = 0;
+    this->capture_discard_bytes_ = 0;
   }
-  this->listen_for_wake_probe(false);
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  this->wake_probe_.take(false);
+#endif
   this->active_generation_ = 0;
   this->lease_id_.clear();
   this->turn_id_.clear();
@@ -233,7 +254,6 @@ void ProximityWake::clear_turn_() {
   for (auto &hb : this->pending_heartbeats_) {
     hb = {};
   }
-  this->stop_capture_();
   this->socket_.set_capture(0);
   this->stop_playback_();
 }
@@ -312,6 +332,8 @@ void ProximityWake::arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, boo
   }
 #endif
   std::lock_guard<std::mutex> lock(this->claim_buf_mu_);
+  // Keep the ES7210/I2S startup pop out of both the stream and VAD.
+  this->capture_discard_bytes_ = is_follow_up ? FOLLOW_UP_DISCARD_BYTES : 0;
   if (!is_follow_up) {
     this->claim_buf_active_.store(false, std::memory_order_release);
     const size_t size = std::exchange(this->claim_buf_valid_, 0);
@@ -411,6 +433,13 @@ void ProximityWake::feed_audio(const uint8_t *data, size_t size) {
     if (vad == Vad::END || vad == Vad::WAKE_ONLY || vad == Vad::NO_SPEECH || vad == Vad::OVERFLOW) {
       return;
     }
+    const size_t drop = std::min(size, this->capture_discard_bytes_);
+    this->capture_discard_bytes_ -= drop;
+    data += drop;
+    size -= drop;
+    if (size == 0) {
+      return;
+    }
     if (!this->socket_.push_audio(capture, data, size)) {
       this->vad_.store(Vad::OVERFLOW);
       return;
@@ -457,13 +486,13 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     }
     const bool is_follow_up = this->capture_is_follow_up_.load(std::memory_order_relaxed);
     const unsigned end_windows = this->end_silence_windows_.load(std::memory_order_relaxed);
-    const unsigned guard_windows = is_follow_up ? FOLLOW_UP_GUARD_WINDOWS : WAKE_TAIL_GUARD_WINDOWS;
+    const unsigned guard_windows = is_follow_up ? 0 : WAKE_TAIL_GUARD_WINDOWS;
     const unsigned onset_needed = is_follow_up ? FOLLOW_UP_ONSET_WINDOWS : SPEECH_ONSET_WINDOWS;
     const auto policy = command_vad(this->capture_gentle_vad_.load(std::memory_order_relaxed));
     const float onset_threshold = std::max(this->noise_floor_ + policy.onset_margin, policy.onset_minimum);
     const float keep_alive_threshold = std::max(this->noise_floor_ + policy.keep_margin, policy.keep_minimum);
     if (!this->heard_speech_) {
-      // Ignore initial wake-word tail / mic switch transient before latching speech onset.
+      // Ignore the wake-word tail before latching speech onset.
       if (this->capture_windows_ > guard_windows && dbfs >= onset_threshold) {
         if (++this->onset_windows_ >= onset_needed) {
           this->heard_speech_ = true;
@@ -517,6 +546,24 @@ void ProximityWake::handle_message_(JsonObject root) {
     return;
   }
   this->expire_lease_(millis());
+  if (type == "wake_need_probe") {
+    if (this->phase_ != Phase::CLAIMING || (root["claim_id"] | 0U) != this->claim_id_) {
+      return;
+    }
+    this->claim_sent_at_ = millis();
+#ifdef USE_PROXIMITY_WAKE_PROBE
+    if (this->send_claim_probe_()) {
+      return;
+    }
+#endif
+    if (!this->send_("wake_claim", [this](JsonObject root) {
+          this->set_claim_fields_(root);
+          root["probe_unavailable"] = true;
+        })) {
+      this->fail_turn_("wake_probe_reply_failed");
+    }
+    return;
+  }
   if (type == "wake_grant" || type == "wake_yield") {
     if (this->phase_ != Phase::CLAIMING || (root["claim_id"] | 0U) != this->claim_id_) {
       return;

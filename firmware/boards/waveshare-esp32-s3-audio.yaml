@@ -148,10 +148,18 @@ proximity_wake:
   on_ready:
     - script.execute: resume_wake_detection
   on_wake_grant:
+    - script.stop: candidate_holdoff
     - script.stop: resume_wake_detection
     - script.execute: stop_wake_detection
-    - lambda: id(assist_phase) = 2;
+    - lambda: |-
+        if (id(proximity).was_candidate_wake() && id(pending_candidate_cutoff) >= 0) {
+          id(wake_uploader).on_wake_detected(${wake_phrase_label | tojson}, id(microphone_adc).mic_gain(),
+                                            id(pending_candidate_cutoff));
+        }
+        id(pending_candidate_cutoff) = -1;
+        id(assist_phase) = 2;
   on_wake_yield:
+    - lambda: id(pending_candidate_cutoff) = -1;
     - script.execute: resume_wake_detection
   on_capture_end:
     - lambda: id(assist_phase) = 3;
@@ -424,6 +432,9 @@ globals:
   - id: assist_phase
     type: int
     initial_value: '0'
+  - id: pending_candidate_cutoff
+    type: int
+    initial_value: '-1'
 
 script:
   - id: enable_speaker_output
@@ -466,23 +477,40 @@ script:
     then:
       - lambda: |-
           if (id(cancelled) || id(maintenance) || id(microphone_muted).state || id(assist).is_running() ||
-              id(proximity).is_active() || !id(board_speaker).is_stopped() || id(announcement_active)) {
+              (id(proximity).is_active() && (candidate || !id(proximity).is_candidate_claim())) ||
+              !id(board_speaker).is_stopped() || id(announcement_active)) {
             return;
           }
           const std::string phrase = ${wake_phrase_label | tojson};
           if (candidate) {
             id(wake_uploader).on_near_miss_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
             if (${'true' if wake_candidate_verify else 'false'} && id(proximity).is_configured() &&
-                id(proximity).has_recent_voice(gentle_vad)) {
-              id(route_wake).execute(phrase, gentle_vad, true);
+                !id(candidate_holdoff).is_running() && id(proximity).has_recent_voice(gentle_vad)) {
+              id(pending_candidate_cutoff) = cutoff;
+              id(candidate_holdoff).execute(phrase, gentle_vad);
             }
           } else {
+            id(candidate_holdoff).stop();
             if (id(proximity).is_configured() && !id(proximity).has_recent_voice(gentle_vad)) {
               ESP_LOGD("assist", "Ignoring quiet-room false wake trigger");
               return;
             }
             id(wake_uploader).on_wake_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
             id(route_wake).execute(phrase, gentle_vad, false);
+          }
+
+  - id: candidate_holdoff
+    mode: single
+    parameters:
+      phrase: string
+      gentle_vad: bool
+    then:
+      - delay: 240ms
+      - lambda: |-
+          if (!id(proximity).is_active() && id(proximity).is_configured() && !id(maintenance) &&
+              !id(microphone_muted).state && !id(assist).is_running() && !id(announcement_active) &&
+              !id(cancelled)) {
+            id(route_wake).execute(phrase, gentle_vad, true);
           }
 
   - id: route_wake
@@ -495,7 +523,8 @@ script:
           condition:
             lambda: |-
               return id(boot_ready) && id(satellite_wifi).is_connected() && !id(microphone_muted).state
-                  && !id(maintenance) && !id(assist).is_running() && !id(proximity).is_active()
+                  && !id(maintenance) && !id(assist).is_running()
+                  && (!id(proximity).is_active() || (!candidate && id(proximity).is_candidate_claim()))
                   && !id(announcement_active) && id(board_speaker).is_stopped();
           then:
             - script.stop: resume_wake_detection
@@ -503,9 +532,7 @@ script:
                 id(cancelled) = false;
                 if (id(proximity).is_configured()) {
                   if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
-                    if (!candidate) {
-                      id(assist_phase) = 1;
-                    }
+                    id(assist_phase) = candidate ? 5 : 1;
                   } else {
                     ESP_LOGW("assist", "Direct wake arbitration unavailable");
                     if (!candidate) {
@@ -592,6 +619,7 @@ script:
 
   - id: cancel_active_turn
     then:
+      - script.stop: candidate_holdoff
       - lambda: id(proximity).on_cancel();
       - script.execute: cancel_assist
 
@@ -610,6 +638,7 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     on_turn_on:
+      - script.stop: candidate_holdoff
       - if:
           condition:
             lambda: return id(boot_ready);
@@ -746,13 +775,19 @@ light:
                        || (id(proximity).is_configured() ? !id(proximity).ws_connected() : !id(ha_ready))) {
               it[dot] = Color(160, 60, 0);
             } else if (id(assist_phase) == 1) {
-              it.all() = Color(0, 170, 200);
+              it.all() = Color(0, 210, 255);
+            } else if (id(assist_phase) == 5) {
+              const uint8_t p = 60 + 18 * ((tick % 10 < 5) ? tick % 10 : 9 - tick % 10);
+              it.all() = Color(p / 2, p, p + 35 > 255 ? 255 : p + 35);
             } else if (id(assist_phase) == 2) {
-              it.all() = Color(0, 20, 100);
-              it[dot] = Color(60, 160, 255);
+              const size_t fast = tick % 7;
+              it.all() = Color(0, 120, 255);
+              it[fast] = Color(220, 250, 255);
+              it[(fast + 6) % 7] = Color(90, 210, 255);
             } else if (id(assist_phase) == 3) {
-              it[dot] = Color(150, 0, 190);
-              it[(dot + 1) % 7] = Color(45, 0, 60);
+              it.all() = Color(20, 0, 35);
+              it[dot] = Color(180, 40, 255);
+              it[(dot + 1) % 7] = Color(75, 10, 120);
             } else if (id(assist_phase) == 4) {
               const uint8_t pulse = 50 + 12 * ((tick % 20 < 10) ? tick % 20 : 19 - tick % 20);
               it.all() = Color(0, pulse, pulse / 4);

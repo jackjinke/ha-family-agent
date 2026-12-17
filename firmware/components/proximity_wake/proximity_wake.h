@@ -65,6 +65,8 @@ class ProximityWake : public Component {
   bool ws_connected() const;
   bool is_configured() const { return true; }
   bool is_active() const { return this->phase_ != Phase::IDLE; }
+  bool is_candidate_claim() const { return this->phase_ == Phase::CLAIMING && this->claim_is_candidate_; }
+  bool was_candidate_wake() const { return this->claim_is_candidate_; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
   bool permits_rearm() const { return !this->is_active() || this->follow_up_armed(); }
   bool has_recent_voice(bool gentle_vad = false) const {
@@ -106,6 +108,10 @@ class ProximityWake : public Component {
   bool expire_lease_(uint32_t now);
   void fail_turn_(const char *reason);
   bool send_(const char *type, const json::json_build_t &fields, uint32_t flush_capture = 0);
+  void set_claim_fields_(JsonObject root) const;
+#ifdef USE_PROXIMITY_WAKE_PROBE
+  bool send_claim_probe_();
+#endif
 
   ProximitySocket socket_;
   std::string url_;
@@ -133,13 +139,16 @@ class ProximityWake : public Component {
   bool gentle_vad_for_claim_{false};
   bool claim_is_candidate_{false};
   bool claim_sent_probe_{false};
+  std::string claim_phrase_;
   static constexpr size_t CLAIM_BUF_CAPACITY = 32000;  // 1 s of 16 kHz mono PCM16.
+  static constexpr size_t FOLLOW_UP_DISCARD_BYTES = 2560;  // 80 ms of 16 kHz mono PCM16.
   // Serializes the audio producer and VAD state across the prebuffer-to-live handoff.
   std::mutex claim_buf_mu_;
   std::atomic<bool> claim_buf_active_{false};
   AudioBytes claim_buf_;
   size_t claim_buf_write_{0};
   size_t claim_buf_valid_{0};
+  size_t capture_discard_bytes_{0};
 #ifdef USE_PROXIMITY_WAKE_PROBE
   WakeProbe wake_probe_;
 #endif
@@ -196,6 +205,8 @@ class ProximityWake : public Component {
   bool ws_connected() const { return false; }
   bool is_configured() const { return false; }
   bool is_active() const { return false; }
+  bool is_candidate_claim() const { return false; }
+  bool was_candidate_wake() const { return false; }
   bool follow_up_armed() const { return false; }
   bool permits_rearm() const { return true; }
   bool has_recent_voice(bool = false) const { return true; }

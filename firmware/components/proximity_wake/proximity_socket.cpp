@@ -19,7 +19,7 @@ namespace esphome::proximity_wake {
 static constexpr char TAG[] = "proximity_socket";
 static constexpr size_t MAX_MESSAGE_BYTES = 768 * 1024;
 static constexpr uint32_t NETWORK_TIMEOUT_MS = 4000;
-static constexpr uint32_t SEND_TIMEOUT_MS = 750;
+static constexpr uint32_t SEND_TIMEOUT_MS = 2000;
 
 bool ProximitySocket::start(const char *url, const char *ca, const std::string &token,
                             const char *client_cert, const char *client_key) {
@@ -34,7 +34,7 @@ bool ProximitySocket::start(const char *url, const char *ca, const std::string &
   config.enable_close_reconnect = true;
   config.network_timeout_ms = NETWORK_TIMEOUT_MS;
   config.reconnect_timeout_ms = 2000;
-  config.buffer_size = 8192;
+  config.buffer_size = 16384;
   config.task_name = "proximity_ws";
   config.task_stack = 6144;
 
