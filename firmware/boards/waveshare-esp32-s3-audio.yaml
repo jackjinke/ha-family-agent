@@ -505,7 +505,7 @@ script:
       phrase: string
       gentle_vad: bool
     then:
-      - delay: 240ms
+      - delay: 180ms
       - lambda: |-
           if (!id(proximity).is_active() && id(proximity).is_configured() && !id(maintenance) &&
               !id(microphone_muted).state && !id(assist).is_running() && !id(announcement_active) &&
@@ -792,5 +792,5 @@ light:
               const uint8_t pulse = 50 + 12 * ((tick % 20 < 10) ? tick % 20 : 19 - tick % 20);
               it.all() = Color(0, pulse, pulse / 4);
             } else {
-              it.all() = Color(0, 9, 12);
+              it.all() = Color::BLACK;
             }

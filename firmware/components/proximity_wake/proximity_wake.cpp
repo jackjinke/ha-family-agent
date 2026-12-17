@@ -382,7 +382,9 @@ void ProximityWake::finish_capture_(bool wake_only) {
   this->phase_ = Phase::PROCESSING;
   this->playback_queued_at_ = 0;
   bool local_ack = false;
-  if (wake_only) {
+  // Low-confidence candidate wakes that yield no speech close silently without wake_ack audio.
+  const bool silent_ack = wake_only && this->claim_is_candidate_;
+  if (wake_only && !silent_ack) {
     const size_t before = this->playback_.size();
     this->queue_local_cue_("wake_ack", this->active_generation_);
     local_ack = this->playback_.size() > before;
@@ -395,6 +397,9 @@ void ProximityWake::finish_capture_(bool wake_only) {
         }
         if (local_ack) {
           root["local_ack_played"] = true;
+        }
+        if (silent_ack) {
+          root["silent_ack"] = true;
         }
       }, wake_only ? 0 : capture)) {
     this->capture_end_.trigger();
@@ -658,6 +663,10 @@ void ProximityWake::handle_message_(JsonObject root) {
     this->turn_done_ = true;
     this->hub_conversation_id_ = root["hub_conversation_id"] | "";
     this->continue_conversation_ = (root["continue_conversation"] | false) && !this->hub_conversation_id_.empty();
+    if (!this->continue_conversation_ && this->playback_.empty() && !this->playback_open_ && !this->played_audio_) {
+      this->clear_turn_();
+      this->turn_idle_.trigger();
+    }
   }
 }
 
