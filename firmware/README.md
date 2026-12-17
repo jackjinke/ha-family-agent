@@ -55,10 +55,17 @@ adjust speaker volume.
      (extending up to `960 ms` near the voice threshold) and gentle VAD waits
      `1000 ms` (extending up to `1300 ms`; `min_end_silence` remains
      `1600 ms`) before declaring `WAKE_ONLY`.
-   - On `WAKE_ONLY`, the node queues its local Flash `wake_ack` cue
+   - On `WAKE_ONLY`, a `confident` wake queues its local Flash `wake_ack` cue
      immediately and sends `local_ack_played: true` in `audio_end`, so the hub
      omits a duplicate `local_cue("wake_ack")` and returns `turn_done`
-     (`continue_conversation: true`).
+     (`continue_conversation: true`). A `candidate` `WAKE_ONLY` sends
+     `silent_ack: true` and closes silently without `wake_ack` audio.
+   - When a spoken command ends (`Vad::END`), the node immediately queues its
+     local Flash `thinking` earcon as an end-of-recording indicator and sends
+     `local_thinking_played: true` in `audio_end` so the hub skips emitting a
+     duplicate `thinking` cue. If the hub responds with `turn_done` carrying
+     `silent: true` (e.g., dismissal / false wake), the node finishes draining
+     any active earcon and returns to idle without sending `playback_ack`.
 6. Wake recording is opt-in: set both `wake_upload_url` and
    `wake_upload_token` to enable uploads. Use an HTTPS collector and set
    `wake_upload_ca_cert_path` if it uses your LAN CA. For passive near misses,
