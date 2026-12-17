@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -57,12 +58,22 @@ func NewPatternWakeVerifier(transcriber WakeTranscriber, bus homebus.Bus, cfg co
 	}, nil
 }
 
-func (v *PatternWakeVerifier) VerifyWake(ctx context.Context, node domain.NodeProfile, confidence string, probePCM []byte) (bool, string) {
-	isCandidate := confidence == "candidate"
-	needVerify := isCandidate || (v.requireWhenMedia && v.isMediaActive(ctx, node))
-	if !needVerify {
+func (v *PatternWakeVerifier) NeedsProbe(ctx context.Context, node domain.NodeProfile, confidence string) bool {
+	return confidence == "candidate" || (v.requireWhenMedia && v.isMediaActive(ctx, node))
+}
+
+func (v *PatternWakeVerifier) VerifyWake(ctx context.Context, node domain.NodeProfile, confidence string, probePCM []byte) (accepted bool, reason string) {
+	if !v.NeedsProbe(ctx, node, confidence) {
 		return true, ""
 	}
+	start := time.Now()
+	var text string
+	defer func() {
+		slog.InfoContext(ctx, "direct_ws wake verification", "node_id", node.NodeID,
+			"confidence", confidence, "accepted", accepted, "reason", reason,
+			"probe_bytes", len(probePCM), "elapsed_ms", time.Since(start).Milliseconds(), "transcript_len", len(text))
+	}()
+	isCandidate := confidence == "candidate"
 	if len(probePCM) == 0 {
 		if isCandidate {
 			return false, "missing_probe"

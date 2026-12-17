@@ -198,3 +198,99 @@ func TestDirectWSPairedVoiceAndSpeakerChange(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectWSPairedWakeUnverifiedCommandDegrades(t *testing.T) {
+	const light, conflict, reminder, timeAnswer = "Turn on the bedroom light.", "Send it to me.", "Remind me.", "At three."
+	results := writeArtifact(t, "unverified command may use home controls but cannot inherit an enrolled speaker's authority", map[string]any{
+		"wake_speaker": adult, "other_enrolled_speaker": otherAdult,
+		"commands": []string{light, conflict, reminder, timeAnswer},
+	})
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			for i := range cfg.Nodes.Nodes {
+				if cfg.Nodes.Nodes[i].NodeID == study {
+					cfg.Nodes.Nodes[i].VerifyWakeSpeaker = true
+				}
+			}
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].ElectionWindowMS = 50
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+			cfg.Hub.Memory.SameNodeWindowSeconds = 120
+			cfg.Hub.Household.Language = "en"
+		},
+		rounds: []llm.ScriptedRound{textRound("The bedroom light is on."), textRound("What time?"), textRound("What should I set for three?")},
+	})
+	h.identity.SetVoiceprintEmbedder(identity.NewSpectralEmbedder(), .95, .08)
+	a := synthHarmonicPCM16(16000, 650, []float64{160, 480, 1100})
+	b := synthHarmonicPCM16(16000, 650, []float64{2100, 4300, 6100})
+	unknown := synthHarmonicPCM16(16000, 650, []float64{360, 1080, 2700})
+	must(t, h.identity.EnrollSample(h.ctx, adult, a))
+	must(t, h.identity.EnrollSample(h.ctx, otherAdult, b))
+	fact := "preference_" + adult
+	h.seedFact(t, study, adult, memory.MemoryWrite{Scope: domain.ScopeMember, OwnerID: adult, Content: fact, Tags: "preference", Sensitivity: domain.SensitivityNormal})
+	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
+		Language: "en", NodeTokens: map[string]string{study: "test"},
+	}).Handler())
+	defer srv.Close()
+	ws, _, err := dialDirectWS(t, srv.URL, study, "test")
+	must(t, err)
+	defer ws.Close()
+
+	type msg = map[string]any
+	wakeProbe := base64.StdEncoding.EncodeToString(a)
+	wake := func() msg {
+		t.Helper()
+		must(t, ws.WriteJSON(msg{"type": "wake_claim", "snr_db": 26.0, "pcm16_b64": wakeProbe}))
+		return readWSMsgOfType(t, ws, "wake_grant")
+	}
+	say := func(turn msg, pcm []byte, text, member string) msg {
+		t.Helper()
+		h.voice.SetBehavior(speech.FakeBehavior{Transcript: text})
+		must(t, ws.WriteMessage(websocket.BinaryMessage, pcm))
+		must(t, ws.WriteJSON(msg{"type": "audio_end", "turn_id": turn["turn_id"]}))
+		_, done := readAudioFramesUntilTurnDone(t, ws)
+		must(t, ws.WriteJSON(msg{"type": "playback_ack", "turn_id": turn["turn_id"], "lease_id": turn["lease_id"], "generation": turn["generation"], "status": "confirmed_completed"}))
+		gotMember := sqlValue[string](t, h, `SELECT COALESCE(member_id,'') FROM turn_audit WHERE turn_id=?`, done["turn_id"])
+		results[text] = msg{"member_id": gotMember, "response_text": done["response_text"], "hub_conversation_id": done["hub_conversation_id"]}
+		if gotMember != member {
+			t.Fatalf("%q audited as %q, want %q", text, gotMember, member)
+		}
+		return done
+	}
+	assertModel := func(wantCount int, wantMemory bool) {
+		t.Helper()
+		requests := h.model.Requests()
+		if len(requests) != wantCount {
+			t.Fatalf("model received %d requests, want %d", len(requests), wantCount)
+		}
+		if strings.Contains(requests[wantCount-1].Instructions, fact) != wantMemory {
+			t.Fatalf("model request %d contained member memory: want %t", wantCount, wantMemory)
+		}
+	}
+
+	if done := say(wake(), unknown, light, ""); done["response_text"] != "The bedroom light is on." {
+		t.Fatalf("unverified home control did not reach the model: %v", done)
+	}
+	assertModel(1, false)
+	if done := say(wake(), b, conflict, ""); !strings.Contains(done["response_text"].(string), "wake me again") || done["continue_conversation"] != false {
+		t.Fatalf("different enrolled speaker was not refused: %v", done)
+	}
+	assertModel(1, false)
+
+	first := say(wake(), a, reminder, adult)
+	convID, _ := first["hub_conversation_id"].(string)
+	if first["continue_conversation"] != true || convID == "" {
+		t.Fatalf("verified reminder did not arm a follow-up: %v", first)
+	}
+	assertModel(2, true)
+	must(t, ws.WriteJSON(msg{"type": "follow_up_start", "hub_conversation_id": convID}))
+	follow := readWSMsgOfType(t, ws, "follow_up_ack")
+	last := say(follow, unknown, timeAnswer, "")
+	nextID, _ := last["hub_conversation_id"].(string)
+	if nextID == "" || nextID == convID {
+		t.Fatalf("unverified follow-up did not start a separate conversation: %v", last)
+	}
+	assertModel(3, false)
+}

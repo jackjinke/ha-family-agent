@@ -134,10 +134,13 @@ func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.Sp
 		current = r.unverifiedContext(in, domain.IdentityUnenrolled, "fallback")
 	}
 	if prior := in.Prior; prior != nil {
-		// Never borrow the wake speaker's role. Missing evidence cannot be
-		// repaired by a self-claim, or by a different speaker in a follow-up.
 		if prior.Kind == domain.IdentityIdentified {
-			if current.Kind != domain.IdentityIdentified || prior.MemberID != current.MemberID {
+			// Only a different identified member is a conflict. Weak or missing
+			// command evidence cannot borrow the prior speaker's authority.
+			if current.Kind != domain.IdentityIdentified {
+				return r.unverifiedContext(in, domain.IdentityAmbiguous, "unverified_command")
+			}
+			if prior.MemberID != current.MemberID {
 				return r.unverifiedContext(in, domain.IdentityAmbiguous, VoiceConflict)
 			}
 		} else if current.Kind == domain.IdentityIdentified {

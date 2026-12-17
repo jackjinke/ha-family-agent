@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -78,6 +79,7 @@ func (c *nodeConn) startWakeProbeCheck(ctx context.Context, turnID string, gen u
 	go func() {
 		defer cancel()
 		s := c.server.deps.Identity.Resolve(probeCtx, identity.IdentityInput{Node: c.profile, AudioPCM16: pcm, TurnID: turnID})
+		c.logSpeaker(probeCtx, turnID, "wake_probe", s, false)
 		result <- identity.VoicePrincipal{Kind: s.Kind, MemberID: s.MemberID}
 	}()
 }
@@ -97,9 +99,16 @@ func (c *nodeConn) identify(ctx context.Context, turnID string, pcm []byte, chec
 			}
 			check.prior = &prior
 		}
-		result <- c.server.deps.Identity.Resolve(ctx, identity.IdentityInput{
+		s := c.server.deps.Identity.Resolve(ctx, identity.IdentityInput{
 			Node: c.profile, TurnID: turnID, AudioPCM16: pcm, Prior: check.prior,
 		})
+		c.logSpeaker(ctx, turnID, "command", s, check.prior != nil)
+		result <- s
 	}()
 	return result
+}
+
+func (c *nodeConn) logSpeaker(ctx context.Context, turnID, stage string, s domain.SpeakerContext, hasPrior bool) {
+	slog.InfoContext(ctx, "direct_ws speaker resolved", "node_id", c.profile.NodeID, "turn_id", turnID,
+		"stage", stage, "kind", s.Kind, "source", s.Source, "member_id", s.MemberID, "has_prior", hasPrior)
 }

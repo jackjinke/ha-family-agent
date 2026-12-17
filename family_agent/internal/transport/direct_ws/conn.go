@@ -26,6 +26,7 @@ type inboundMessage struct {
 	WakeWord          string   `json:"wake_word"`
 	Confidence        string   `json:"confidence"`
 	PCM16             string   `json:"pcm16_b64"`
+	ProbeUnavailable  bool     `json:"probe_unavailable"`
 	SpeechRMSdB       *float64 `json:"speech_rms_db"`
 	RMSdBFS           *float64 `json:"rms_dbfs"`
 	NoiseFloordB      *float64 `json:"noise_floor_db"`
@@ -337,9 +338,32 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 			}
 			_ = c.writeJSON(resp)
 		}
+		var verifyReason string
 		if verifier := c.server.deps.WakeVerifier; verifier != nil {
-			if ok, reason := verifier.VerifyWake(claimCtx, c.profile, msg.Confidence, probePCM); !ok {
-				yield(reason)
+			if msg.Confidence != "candidate" && len(probePCM) == 0 && !msg.ProbeUnavailable {
+				if planner, ok := verifier.(interface {
+					NeedsProbe(context.Context, domain.NodeProfile, string) bool
+				}); ok && planner.NeedsProbe(claimCtx, c.profile, msg.Confidence) {
+					if claimCtx.Err() != nil {
+						return
+					}
+					resp := map[string]any{"type": "wake_need_probe"}
+					if msg.ClaimID != 0 {
+						resp["claim_id"] = msg.ClaimID
+					}
+					if c.writeJSON(resp) == nil {
+						slog.InfoContext(claimCtx, "direct_ws wake probe requested",
+							"node_id", c.profile.NodeID, "claim_id", msg.ClaimID)
+					}
+					return
+				}
+			}
+			var ok bool
+			ok, verifyReason = verifier.VerifyWake(claimCtx, c.profile, msg.Confidence, probePCM)
+			if !ok {
+				slog.InfoContext(claimCtx, "direct_ws wake claim rejected", "node_id", c.profile.NodeID,
+					"confidence", msg.Confidence, "claim_id", msg.ClaimID, "reason", verifyReason, "probe_bytes", len(probePCM))
+				yield(verifyReason)
 				return
 			}
 		}
@@ -436,17 +460,21 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 			"turn_id":        turnID,
 			"vad_silence_ms": cmp.Or(c.profile.DefaultVADSilenceMS, 1100),
 		}
-		if c.profile.VerifyWakeSpeaker {
-			if len(probePCM) > 0 {
-				c.startWakeProbeCheck(parentCtx, turnID, res.Generation, probePCM)
-			} else {
-				resp["wake_probe"] = true
-			}
+		hadProbe := len(probePCM) > 0
+		askProbe := c.profile.VerifyWakeSpeaker && !hadProbe
+		if askProbe {
+			resp["wake_probe"] = true
+		} else if c.profile.VerifyWakeSpeaker {
+			c.startWakeProbeCheck(parentCtx, turnID, res.Generation, probePCM)
 		}
 		if msg.ClaimID != 0 {
 			resp["claim_id"] = msg.ClaimID
 		}
-		_ = c.writeJSON(resp)
+		if c.writeJSON(resp) == nil {
+			slog.InfoContext(claimCtx, "direct_ws wake granted", "node_id", c.profile.NodeID,
+				"confidence", msg.Confidence, "claim_id", msg.ClaimID, "turn_id", turnID,
+				"had_probe", hadProbe, "verify_reason", verifyReason, "ask_probe", askProbe)
+		}
 	}()
 }
 

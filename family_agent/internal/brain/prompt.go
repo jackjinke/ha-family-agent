@@ -294,6 +294,7 @@ func appendRoleAndFollowUp(b *strings.Builder, role domain.Role, canFollowUp, ca
 		b.WriteString("\nBe concise and practical.\n")
 	default:
 		b.WriteString("\nBe welcoming and concise. Do not assume the speaker's identity or authority.\n")
+		b.WriteString("Still fulfill normal non-personal home controls allowed by your tools (such as lights or curtains); only decline or ask to verify when a request specifically requires personal memory, personal reminders, or private data.\n")
 	}
 	if canFollowUp {
 		b.WriteString("Only end with a brief follow-up question when required information is genuinely missing; never append generic polite follow-up questions after completing a clear command or answer.\n")
