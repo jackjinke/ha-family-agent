@@ -150,6 +150,8 @@ type TurnEngine struct {
 	clock            func() time.Time
 	placeholderGrace time.Duration
 	thinkingGrace    time.Duration
+	pulseInitial     time.Duration
+	pulseInterval    time.Duration
 	followUpTTL      time.Duration
 	directSlots      map[string]followUpSlot
 	activeDirect     map[string]string
@@ -175,6 +177,8 @@ func NewTurnEngine(db *store.DB, mem memory.Store, reg tools.Registry, llmClient
 		clock:            time.Now,
 		placeholderGrace: time.Duration(cmp.Or(cfg.Speech.Placeholder.GraceMS, defaultGraceMS)) * time.Millisecond,
 		thinkingGrace:    time.Duration(cfg.Speech.Placeholder.ThinkingGraceMS) * time.Millisecond,
+		pulseInitial:     4 * time.Second,
+		pulseInterval:    6 * time.Second,
 		followUpTTL:      defaultFollowUpTTL,
 		directSlots:      make(map[string]followUpSlot),
 		activeDirect:     make(map[string]string),
@@ -201,6 +205,13 @@ func (e *TurnEngine) SetThinkingGrace(grace time.Duration) {
 	e.mu.Unlock()
 }
 
+func (e *TurnEngine) SetThinkingPulse(initial, interval time.Duration) {
+	e.mu.Lock()
+	e.pulseInitial = initial
+	e.pulseInterval = interval
+	e.mu.Unlock()
+}
+
 func (e *TurnEngine) SetClock(clock func() time.Time) {
 	e.mu.Lock()
 	e.clock = clock
@@ -223,7 +234,7 @@ func (e *TurnEngine) SetFollowUpTTL(ttl time.Duration) {
 // drain the returned stream or cancel ctx if it no longer needs events.
 func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent {
 	e.mu.Lock()
-	clock, grace, thinkingGrace, ttl := e.clock, e.placeholderGrace, e.thinkingGrace, e.followUpTTL
+	clock, grace, thinkingGrace, pulseInitial, pulseInterval, ttl := e.clock, e.placeholderGrace, e.thinkingGrace, e.pulseInitial, e.pulseInterval, e.followUpTTL
 	e.mu.Unlock()
 	if in.TurnID == "" {
 		in.TurnID = domain.NewID("turn")
@@ -250,7 +261,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 	run := turnRun{
 		continueReminder: continueReminder,
 		engine:           e, in: in, events: make(chan TurnEvent, 16), now: clock,
-		placeholderGrace: grace, thinkingGrace: thinkingGrace, followUpTTL: ttl,
+		placeholderGrace: grace, thinkingGrace: thinkingGrace, pulseInitial: pulseInitial, pulseInterval: pulseInterval, followUpTTL: ttl,
 		audit: TurnAudit{
 			TurnID: in.TurnID, HubConversationID: in.HubConversationID, HAConversationID: in.HAConversationID,
 			NodeID: in.Node.NodeID, RoomID: in.Node.RoomID, SpeakerKind: in.Speaker.Kind, MemberID: memberID,
@@ -392,6 +403,10 @@ type turnRun struct {
 	placeholderGrace       time.Duration
 	thinkingGrace          time.Duration
 	thinkingCh             <-chan time.Time
+	pulseInitial           time.Duration
+	pulseInterval          time.Duration
+	pulseTimer             *time.Timer
+	pulseCh                <-chan time.Time
 	audit                  TurnAudit
 	assistant              strings.Builder
 	touchedPrivate         bool
@@ -639,6 +654,15 @@ func (r *turnRun) generate(ctx context.Context) error {
 		defer timer.Stop()
 		r.thinkingCh = timer.C
 	}
+	if r.pulseInitial > 0 && r.pulseInterval > 0 && in.TransportMode == transportDirectWS {
+		delay := r.pulseInitial - r.now().Sub(in.ReceivedAt)
+		if delay < 0 {
+			delay = 0
+		}
+		r.pulseTimer = time.NewTimer(delay)
+		defer r.stopPulse()
+		r.pulseCh = r.pulseTimer.C
+	}
 	var seenCalls map[string]struct{}
 	for round := 0; ; round++ {
 		items, err := r.streamRound(ctx, round == 0 && !r.emittedText, llm.Request{
@@ -714,6 +738,10 @@ func (r *turnRun) streamRound(ctx context.Context, allowSilent bool, req llm.Req
 					return nil, err
 				}
 			}
+		case <-r.pulseCh:
+			if err := r.onThinkingPulse(ctx); err != nil {
+				return nil, err
+			}
 		case res := <-opened:
 			if res.err != nil {
 				return nil, res.err
@@ -737,6 +765,7 @@ func (r *turnRun) streamRound(ctx context.Context, allowSilent bool, req llm.Req
 		r.assistant.WriteString(text)
 		for _, clause := range splitter.Push(text) {
 			r.emittedText = true
+			r.stopPulse()
 			if err := r.emitAudio(ctx, TurnEvent{Kind: EventTextClause, Text: clause}); err != nil {
 				return err
 			}
@@ -769,6 +798,10 @@ func (r *turnRun) streamRound(ctx context.Context, allowSilent bool, req llm.Req
 				if err := r.emitPlaceholderByKey(ctx, "thinking"); err != nil {
 					return nil, err
 				}
+			}
+		case <-r.pulseCh:
+			if err := r.onThinkingPulse(ctx); err != nil {
+				return nil, err
 			}
 		case event, ok := <-events:
 			if !ok {
@@ -806,6 +839,7 @@ func (r *turnRun) streamRound(ctx context.Context, allowSilent bool, req llm.Req
 					silentBuf.Reset()
 					if isSilentSentinel(buffered) {
 						r.silent = true
+						r.stopPulse()
 						r.assistant.Reset()
 						return items, nil
 					}
@@ -855,21 +889,12 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 
 	batchLatency, primaryTool := classifyToolBatch(calls, defs)
 	var grace <-chan time.Time
-	var pulse <-chan time.Time
-	var pulseTimer *time.Timer
-	defer func() {
-		if pulseTimer != nil {
-			pulseTimer.Stop()
-		}
-	}()
 	if !r.emittedToolPlaceholder && !r.emittedText && (r.audit.PlaceholderKey == "" || r.audit.PlaceholderKey == "thinking") {
 		switch batchLatency {
 		case tools.LatencySlow:
 			if err := r.emitPlaceholder(ctx, primaryTool, defs); err != nil {
 				return nil, err
 			}
-			pulseTimer = time.NewTimer(5 * time.Second)
-			pulse = pulseTimer.C
 		case tools.LatencyFast:
 			// Fast mutations complete without a spoken bridge to avoid tailgating the answer.
 		default:
@@ -937,13 +962,10 @@ func (r *turnRun) executeTools(ctx context.Context, calls []tools.ToolCall, defs
 			if err := r.emitPlaceholder(ctx, primaryTool, defs); err != nil {
 				return nil, err
 			}
-		case <-pulse:
-			if !r.emittedText {
-				if err := r.emitPlaceholderByKey(ctx, "thinking_pulse"); err != nil {
-					return nil, err
-				}
+		case <-r.pulseCh:
+			if err := r.onThinkingPulse(ctx); err != nil {
+				return nil, err
 			}
-			pulseTimer.Reset(4 * time.Second)
 		}
 	}
 }
@@ -970,6 +992,28 @@ func classifyToolBatch(calls []tools.ToolCall, defs []tools.ToolDef) (string, st
 		return tools.LatencyFast, calls[0].Name
 	}
 	return tools.LatencyNormal, calls[0].Name
+}
+
+func (r *turnRun) stopPulse() {
+	if r.pulseTimer != nil {
+		r.pulseTimer.Stop()
+		r.pulseTimer = nil
+	}
+	r.pulseCh = nil
+}
+
+func (r *turnRun) onThinkingPulse(ctx context.Context) error {
+	if r.emittedText || r.silent || r.pulseTimer == nil {
+		r.stopPulse()
+		return nil
+	}
+	if err := r.emitPlaceholderByKey(ctx, "thinking_pulse"); err != nil {
+		return err
+	}
+	if r.pulseTimer != nil {
+		r.pulseTimer.Reset(r.pulseInterval)
+	}
+	return nil
 }
 
 func (r *turnRun) emitPlaceholder(ctx context.Context, toolName string, defs []tools.ToolDef) error {

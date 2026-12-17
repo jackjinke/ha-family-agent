@@ -1140,3 +1140,53 @@ func TestDirectWSSilentDismissalAndLocalThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectWSThinkingPulseOnSlowLLM(t *testing.T) {
+	h := newTestHub(t, hubOptions{
+		rounds: []llm.ScriptedRound{{
+			Delay:      115 * time.Millisecond,
+			TextDeltas: []string{"It is sunny today."},
+		}},
+	})
+	h.brain.SetThinkingPulse(30*time.Millisecond, 40*time.Millisecond)
+	srv := direct_ws.NewServer(direct_ws.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en-US",
+		NodeTokens: map[string]string{sofa: "tok-sofa"},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ws, _, err := dialDirectWS(t, ts.URL, sofa, "tok-sofa")
+	must(t, err)
+	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa, "local_cues": []string{"thinking", "thinking_pulse"}}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
+
+	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "Check the weather."})
+	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 1, "confidence": "confident"}))
+	g := readWSMsgOfType(t, ws, "wake_grant")
+	must(t, ws.WriteMessage(websocket.BinaryMessage, make([]byte, 3200)))
+	must(t, ws.WriteJSON(map[string]any{"type": "audio_end", "turn_id": g["turn_id"], "local_thinking_played": true}))
+
+	pulses := 0
+	var done map[string]any
+	for {
+		var m map[string]any
+		must(t, ws.ReadJSON(&m))
+		if m["type"] == "local_cue" && m["cue"] == "thinking_pulse" {
+			pulses++
+		}
+		if m["type"] == "local_cue" && m["cue"] == "thinking" {
+			t.Fatalf("unexpected duplicate thinking cue when local_thinking_played=true")
+		}
+		if m["type"] == "turn_done" {
+			done = m
+			break
+		}
+	}
+	if pulses < 2 {
+		t.Fatalf("expected at least 2 thinking_pulse cues during slow LLM wait, got %d", pulses)
+	}
+	if done["response_text"] != "It is sunny today." {
+		t.Fatalf("unexpected turn_done: %+v", done)
+	}
+}
