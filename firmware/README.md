@@ -149,12 +149,16 @@ verification separately.
 Set `wake_candidate_verify: true` (board default `false`, requires
 `direct_ws_wake_probe: true` and hub `wake_verify.enabled: true`) to forward
 candidate wake detections with `confidence: "candidate"` for Stage 2
-verification. Candidate detections wait through a 240 ms holdoff before
+verification. Candidate detections wait through a 180 ms holdoff before
 claiming and are promoted or superseded if a `confident` detection arrives.
-During candidate verification (`assist_phase=5`), the node gives no audio
-feedback and shows a soft breathing ice-cyan LED ring, silently yielding if
-unverified; once listening (`assist_phase=2`), the ring switches to a brighter
-sky-blue ring with a 2-LED white-cyan comet.
+The ring stays completely off (`Color::BLACK`) while idle. During candidate
+verification (`assist_phase=5`), the node gives no audio feedback and shows a
+soft breathing ice-cyan LED ring, silently turning off if unverified. If a
+verified candidate wake yields no speech (`WAKE_ONLY`), the node skips
+`wake_ack` audio and sends `silent_ack: true` so the hub closes the turn
+silently without arming follow-up; `confident` wakes still speak `wake_ack`
+when no command follows. Once listening (`assist_phase=2`), the ring shows a
+bright sky-blue ring with a 2-LED white-cyan comet.
 
 ## Encrypted ESPHome OTA
 

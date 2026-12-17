@@ -86,6 +86,9 @@ voiceprint:
   adapter: "spectral"
   threshold: 0.80
   margin: 0.08
+  # Paired wake+command policy: "strict" (default) or "trust_enrolled" (trusts the
+  # identified command speaker or falls back to the identified wake/prior speaker).
+  pair_mode: "strict"
   # For a provisioned offline ONNX helper, use adapter "onnx_cmd" instead of "spectral".
   # Include "--daemon" for a persistent NDJSON worker (avoids ONNX cold start per call)
   # and optional SenseVoice flags for local Stage 2 wake verification:
