@@ -188,17 +188,29 @@ def _biquad(samples: list[float], fc: float, highpass: bool = False, q: float = 
     return out
 
 
-def _synth_velvet_sway(notes, duration_ms: int, peak: float) -> bytes:
-    """Warm, feathered-attack Rhodes/add9 sway for long-running wait feedback."""
+def _synth_velvet_sway(
+    notes,
+    duration_ms: int,
+    peak: float,
+    *,
+    att_ms: float = 36.0,
+    tau: float = 0.32,
+    lp_hz: float = 980.0,
+    wet_mix: float = 0.34,
+    floor_gain: float = 0.0,
+    fade_in_ms: float = 30.0,
+    fade_out_ms: float = 220.0,
+    detune_cents: float = 3.5,
+    vib_cents: float = 4.0,
+) -> bytes:
+    """Warm, feathered-attack velvet Rhodes earcon family compiled into Flash .rodata."""
     total = int(SAMPLE_RATE * duration_ms / 1000)
     buf = [0.0] * total
-    att_n = max(1, int(SAMPLE_RATE * 0.036))
-    tau = 0.32
-    r_det = 2.0 ** (3.5 / 1200.0)
+    att_n = max(1, int(SAMPLE_RATE * att_ms / 1000.0))
+    r_det = 2.0 ** (detune_cents / 1200.0)
     vib_w = 2.0 * math.pi * 3.2 / SAMPLE_RATE
-    vib_scale = 4.0 / 1200.0
+    vib_scale = vib_cents / 1200.0
     vib_tau = 0.18 * SAMPLE_RATE
-    harmonics = ((1.0, 1.0, 1.0), (2.0, 0.24, 0.52), (3.0, 0.04, 0.22))
     two_pi_sr = 2.0 * math.pi / SAMPLE_RATE
     for start_s, freq, gain in notes:
         i0 = int(SAMPLE_RATE * start_s)
@@ -207,23 +219,24 @@ def _synth_velvet_sway(notes, duration_ms: int, peak: float) -> bytes:
             continue
         phase = 0.0
         for k in range(n):
-            vib = vib_scale * (1.0 - math.exp(-k / vib_tau)) * math.sin(vib_w * k)
+            vib = vib_scale * (1.0 - math.exp(-k / vib_tau)) * math.sin(vib_w * k) if vib_cents else 0.0
             phase += two_pi_sr * freq * (2.0 ** vib)
             att = 0.5 * (1.0 - math.cos(math.pi * k / att_n)) if k < att_n else 1.0
             t = k / float(SAMPLE_RATE)
-            e1 = math.exp(-t / (tau * harmonics[0][2]))
-            sig = e1 * (math.sin(phase) + 0.38 * math.sin(phase * r_det + 0.7))
-            sig += harmonics[1][1] * math.exp(-t / (tau * harmonics[1][2])) * math.sin(2.0 * phase)
-            sig += harmonics[2][1] * math.exp(-t / (tau * harmonics[2][2])) * math.sin(3.0 * phase)
+            e1 = math.exp(-t / tau)
+            sig = e1 * (math.sin(phase) + (0.38 * math.sin(phase * r_det + 0.7) if detune_cents else 0.0))
+            sig += 0.24 * math.exp(-t / (tau * 0.52)) * math.sin(2.0 * phase)
+            sig += 0.04 * math.exp(-t / (tau * 0.22)) * math.sin(3.0 * phase)
             buf[i0 + k] += gain * att * sig
-    # Faint warm low swell anchoring the phrase on small speakers via its octave overtone.
-    w_swell = 2.0 * math.pi / max(1, total)
-    w_c3 = two_pi_sr * 130.81
-    w_c4 = two_pi_sr * 261.63
-    for i in range(total):
-        swell = 0.5 - 0.5 * math.cos(w_swell * i)
-        buf[i] += 0.08 * (0.20 + 0.80 * swell) * (math.sin(w_c3 * i) + 0.45 * math.sin(w_c4 * i))
-    buf = _biquad(buf, 980.0, highpass=False, q=0.62)
+    if floor_gain > 0.0:
+        # Faint warm low swell anchoring long phrases on small speakers via its octave overtone.
+        w_swell = 2.0 * math.pi / max(1, total)
+        w_c3 = two_pi_sr * 130.81
+        w_c4 = two_pi_sr * 261.63
+        for i in range(total):
+            swell = 0.5 - 0.5 * math.cos(w_swell * i)
+            buf[i] += floor_gain * (0.20 + 0.80 * swell) * (math.sin(w_c3 * i) + 0.45 * math.sin(w_c4 * i))
+    buf = _biquad(buf, lp_hz, highpass=False, q=0.62)
     # Damped short-room diffusion tail.
     wet = [0.0] * total
     for delay_s, g in (
@@ -233,13 +246,13 @@ def _synth_velvet_sway(notes, duration_ms: int, peak: float) -> bytes:
         d = int(SAMPLE_RATE * delay_s)
         for i in range(d, total):
             wet[i] += g * buf[i - d]
-    wet = _biquad(wet, 1100.0, highpass=False, q=0.65)
-    buf = [b + 0.34 * w for b, w in zip(buf, wet)]
+    wet = _biquad(wet, lp_hz + 120.0, highpass=False, q=0.65)
+    buf = [b + wet_mix * w for b, w in zip(buf, wet)]
     buf = _biquad(buf, 95.0, highpass=True, q=0.707)
     mean = sum(buf) / max(1, total)
     buf = [x - mean for x in buf]
-    fi = min(int(SAMPLE_RATE * 0.030), total // 4)
-    fo = min(int(SAMPLE_RATE * 0.220), total // 4)
+    fi = min(int(SAMPLE_RATE * fade_in_ms / 1000.0), total // 4)
+    fo = min(int(SAMPLE_RATE * fade_out_ms / 1000.0), total // 4)
     for k in range(fi):
         buf[k] *= 0.5 * (1.0 - math.cos(math.pi * k / fi))
     for k in range(fo):
@@ -302,20 +315,35 @@ def _load_wav_pcm16(path: Path) -> bytes:
 def _build_local_cues(user_cues: dict):
     # Built-in open-source non-verbal earcons: warm pentatonic drops in Flash .rodata.
     pcm_map = {
-        "thinking": _synth_two_note_chime(
-            [(0, 440.00, 75.0, 0.85), (105, 523.25, 95.0, 0.95)],
-            duration_ms=300,
-            peak=0.15,
+        "thinking": _synth_velvet_sway(
+            [(0.015, 261.63, 0.95), (0.015, 196.00, 0.28)],
+            duration_ms=420,
+            peak=0.23,
+            att_ms=18.0,
+            tau=0.130,
+            lp_hz=1000.0,
+            wet_mix=0.26,
+            fade_in_ms=10.0,
+            fade_out_ms=120.0,
+            vib_cents=0.0,
         ),
         "thinking_pulse": _synth_velvet_sway(
             [(0.06, 220.00, 0.58), (0.27, 261.63, 0.76), (0.49, 329.63, 0.86), (0.73, 293.66, 0.64)],
             duration_ms=1900,
             peak=0.26,
+            floor_gain=0.08,
         ),
-        "turn_error": _synth_two_note_chime(
-            [(0, 392.00, 75.0, 0.90), (110, 311.13, 100.0, 0.95)],
-            duration_ms=300,
-            peak=0.16,
+        "turn_error": _synth_velvet_sway(
+            [(0.020, 261.63, 0.78), (0.160, 233.08, 0.86), (0.310, 196.00, 0.92)],
+            duration_ms=780,
+            peak=0.25,
+            att_ms=22.0,
+            tau=0.185,
+            lp_hz=860.0,
+            wet_mix=0.28,
+            fade_in_ms=10.0,
+            fade_out_ms=170.0,
+            vib_cents=2.0,
         ),
         "wake_ack": _synth_two_note_chime(
             [(0, 440.00, 55.0, 0.85), (75, 659.25, 75.0, 0.95)],

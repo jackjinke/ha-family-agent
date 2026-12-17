@@ -33,12 +33,13 @@ adjust speaker volume.
    Trying to start a turn without the hub pulses the error light.
 4. **Built-in Flash audio cues (`local_cue`)**: `proximity_wake` compiles four
    soft non-verbal PCM16 earcons directly into Flash `.rodata` (0 bytes extra
-   RAM): a softer `thinking` (300 ms two-note chime played immediately on spoken
-   `audio_end`), `thinking_pulse` (1.9 s soft velvet add9 sway reserved for long
-   waits — emitted at 4 s and repeated every 6 s across slow LLM or tool runs
-   until the first reply clause is ready), `turn_error` (300 ms descending tone
-   played locally if a turn fails during `PROCESSING` before any real reply
-   audio plays), and a default `wake_ack` chime (220 ms). To override them or
+   RAM): a matching velvet Rhodes family comprising `thinking` (420 ms single
+   `C4` nod played immediately on spoken `audio_end`), `thinking_pulse` (1.9 s
+   four-note add9 sway reserved for long waits — emitted at 4 s and repeated
+   every 6 s across slow LLM or tool runs until the first reply clause is
+   ready), and `turn_error` (780 ms descending three-note sigh played locally if
+   a turn fails during `PROCESSING` before any real reply audio plays), plus a
+   default `wake_ack` chime (220 ms). To override them or
    bake spoken tool bridges locally with zero network audio transfer, add a
    `proximity_wake: cues:` map pointing to local 16-bit PCM WAV files
    (`wake_ack`, `checking_device`, `checking_info`, `thinking`,
