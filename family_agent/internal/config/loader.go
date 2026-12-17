@@ -297,8 +297,8 @@ func (c nodesYAML) toConfig() (NodesConfig, error) {
 var collectorNodeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func (n NodeConfig) validate() error {
-	if n.CollectDirectTurns && !collectorNodeID.MatchString(n.NodeID) {
-		return errors.New("collect_direct_turns requires a path-safe node_id of up to 64 ASCII characters")
+	if n.CollectTurns && !collectorNodeID.MatchString(n.NodeID) {
+		return errors.New("collect_turns requires a path-safe node_id of up to 64 ASCII characters")
 	}
 	if !validPrivacy(n.PrivacyLevel) {
 		return fmt.Errorf("invalid privacy_level %q", n.PrivacyLevel)
@@ -373,7 +373,31 @@ func (c HAPolicyConfig) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported policy version %d; expected 1", c.Version)
 	}
+	for _, dom := range c.ExposedDomains {
+		if !validHASlug(dom) {
+			return fmt.Errorf("exposed_domains: invalid domain %q", dom)
+		}
+		if isDeniedDomain(c.DeniedDomains, dom) {
+			return fmt.Errorf("exposed_domains: domain %q is denied", dom)
+		}
+	}
+	for _, entityID := range c.ExposedEntities {
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !validHASlug(dom) || !validHASlug(ent) {
+			return fmt.Errorf("exposed_entities: expected a valid domain.entity identifier, got %q", entityID)
+		}
+		if isDeniedDomain(c.DeniedDomains, dom) {
+			return fmt.Errorf("exposed_entities: entity %q belongs to denied domain %q", entityID, dom)
+		}
+	}
+	for _, entityID := range c.DeniedEntities {
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !validHASlug(dom) || !validHASlug(ent) {
+			return fmt.Errorf("denied_entities: expected a valid domain.entity identifier, got %q", entityID)
+		}
+	}
 	for name, rule := range c.DomainRules {
+
 		if err := validatePolicyScope(fmt.Sprintf("domain_rules[%q]", name), rule.Scope); err != nil {
 			return err
 		}

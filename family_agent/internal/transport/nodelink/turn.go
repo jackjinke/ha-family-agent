@@ -1,4 +1,4 @@
-package direct_ws
+package nodelink
 
 import (
 	"context"
@@ -184,10 +184,10 @@ func (c *nodeConn) runTurn(
 		c.failActiveTurn(turnID, gen, leaseID, "empty_audio", "no captured audio supplied", false)
 		return
 	}
-	// Enforce canonical raw 16 kHz mono PCM16 at the direct_ws boundary so ASR and speaker
+	// Enforce canonical raw 16 kHz mono PCM16 at the nodelink boundary so ASR and speaker
 	// identification consume the exact same sample sequence with zero container-header divergence.
 	if speech.IsWAV(pcm) || len(pcm)%2 != 0 {
-		c.failActiveTurn(turnID, gen, leaseID, "invalid_audio_format", "direct_ws expects raw 16 kHz mono PCM16 frames", false)
+		c.failActiveTurn(turnID, gen, leaseID, "invalid_audio_format", "nodelink expects raw 16 kHz mono PCM16 frames", false)
 		return
 	}
 	c.mu.Lock()
@@ -251,7 +251,7 @@ func (c *nodeConn) runTurn(
 		Speaker:              speaker,
 		Transcript:           transcript,
 		ReceivedAt:           c.server.deps.Clock(),
-		TransportMode:        "direct_ws",
+		TransportMode:        "nodelink",
 	}
 
 	events := c.server.deps.Brain.RunTurn(ctx, in)
@@ -322,7 +322,7 @@ func (c *nodeConn) runTurn(
 					sendDone <- &sendFailure{cancel: true}
 					return
 				}
-				slog.WarnContext(ctx, "direct_ws clause TTS failed", "turn_id", turnID, "error", err)
+				slog.WarnContext(ctx, "nodelink clause TTS failed", "turn_id", turnID, "error", err)
 				sendDone <- &sendFailure{code: "tts_failed", message: err.Error()}
 				return
 			}
@@ -562,14 +562,11 @@ func (c *nodeConn) sendAudioWAV(
 	kind, placeholderKey, text string,
 	wav []byte,
 ) error {
-	pcm := wav
-	if speech.IsWAV(wav) {
-		stripped, err := speech.StripWAVHeader(wav)
-		if err != nil {
-			return err
-		}
-		pcm = stripped
+	pcm, err := wavToPCM16(wav)
+	if err != nil {
+		return err
 	}
+
 	if len(pcm) == 0 {
 		return nil
 	}

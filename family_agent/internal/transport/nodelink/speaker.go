@@ -1,4 +1,4 @@
-package direct_ws
+package nodelink
 
 import (
 	"context"
@@ -109,6 +109,7 @@ func (c *nodeConn) identify(ctx context.Context, turnID string, pcm []byte, chec
 }
 
 func (c *nodeConn) logSpeaker(ctx context.Context, turnID, stage string, s domain.SpeakerContext, hasPrior bool) {
-	slog.InfoContext(ctx, "direct_ws speaker resolved", "node_id", c.profile.NodeID, "turn_id", turnID,
+	slog.InfoContext(ctx, "nodelink speaker resolved", "node_id", c.profile.NodeID, "turn_id", turnID,
+
 		"stage", stage, "kind", s.Kind, "source", s.Source, "member_id", s.MemberID, "has_prior", hasPrior)
 }

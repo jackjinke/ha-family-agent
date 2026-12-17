@@ -51,8 +51,13 @@ The resolved provenance of an utterance—either `Identified` (matched to a **Me
 _Avoid_: Caller, user ID, voice owner
 
 **Guard Policy**:
-The declarative Home Assistant actuation rules for a **Household** that enforce denied domains, required service parameters, approved custom scripts, and **Role** restrictions.
+The declarative Home Assistant visibility and actuation rules for a **Household** that enforce fail-closed entity exposure, denied domains and entities, required service parameters, approved custom scripts, and **Role** restrictions.
 _Avoid_: Allowlist, ACL, safety rules
+
+**NodeLink**:
+The authenticated local-network WebSocket link between a **Node** and the hub carrying wake arbitration, speech audio, deterministic follow-ups, and proactive **Announcements**.
+_Avoid_: Bridge, Assist pipeline
+
 
 ## Conversation, Memory & Proactivity
 

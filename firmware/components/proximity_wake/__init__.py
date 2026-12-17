@@ -1,4 +1,4 @@
-"""ESPHome direct_ws node with LAN CA verification and half-duplex audio."""
+"""ESPHome nodelink node with LAN CA verification and half-duplex audio."""
 
 import math
 from pathlib import Path
@@ -33,6 +33,7 @@ EVENTS = (
     "on_ready",
     "on_wake_yield",
     "on_capture_end",
+    "on_announce_start",
     "on_playback_start",
     "on_playback_stop",
     "on_turn_idle",
@@ -48,9 +49,7 @@ def _validate_transport(config):
     if has_client_cert != bool(config[CONF_CLIENT_KEY_PATH]):
         raise cv.Invalid("Set client_cert_path and client_key_path together")
     if not url:
-        if config[CONF_WAKE_PROBE]:
-            raise cv.Invalid("Wake probes require direct_ws", [CONF_WAKE_PROBE])
-        return config
+        raise cv.Invalid("A wss:// hub URL is required for nodelink", [CONF_URL])
     if not token and not has_client_cert:
         raise cv.Invalid("Set a bearer token or mutual TLS client credentials", [CONF_TOKEN])
     try:
@@ -68,7 +67,7 @@ def _validate_transport(config):
     if any(ord(char) < 33 or ord(char) > 126 for char in token):
         raise cv.Invalid("Bearer token must contain only visible ASCII", [CONF_TOKEN])
     if not config[CONF_CA_CERTIFICATE_PATH]:
-        raise cv.Invalid("A LAN CA certificate is required for direct_ws", [CONF_CA_CERTIFICATE_PATH])
+        raise cv.Invalid("A LAN CA certificate is required for nodelink", [CONF_CA_CERTIFICATE_PATH])
     node_id = config[CONF_NODE_ID] or CORE.name
     query_nodes = [value for key, value in parse_qsl(endpoint.query, keep_blank_values=True) if key == "node_id"]
     if query_nodes and query_nodes != [node_id]:
@@ -85,7 +84,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(ProximityWake),
             cv.Required(CONF_MICROPHONE): cv.use_id(microphone.Microphone),
             cv.Required(CONF_SPEAKER): cv.use_id(speaker.Speaker),
-            cv.Optional(CONF_URL, default=""): cv.string_strict,
+            cv.Required(CONF_URL): cv.string_strict,
             cv.Optional(CONF_TOKEN, default=""): cv.string_strict,
             cv.Optional(CONF_NODE_ID, default=""): cv.string_strict,
             cv.Optional(CONF_CA_CERTIFICATE_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
@@ -110,9 +109,8 @@ async def to_code(config):
         if event in config:
             await automation.build_automation(getattr(var, f"get_{event}_trigger")(), [], config[event])
 
-    if not config[CONF_URL]:
-        return
     cg.add_define("USE_PROXIMITY_WAKE_WS")
+
     esp32.add_idf_component(name="espressif/esp_websocket_client", ref="1.6.1")
     esp32.request_tls()
     esp32.include_builtin_idf_component("tcp_transport")

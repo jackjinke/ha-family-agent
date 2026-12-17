@@ -191,8 +191,8 @@
   <main class="layout">
     <noscript><p class="report error">Enable JavaScript to load the dashboard.</p></noscript>
     <section class="safety" id="safety" aria-labelledby="safety-title">
-      <h2 id="safety-title">Safety &amp; Pipeline Health</h2>
-      <p id="safety-state" role="status">Checking Assist pipeline safety…</p>
+      <h2 id="safety-title">Hub Health</h2>
+      <p id="safety-state" role="status">Checking hub status…</p>
       <div id="safety-alert" role="alert"><ul id="safety-warnings" hidden></ul></div>
     </section>
 
@@ -200,8 +200,8 @@
       <header class="panel-header"><h2 id="nodes-title">Nodes &amp; Acoustic Groups</h2></header>
       <div class="table-scroll" role="region" aria-labelledby="nodes-title" tabindex="0">
         <table id="nodes-table" aria-labelledby="nodes-title">
-          <thead><tr><th scope="col">Node</th><th scope="col">Room</th><th scope="col">Acoustic group</th><th scope="col">Privacy</th><th scope="col">Quiet hours</th><th scope="col">Assist entity</th></tr></thead>
-          <tbody id="node-rows"><tr><td class="empty" colspan="6">Loading nodes…</td></tr></tbody>
+          <thead><tr><th scope="col">Node</th><th scope="col">Room</th><th scope="col">Acoustic group</th><th scope="col">Privacy</th><th scope="col">Quiet hours</th></tr></thead>
+          <tbody id="node-rows"><tr><td class="empty" colspan="5">Loading nodes…</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -428,18 +428,15 @@
       const state = byID('safety-state');
       const list = byID('safety-warnings');
       try {
-        const {pipeline_safety: safety} = await readJSON('./api/v1/health');
-        const warnings = new Set(safety.warnings);
-        for (const entity of safety.exposed_denied_entities ?? []) {
-          warnings.add(`Assist exposes denied entity "${entity}"`);
-        }
-        list.replaceChildren(...Array.from(warnings, warning => element('li', warning)));
-        list.hidden = warnings.size === 0;
-        panel.dataset.state = safety.healthy && !warnings.size ? 'healthy' : 'warning';
-        state.textContent = safety.healthy ? 'Assist pipeline configuration is healthy.' : 'Assist pipeline safety needs attention.';
+        const health = await readJSON('./api/v1/health');
+        const ok = health.status === 'ok';
+        list.replaceChildren();
+        list.hidden = true;
+        panel.dataset.state = ok ? 'healthy' : 'warning';
+        state.textContent = ok ? 'Hub is running. Entity exposure is enforced by ha-policy.yaml.' : 'Hub status needs attention.';
       } catch (error) {
         panel.dataset.state = 'warning';
-        state.textContent = `Pipeline safety could not be verified (${error.message}). Reload this page to try again.`;
+        state.textContent = `Hub status could not be verified (${error.message}). Reload this page to try again.`;
       }
     }
 
@@ -450,14 +447,15 @@
     async function loadNodes() {
       try {
         const nodes = await readJSON('./api/v1/nodes');
-        renderRows('node-rows', nodes, 6, 'No nodes configured.', node => [
+        renderRows('node-rows', nodes, 5, 'No nodes configured.', node => [
           recordID(node.NodeID), recordID(node.RoomID), recordID(node.AcousticGroupID),
-          badge(node.PrivacyLevel), quietHours(node.QuietHours), recordID(node.AssistEntityID)
+          badge(node.PrivacyLevel), quietHours(node.QuietHours)
         ]);
       } catch (error) {
-        notice('node-rows', 6, `Could not load nodes (${error.message}). Reload this page to try again.`, true);
+        notice('node-rows', 5, `Could not load nodes (${error.message}). Reload this page to try again.`, true);
       }
     }
+
 
     function editMember(member) {
       memberFields.member_id.value = member.MemberID;

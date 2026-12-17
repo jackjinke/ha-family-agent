@@ -4,7 +4,7 @@
 
 version: 1
 
-# Hard-blocked domains: never directly callable by the LLM.
+# Hard-blocked domains: never visible or directly callable by the LLM.
 denied_domains:
   - lock
   - cover
@@ -13,7 +13,23 @@ denied_domains:
   - hassio
   - update
 
+# Optional per-entity deny list (overrides exposed_domains and exposed_entities).
+denied_entities:
+  - light.gateway_status_led
+
+# Declarative entity visibility whitelist (fail-closed; replaces Home Assistant Assist exposure).
+# Entities listed in domain_rules[*].allowed_entities are also automatically exposed.
+exposed_domains:
+  - light
+  - climate
+  - fan
+
+exposed_entities:
+  - sensor.living_room_temperature
+  - binary_sensor.living_room_motion
+
 # Reject wildcard/bulk targets unless explicitly enabled per rule.
+
 reject_wildcards: true
 reject_raw_area_or_device_targets: true
 

@@ -30,8 +30,8 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/hubapi"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/nodelink"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/web"
 )
 
@@ -99,7 +99,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if err != nil {
 		return fmt.Errorf("initialize Home Assistant guard: %w", err)
 	}
-	deniedDomains := guard.DeniedDomains()
+
 
 	db, err := store.Open(hub.Storage.SQLitePath)
 	if err != nil {
@@ -116,13 +116,13 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if closer, ok := emb.(io.Closer); ok {
 		defer func() { _ = closer.Close() }()
 	}
-	var wakeVerifier direct_ws.WakeVerifier
+	var wakeVerifier nodelink.WakeVerifier
 	if hub.WakeVerify.Enabled {
-		tr, ok := emb.(direct_ws.WakeTranscriber)
+		tr, ok := emb.(nodelink.WakeTranscriber)
 		if !ok || !slices.Contains(hub.Voiceprint.Args, "--daemon") {
 			return errors.New(`wake_verify requires voiceprint.adapter: "onnx_cmd" with --daemon`)
 		}
-		wakeVerifier, err = direct_ws.NewPatternWakeVerifier(tr, bus, hub.WakeVerify)
+		wakeVerifier, err = nodelink.NewPatternWakeVerifier(tr, bus, hub.WakeVerify)
 		if err != nil {
 			return fmt.Errorf("initialize wake verifier: %w", err)
 		}
@@ -151,7 +151,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 			err = errors.Join(err, fmt.Errorf("drain memory curation: %w", closeErr))
 		}
 	}()
-	schedEngine := scheduler.NewSQLiteEngine(db, nodeMgr, bus, sp, tz)
+	schedEngine := scheduler.NewSQLiteEngine(db, nodeMgr, bus, nil, tz)
 	reg := tools.NewDefaultRegistry(db, guard, bus, memStore, schedEngine, tz, initialMCP)
 	mcpMgr := tools.NewMCPManager(db, reg, hub.MCP.Servers, nil)
 	if _, err := mcpMgr.Reload(ctx, true); err != nil {
@@ -160,7 +160,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	turnEngine := brain.NewTurnEngine(db, memStore, reg, llmClient, sp, hub, tz)
 	apiToken := optionSecret(opts.APIToken, "FAMILY_AGENT_API_TOKEN")
 	if apiToken == "" {
-		slog.Error("Direct HACS bridge endpoints (/api/v1/turn/stream, /api/v1/stt, /api/v1/tts, /api/v1/wake/*) return 401 until api_token or FAMILY_AGENT_API_TOKEN is configured; the HA Ingress UI remains accessible via the trusted Supervisor peer")
+		slog.Error("Hub API endpoints (/api/v1/turn/stream, /api/v1/collector/direct, etc.) return 401 until api_token or FAMILY_AGENT_API_TOKEN is configured; the HA Ingress UI remains accessible via the trusted Supervisor peer")
 	}
 	workersCtx, stopWorkers := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -168,18 +168,31 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		stopWorkers()
 		workers.Wait()
 	}()
-	collector := direct_ws.NewCollector(workersCtx, db, cfg.Nodes.Nodes)
-	bridge := habridge.NewServer(habridge.Deps{
+	collector := nodelink.NewCollector(workersCtx, db, cfg.Nodes.Nodes)
+	nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
+	nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
+	nlServer := nodelink.NewServer(nodelink.Deps{
+		Collector:    collector,
+		Nodes:        nodeMgr,
+		Identity:     idResolver,
+		WakeVerifier: wakeVerifier,
+		Brain:        turnEngine,
+		Speech:       sp,
+		Language:     hub.Household.Language,
+		NodeTokens:   nodeTokens,
+		RequireMTLS:  hub.LANServer.RequireMTLS,
+	})
+	schedEngine.SetAnnouncer(nlServer)
+
+	apiServer := hubapi.NewServer(hubapi.Deps{
 		DB:              db,
 		Nodes:           nodeMgr,
 		Identity:        idResolver,
 		Memory:          memStore,
 		Scheduler:       schedEngine,
 		Brain:           turnEngine,
-		Speech:          sp,
 		Bus:             bus,
 		MCP:             mcpMgr,
-		DeniedDomains:   deniedDomains,
 		APIToken:        apiToken,
 		IngressUI:       web.NewHandler(),
 		DirectCollector: collector,
@@ -190,9 +203,6 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", listenAddr, err)
 	}
-	workers.Go(func() {
-		checkPipelineSafety(workersCtx, bus, deniedDomains)
-	})
 	workers.Go(func() {
 		warmCtx, cancel := context.WithTimeout(workersCtx, time.Minute)
 		defer cancel()
@@ -206,31 +216,18 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 		}
 	})
 
-	// Optional LAN TLS server serving direct_ws (/ws/node) with TLS 1.2+ and optional mTLS.
+	// LAN TLS server serving nodelink (/ws/node) with TLS 1.2+ and optional mTLS.
 	var (
 		lanServer   *http.Server
 		lanListener net.Listener
 	)
 	if hub.LANServer.Enabled {
-		tlsCfg, tlsErr := direct_ws.LoadTLSConfig(hub.LANServer.CertFile, hub.LANServer.KeyFile, hub.LANServer.ClientCAFile)
+		tlsCfg, tlsErr := nodelink.LoadTLSConfig(hub.LANServer.CertFile, hub.LANServer.KeyFile, hub.LANServer.ClientCAFile)
 		if tlsErr != nil {
 			return fmt.Errorf("configure LAN TLS server: %w", tlsErr)
 		}
-		nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
-		nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
-		dws := direct_ws.NewServer(direct_ws.Deps{
-			Collector:    collector,
-			Nodes:        nodeMgr,
-			Identity:     idResolver,
-			WakeVerifier: wakeVerifier,
-			Brain:        turnEngine,
-			Speech:       sp,
-			Language:     hub.Household.Language,
-			NodeTokens:   nodeTokens,
-			RequireMTLS:  hub.LANServer.RequireMTLS,
-		})
 		lanMux := http.NewServeMux()
-		lanMux.Handle("/ws/node", dws.Handler())
+		lanMux.Handle("/ws/node", nlServer.Handler())
 		lanAddr := cmp.Or(opts.LANListenAddr, hub.LANServer.ListenAddr, ":8443")
 		rawLn, lnErr := listenerConfig.Listen(ctx, "tcp", lanAddr)
 		if lnErr != nil {
@@ -248,7 +245,7 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	requestCtx, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server := &http.Server{
-		Handler:           bridge.Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       time.Minute,
@@ -324,22 +321,7 @@ func optionSecret(option, envName string) string {
 	return config.ResolveEnvSecret(envName, "")
 }
 
-func checkPipelineSafety(ctx context.Context, bus homebus.Bus, deniedDomains []string) {
-	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	report, err := bus.CheckPipelineSafety(checkCtx, deniedDomains)
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.WarnContext(ctx, "could not verify Assist pipeline safety at startup", "error", err)
-		}
-		return
-	}
-	if !report.Healthy {
-		slog.ErrorContext(ctx, "unsafe Assist pipeline configuration", "warnings", report.Warnings)
-		return
-	}
-	slog.InfoContext(ctx, "Assist pipeline safety check passed")
-}
+
 
 // resolveNodeTokens builds the per-node credential map from explicit config, env vars,
 // and (for single-node households only) the add-on's shared node_token option.

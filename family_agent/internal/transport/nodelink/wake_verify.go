@@ -1,4 +1,4 @@
-package direct_ws
+package nodelink
 
 import (
 	"context"
@@ -69,7 +69,7 @@ func (v *PatternWakeVerifier) VerifyWake(ctx context.Context, node domain.NodePr
 	start := time.Now()
 	var text string
 	defer func() {
-		slog.InfoContext(ctx, "direct_ws wake verification", "node_id", node.NodeID,
+		slog.InfoContext(ctx, "nodelink wake verification", "node_id", node.NodeID,
 			"confidence", confidence, "accepted", accepted, "reason", reason,
 			"probe_bytes", len(probePCM), "elapsed_ms", time.Since(start).Milliseconds(), "transcript_len", len(text))
 	}()

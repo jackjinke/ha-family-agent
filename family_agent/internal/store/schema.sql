@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     quiet_end              TEXT, -- HH:MM local time, nullable
     quiet_volume_pct       INTEGER NOT NULL DEFAULT 25,
     occupancy_entity       TEXT, -- anonymous room occupancy (empty-room skip only)
-    assist_entity_id       TEXT NOT NULL,
     updated_at             TEXT NOT NULL
+
 );
 
 CREATE TABLE IF NOT EXISTS members (

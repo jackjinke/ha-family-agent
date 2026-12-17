@@ -104,8 +104,8 @@ async def async_build_user_profile(client: HubClient, ha_user_id: str) -> dict[s
                 "node_id": n.get("NodeID") or n.get("node_id") or "",
                 "room_id": n.get("RoomID") or n.get("room_id") or "",
                 "ha_area_id": n.get("HAAreaID") or n.get("ha_area_id") or "",
-                "assist_entity_id": n.get("AssistEntityID") or n.get("assist_entity_id") or "",
             }
+
             for n in nodes
         ],
     }

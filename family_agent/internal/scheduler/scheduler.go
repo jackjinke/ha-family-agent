@@ -16,7 +16,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/node"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
+
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 )
 
@@ -123,6 +123,11 @@ var (
 	entityIDPattern        = regexp.MustCompile(`^[a-z0-9_]+\.[a-z0-9_]+$`)
 )
 
+// Announcer delivers proactive spoken messages directly to connected nodes.
+type Announcer interface {
+	Announce(ctx context.Context, nodeID, message string, volumePct int) error
+}
+
 type SQLiteEngine struct {
 	db    *store.DB
 	nodes node.Manager
@@ -130,6 +135,7 @@ type SQLiteEngine struct {
 	tz    *time.Location
 
 	settingsMu   sync.RWMutex
+	announcer    Announcer
 	now          func() time.Time
 	tickInterval time.Duration
 
@@ -137,12 +143,27 @@ type SQLiteEngine struct {
 	workMu sync.Mutex
 }
 
-// NewSQLiteEngine uses HomeBus for announcements; that seam owns playback and TTS.
-func NewSQLiteEngine(db *store.DB, nodes node.Manager, bus homebus.Bus, _ speech.Provider, tz *time.Location) *SQLiteEngine {
+// NewSQLiteEngine uses announcer (nodelink) for spoken node announcements and HomeBus
+// for phone notifications and HA state event subscriptions.
+func NewSQLiteEngine(db *store.DB, nodes node.Manager, bus homebus.Bus, announcer Announcer, tz *time.Location) *SQLiteEngine {
 	if tz == nil {
 		tz = time.UTC
 	}
-	return &SQLiteEngine{db: db, nodes: nodes, bus: bus, tz: tz, now: time.Now, tickInterval: defaultTickInterval}
+	return &SQLiteEngine{db: db, nodes: nodes, bus: bus, announcer: announcer, tz: tz, now: time.Now, tickInterval: defaultTickInterval}
+}
+
+// SetAnnouncer configures the node announcement dispatcher prior to Run/Tick.
+func (e *SQLiteEngine) SetAnnouncer(announcer Announcer) {
+	e.settingsMu.Lock()
+	e.announcer = announcer
+	e.settingsMu.Unlock()
+}
+
+func (e *SQLiteEngine) currentAnnouncer() Announcer {
+	e.settingsMu.RLock()
+	a := e.announcer
+	e.settingsMu.RUnlock()
+	return a
 }
 
 // SetClock supplies the clock for schedule creation and delivery.
@@ -460,10 +481,6 @@ func (e *SQLiteEngine) deliver(ctx context.Context, rec ScheduleRecord, message 
 		}
 		return now.Add(deferredRouteRetry), nil
 	}
-	if route.Deferred && !urgent {
-		return now.Add(deferredRouteRetry), nil
-	}
-
 	localNow := now.In(e.tz)
 	var deferredUntil time.Time
 	var failures error
@@ -473,22 +490,29 @@ func (e *SQLiteEngine) deliver(ctx context.Context, rec ScheduleRecord, message 
 		if !urgent && n.QuietHours.IsActive(localNow) {
 			volume = n.QuietHours.VolumePct
 		}
-		if volume != 0 {
-			err := e.bus.Announce(ctx, n.AssistEntityID, message, volume)
-			if err == nil {
+		if (!route.Deferred || urgent) && volume != 0 {
+			announcer := e.currentAnnouncer()
+			if announcer == nil {
+				failures = errors.Join(failures, fmt.Errorf("announce on node %q: node announcer is not configured", n.NodeID))
 				continue
 			}
-			if volume == 100 || !errors.Is(err, homebus.ErrVolumeAttenuationUnsupported) {
+			if err := announcer.Announce(ctx, n.NodeID, message, volume); err != nil {
 				failures = errors.Join(failures, fmt.Errorf("announce on node %q: %w", n.NodeID, err))
-				continue
 			}
+			continue
 		}
+
 		if route.FallbackNotify != "" {
 			notify = true
-		} else if until := quietEnd(n.QuietHours, localNow); until.After(deferredUntil) {
-			deferredUntil = until
+		} else if n.QuietHours.IsActive(localNow) {
+			if until := quietEnd(n.QuietHours, localNow); until.After(deferredUntil) {
+				deferredUntil = until
+			}
+		} else if retry := now.Add(deferredRouteRetry); retry.After(deferredUntil) {
+			deferredUntil = retry
 		}
 	}
+
 	if notify {
 		failures = errors.Join(failures, e.bus.Notify(ctx, route.FallbackNotify, rec.Title, message))
 	}

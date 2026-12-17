@@ -11,13 +11,6 @@ import (
 
 var _ Bus = (*MemHome)(nil)
 
-// Announcement records a request to speak on an Assist satellite.
-type Announcement struct {
-	AssistEntityID string
-	Message        string
-	VolumePct      int
-}
-
 // Notification records a request to a Home Assistant notify service.
 type Notification struct {
 	Service string
@@ -26,8 +19,7 @@ type Notification struct {
 }
 
 type memEntity struct {
-	state   EntityState
-	exposed bool
+	state EntityState
 }
 
 type memSubscription struct {
@@ -41,10 +33,8 @@ type memSubscription struct {
 type MemHome struct {
 	mu            sync.RWMutex
 	entities      map[string]memEntity
-	pipelines     []PipelineInfo
 	serviceHook   func(context.Context, ServiceCall) error
 	calls         []ServiceCall
-	announcements []Announcement
 	notifications []Notification
 	subs          map[*memSubscription]struct{}
 	snapshot      *HomeSnapshot
@@ -54,20 +44,14 @@ func NewMemHome() *MemHome { return &MemHome{} }
 
 // SetEntity changes the fixture without emitting an event. Use EmitEvent to
 // inject an external event; simulated service state changes emit events themselves.
-func (m *MemHome) SetEntity(state EntityState, exposed bool) {
+func (m *MemHome) SetEntity(state EntityState) {
 	state.Attributes = cloneData(state.Attributes)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.entities == nil {
 		m.entities = make(map[string]memEntity)
 	}
-	m.entities[state.EntityID] = memEntity{state: state, exposed: exposed}
-}
-
-func (m *MemHome) SetPipelines(pipelines []PipelineInfo) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pipelines = slices.Clone(pipelines)
+	m.entities[state.EntityID] = memEntity{state: state}
 }
 
 // SetSnapshot configures a static HomeSnapshot returned by HomeSnapshot in offline tests.
@@ -136,14 +120,7 @@ func (m *MemHome) listStates(ctx context.Context, areaID string, filterArea bool
 	return states, nil
 }
 
-func (m *MemHome) IsExposed(ctx context.Context, entityID string) (bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	return m.entities[entityID].exposed, nil
-}
+
 
 func (m *MemHome) CallService(ctx context.Context, call ServiceCall) error {
 	m.mu.Lock()
@@ -237,17 +214,7 @@ func (m *MemHome) applyService(call ServiceCall) {
 	}
 }
 
-func (m *MemHome) Announce(ctx context.Context, assistEntityID, message string, volumePct int) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.announcements = append(m.announcements, Announcement{
-		AssistEntityID: assistEntityID, Message: message, VolumePct: volumePct,
-	})
-	return nil
-}
+
 
 func (m *MemHome) Notify(ctx context.Context, service, title, message string) error {
 	m.mu.Lock()
@@ -275,11 +242,7 @@ func (m *MemHome) RecordedCalls() []ServiceCall {
 	return calls
 }
 
-func (m *MemHome) RecordedAnnouncements() []Announcement {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return slices.Clone(m.announcements)
-}
+
 
 func (m *MemHome) RecordedNotifications() []Notification {
 	m.mu.RLock()
@@ -287,21 +250,7 @@ func (m *MemHome) RecordedNotifications() []Notification {
 	return slices.Clone(m.notifications)
 }
 
-func (m *MemHome) CheckPipelineSafety(ctx context.Context, deniedDomains []string) (PipelineSafetyReport, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return PipelineSafetyReport{}, err
-	}
-	report := pipelineSafetyReport(slices.Clone(m.pipelines), deniedDomains, isFamilyAgent, func(yield func(string) bool) {
-		for entityID, entity := range m.entities {
-			if entity.exposed && !yield(entityID) {
-				return
-			}
-		}
-	})
-	return report, nil
-}
+
 
 func (m *MemHome) EmitEvent(ev Event) {
 	if ev.ReceivedAt.IsZero() {

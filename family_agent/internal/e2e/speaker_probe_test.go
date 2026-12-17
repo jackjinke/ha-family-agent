@@ -14,7 +14,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/nodelink"
 )
 
 func TestPersonalReminderTimeAnswerBelongsToVerifiedMember(t *testing.T) {
@@ -53,7 +53,7 @@ func TestPersonalReminderTimeAnswerBelongsToVerifiedMember(t *testing.T) {
 			} else if len(got) > 0 {
 				t.Fatalf("time fragment was treated as authority: %+v", got)
 			}
-			if len(h.home.RecordedAnnouncements()) != 0 {
+			if len(h.announcer.Recorded()) != 0 {
 				t.Fatal("private request was broadcast")
 			}
 		})
@@ -87,7 +87,8 @@ func TestDirectWSPairedVoiceAndSpeakerChange(t *testing.T) {
 		must(t, h.identity.EnrollSample(h.ctx, id, pcm))
 		h.seedFact(t, study, id, memory.MemoryWrite{Scope: domain.ScopeMember, OwnerID: id, Content: "preference_" + id, Tags: "preference", Sensitivity: domain.SensitivityNormal})
 	}
-	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en", NodeTokens: map[string]string{study: "test"}}).Handler())
+	srv := httptest.NewServer(nodelink.NewServer(nodelink.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en", NodeTokens: map[string]string{study: "test"}}).Handler())
 	defer srv.Close()
 	ws, _, err := dialDirectWS(t, srv.URL, study, "test")
 	must(t, err)
@@ -229,7 +230,8 @@ func TestDirectWSPairedWakeUnverifiedCommandDegrades(t *testing.T) {
 	must(t, h.identity.EnrollSample(h.ctx, otherAdult, b))
 	fact := "preference_" + adult
 	h.seedFact(t, study, adult, memory.MemoryWrite{Scope: domain.ScopeMember, OwnerID: adult, Content: fact, Tags: "preference", Sensitivity: domain.SensitivityNormal})
-	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{
+	srv := httptest.NewServer(nodelink.NewServer(nodelink.Deps{
+
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
 		Language: "en", NodeTokens: map[string]string{study: "test"},
 	}).Handler())
@@ -328,7 +330,8 @@ func TestDirectWSTrustEnrolledPairMode(t *testing.T) {
 	must(t, h.identity.EnrollSample(h.ctx, adult, a))
 	must(t, h.identity.EnrollSample(h.ctx, otherAdult, b))
 
-	srv := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{
+	srv := httptest.NewServer(nodelink.NewServer(nodelink.Deps{
+
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
 		Language: "en", NodeTokens: map[string]string{study: "test"},
 	}).Handler())

@@ -13,16 +13,15 @@
 
 Update affected user-facing documentation and neutral examples **in the same commit** whenever behavior, schemas, or deployment steps change:
 - Hub config, templates, MCP endpoints, or Add-on options → [`family_agent/examples/`](./family_agent/examples/), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
-- Firmware options, `direct_ws` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/README.md`](./firmware/README.md), [`firmware/examples/node.example.yaml`](./firmware/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
+- Firmware options, `nodelink` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/README.md`](./firmware/README.md), [`firmware/examples/node.example.yaml`](./firmware/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
 - Pillar capabilities or onboarding overview → both [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md).
 - Module seams, SQLite schema, security invariants, or new domain terms → [`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), or a new ADR in [`docs/adr/`](./docs/adr/).
 ## Architectural Invariants
 
 1. **Deep modules, real seams**: keep the Go hub centered on the six deep modules (`node`, `identity`, `memory`, `scheduler`, `brain`, `tools`) and four real seams (`Transport`, `LLM`, `Speech`, `HomeBus`) defined in `DESIGN.md`. Introduce a new seam only when at least two concrete adapters (or a real runtime + test fake) exist across it. Collapse pass-through layers.
-2. **Thin HA Core bridge**: keep `custom_components/ha_family_agent/` limited to HA streaming `ConversationEntity`, thin `SpeechToTextEntity` / `TextToSpeechEntity` speech proxies, and opt-in `collector/` capture. Business logic, memory, scheduling, and guard evaluation live in `family_agent/`.
-3. **Fail-closed actuation, fail-open wake**:
-   - Every Home Assistant state mutation passes through `tools/haguard` against the declarative `Guard Policy`. Raw `cover`, `lock`, `camera`, `alarm_control_panel`, `hassio`, and `update` domains remain denied by default.
-   - Assist pipelines using `ha_family_agent` must disable `prefer_local_intents` and avoid conflicting sentence-trigger automations so native HA handlers never bypass `haguard`.
+2. **Thin HA Core companion**: keep `custom_components/ha_family_agent/` limited to authenticated HA WebSocket commands (`ws_api.py`), options/config flow, and opt-in `collector/` capture (no Assist `conversation`/`stt`/`tts` entities). Business logic, memory, scheduling, and guard evaluation live in `family_agent/`.
+3. **Fail-closed exposure and actuation, fail-open wake**:
+   - Every Home Assistant entity lookup and state mutation passes through `tools/haguard` against the declarative `Guard Policy` (`ha-policy.yaml`). Exposure is fail-closed (`exposed_domains`, `exposed_entities`, `domain_rules[*].allowed_entities`, minus `denied_domains` and `denied_entities`). Raw `cover`, `lock`, `camera`, `alarm_control_panel`, `hassio`, and `update` domains remain denied by default and may not be exposed.
    - `Unenrolled`, `Ambiguous`, and unverified self-claimed voices always remain able to wake and interact under the restrictive `unenrolled` policy intersected with room privacy (never substituted with another role) and `Household` + `Room` scope; `Member`-scoped memory and `private` rows load exclusively for verified `Identified` speakers in privacy-eligible rooms.
 4. **Zero compilation on HAOS**: `family_agent/` builds as a precompiled Go binary/container image off-device (dev host or GitHub Actions). Keep runtime dependencies minimal (single SQLite WAL file; zero external DB, cache, or broker containers).
 5. **Single-repo HAOS + HACS packaging**:

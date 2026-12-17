@@ -7,7 +7,7 @@ from typing import Any
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, StreamReader
 
-from .const import DEFAULT_HUB_URL, DEFAULT_PACE, DEFAULT_REQUEST_TIMEOUT
+from .const import DEFAULT_HUB_URL, DEFAULT_REQUEST_TIMEOUT
 
 SSEEvent = tuple[str, dict[str, Any]]
 
@@ -135,7 +135,7 @@ class HubClient:
             raise HubClientError(f"{method} {path} failed: {type(err).__name__}") from err
 
     async def health(self) -> dict[str, Any]:
-        """Fetch the hub status and its view of Assist configuration."""
+        """Fetch the hub health status."""
         async with self._request("GET", "/api/v1/health") as response:
             health = await _json_object(response)
         if health.get("status") != "ok":
@@ -177,28 +177,7 @@ class HubClient:
                 raise HubClientError("Invalid direct collector stream response")
             yield response.content
 
-    async def transcribe(self, pcm_bytes: bytes, language: str) -> str:
-        """Pass 16 kHz mono PCM16 or WAV through to the hub."""
-        async with self._request(
-            "POST",
-            "/api/v1/stt",
-            params={"language": language},
-            data=pcm_bytes,
-            headers={"Content-Type": "application/octet-stream"},
-        ) as response:
-            data = await _json_object(response)
-        if not isinstance(text := data.get("text"), str):
-            raise HubError("Hub STT response is missing transcription text")
-        return text
 
-    async def synthesize(self, text: str, pace: str = DEFAULT_PACE) -> tuple[bytes, bool]:
-        """Return WAV audio and whether it was served from the hub placeholder cache."""
-        async with self._request(
-            "POST", "/api/v1/tts", json={"text": text, "pace": pace}
-        ) as response:
-            if response.content_type != "audio/wav":
-                raise HubError("Hub TTS response is not WAV audio")
-            return await response.read(), response.headers.get("X-Placeholder-Cache") == "hit"
 
     async def list_mcp_servers(self, refresh: bool = False) -> list[dict[str, Any]]:
         """List configured MCP tool servers and their discovered tools on the hub."""
@@ -264,7 +243,8 @@ class HubClient:
             return await _json_list(response)
 
     async def list_nodes(self) -> list[dict[str, Any]]:
-        """Return configured voice satellite nodes from the hub."""
+        """Return configured voice nodes from the hub."""
+
         async with self._request("GET", "/api/v1/nodes") as response:
             return await _json_list(response)
 

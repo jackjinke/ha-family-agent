@@ -134,8 +134,8 @@ type NodeProfile struct {
 	DefaultVADSilenceMS          int
 	QuietHours                   QuietWindow
 	OccupancyEntity              string // Anonymous room occupancy; never identifies a member.
-	AssistEntityID               string
 	AmbientMediaEntities         []string
+
 	AmbientMediaInactiveSwitches []string
 }
 

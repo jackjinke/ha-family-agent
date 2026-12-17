@@ -17,7 +17,8 @@ ports:
   "8099/tcp": null
   "8443/tcp": 8443
 ports_description:
-  "8443/tcp": "LAN TLS server for mTLS direct_ws voice satellites"
+  "8443/tcp": "LAN TLS server for mTLS nodelink voice nodes"
+
 map: ["addon_config:ro"]
 options:
   config_dir: "/config"

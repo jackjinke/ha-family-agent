@@ -163,7 +163,7 @@ func (p *MiMoProvider) SynthesizeWithCacheStatus(ctx context.Context, text, pace
 
 // SynthesizeStream streams 24 kHz mono PCM16 chunks from MiMo TTS, resamples
 // them incrementally to 16 kHz mono PCM16 (exact 3:2 ratio), and invokes onChunk
-// as soon as audio arrives so direct_ws satellites begin playback immediately.
+// as soon as audio arrives so nodelink nodes begin playback immediately.
 func (p *MiMoProvider) SynthesizeStream(ctx context.Context, text, pace string, onChunk func(wav16k []byte) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -59,8 +59,8 @@ Validate your overlay offline before deploying:
 ### Member profiles and private reminders
 
 1. Use `members.yaml` to seed one record per person. Bind each adult to their own HA user ID, a unique `fallback_notify_service` (`notify.mobile_app_…`), and a unique `room_presence_entity` (a `person.…` entity for arrival events). A child can have neither an HA login nor a phone. On restart the seed does **not** overwrite existing records. Check or edit the effective bindings under **Family Agent → Household Members**. Never share a phone between profiles.
-2. A mapped HA chat uses its authenticated user, not a spoken name. Stock Assist satellites do not identify the person by the device account. To recognize voices on `direct_ws`, configure a local provider. `spectral` is a lightweight baseline, not strong authentication. For an optional offline model see [speaker setup](voiceprint.md). Enroll only after permission and testing: **Member voiceprints → Enroll a voice sample**, select a member, listen to a clean single-speaker WAV, confirm, then submit. The hub stores model-specific embeddings in SQLite, not the enrollment audio. Remove samples there to revoke them. Secure the database, backups, admin access and any separate collector recordings.
-3. For paired verification configure mTLS, set `direct_ws_wake_probe: true` in the private satellite substitutions and `verify_wake_speaker: true` on the matching hub node. Enroll separate examples of normal commands **and** the short wake phrase. Neither pre-wake uploads nor NAS storage are required. The winner sends up to 1.6 seconds of recent audio only when requested. A missing or unverified probe (including a button start) cannot unlock a profile. A clear disagreement or loss of a verified speaker stops the request; wake again and give the complete instruction. With the option off, command-only recognition is still available. Recheck registration and rejection when changing model versions. Recordings and synthesized voices can spoof voice recognition; do not use this to remove guard restrictions.
+2. A mapped HA chat uses its authenticated user, not a spoken name. To recognize voices on `nodelink`, configure a local provider. `spectral` is a lightweight baseline, not strong authentication. For an optional offline model see [speaker setup](voiceprint.md). Enroll only after permission and testing: **Member voiceprints → Enroll a voice sample**, select a member, listen to a clean single-speaker WAV, confirm, then submit. The hub stores model-specific embeddings in SQLite, not the enrollment audio. Remove samples there to revoke them. Secure the database, backups, admin access and any separate collector recordings.
+3. For paired verification configure mTLS, set `hub_wake_probe: true` in the private satellite substitutions and `verify_wake_speaker: true` on the matching hub node. Enroll separate examples of normal commands **and** the short wake phrase. Neither pre-wake uploads nor NAS storage are required. The winner sends up to 1.6 seconds of recent audio only when requested. A missing or unverified probe (including a button start) cannot unlock a profile. A clear disagreement or loss of a verified speaker stops the request; wake again and give the complete instruction. With the option off, command-only recognition is still available. Recheck registration and rejection when changing model versions. Recordings and synthesized voices can spoof voice recognition; do not use this to remove guard restrictions.
 4. “Remind me” targets the verified speaker's personal mobile device, **not** the current room. “Remind me when I get home” uses a transition on that member's bound tracker. Explicit timers, room announcements and authorized household announcements are separate. For another recipient give their exact display name; restrictions still apply. If the intended member or destination cannot be verified, do not work around the denial by sharing a phone or granting wider access.
 5. Before enabling a new model verify each member, guests, two different people alternating at the same node, a missing phone and a revoked profile. Test a non-sensitive reminder and confirm only the intended device receives it. Keep test recordings, evaluation manifests and weights outside Git, including any private configuration repository.
 
@@ -82,11 +82,9 @@ Run `go run ./cmd/voiceprint-eval -config-dir "$WORK/config" -manifest "$WORK/re
 
 Test each member across days with a fresh wake phrase **and** command, plus strangers and mixed-speaker pairs. Do not assign truth labels from the detector, ASR, a claimed name or the hub's decision. Repeated PCM and shared enrollment/test groups invalidate the run. A wrong-person acceptance or missing known/unknown/handoff class returns nonzero. A clean exit does **not** certify accuracy: review correct and rejected counts for each role, including children, and require independent evidence before use. Do not tune on the final test set.
 
-## 2. Generate LAN PKI (for `direct_ws` Satellites)
+## 2. Generate LAN PKI (for `nodelink` Satellites)
 
-Skip this step if you only use native Home Assistant Assist satellites over the HACS bridge.
-
-For `direct_ws` (`wss://<haos-ip>:8443/ws/node`) with ECDSA P-384 mTLS (hybrid-PQ / P-384+ KEX, no P-256) and optional zero-eFuse RSA-3072 signed OTA:
+For `nodelink` (`wss://<haos-ip>:8443/ws/node`) with ECDSA P-384 mTLS (hybrid-PQ / P-384+ KEX, no P-256) and optional zero-eFuse RSA-3072 signed OTA:
 
 ```sh
 ./scripts/gen-node-pki.sh \
@@ -104,41 +102,38 @@ Place `ca.crt`, `server.crt`, and `server.key` in `<private-config>/certs/` (mou
 
 1. In Home Assistant **Settings → Apps (Add-ons) → Repositories**, add `https://github.com/jackjinke/ha-family-agent` (or sync `family_agent/` as a local add-on during private development).
 2. Install **HA Family Agent**. Prebuilt multi-arch images are pulled directly—zero compilation runs on HAOS.
-3. Copy `<private-config>/` (and `certs/` if using `direct_ws`) into `/addon_configs/<slug>/` on the HAOS host (mounted read-only at `/config`).
+3. Copy `<private-config>/` (and `certs/`) into `/addon_configs/<slug>/` on the HAOS host (mounted read-only at `/config`).
 4. Open the Add-on **Configuration** tab, keep `config_dir: /config`, enter `api_token`, optional `node_token`, `llm_api_key`, and `speech_api_key`, then start the Add-on.
-5. Check Add-on logs for `family agent listening` and `Assist pipeline safety check passed`.
+5. Check Add-on logs for `family agent listening`.
 
 ---
 
-## 4. Install the HACS Integration & Configure Assist
+## 4. Install the HACS Integration & Configure Exposure / Areas
 
 1. In **HACS**, add `https://github.com/jackjinke/ha-family-agent` as a custom **Integration** repository, install **HA Family Agent**, and restart Home Assistant Core.
 2. In **Settings → Devices & services → Add integration**, select **HA Family Agent**:
    - Hub URL: `http://<addon-hostname>:8099` (from the Add-on Info page; no public port mapping needed).
    - Bearer token: the `api_token` set in the Add-on Configuration tab.
 3. **Optional runtime MCP servers & collector**: open **Configure** on the **HA Family Agent** integration entry to add/remove HTTP MCP servers (persisted in Hub SQLite and hot-reloaded without restarting the Add-on) or enable the opt-in wake audio collector (Local, WebDAV, or SMB3 via `smbprotocol` declared in `manifest.json`).
-4. In **Settings → Voice assistants**, create or edit an Assist pipeline:
-   - Conversation agent, STT, and TTS: **HA Family Agent**.
-   - Disable **Prefer handling commands locally** (`prefer_local_intents: false`).
-   - Keep denied entities (`lock`, `cover`, `camera`, `alarm_control_panel`, `hassio`, `update`) unexposed to Assist and avoid conflicting sentence-trigger automations.
+4. **Configure declarative entity exposure**: in `ha-policy.yaml`, list the domains and entities visible to the hub under `exposed_domains` and `exposed_entities` (plus optional `denied_entities`). Exposure is fail-closed—no Home Assistant Assist pipeline or Assist entity-exposure toggles are used.
 5. **Assign satellite areas**: in **Settings → Devices & services → ESPHome**, assign each voice satellite device to its physical Home Assistant **Area**. The Hub resolves each satellite's live HA Area dynamically via `HomeSnapshot` and applies it automatically to prompt location, room memory scopes, `/api/v1/nodes`, and `turn_audit`.
 
 ---
 
-### Collect direct commands and follow-ups (optional)
+### Collect `nodelink` commands and follow-ups (optional)
 
-Update both the Add-on and the HACS integration, then restart Core to load the integration. Enable the integration's collector and select a private destination. In `nodes.yaml`, set `collect_direct_turns: true` **only on consenting nodes** and restart the Add-on. The default is `false`; no new satellite firmware or storage credentials on the hub are needed. Use a trusted internal network or TLS for the bridge: the Add-on bearer token can subscribe to live command audio from opted-in nodes.
+Update both the Add-on and the HACS integration, then restart Core to load the integration. Enable the integration's collector and select a private destination. In `nodes.yaml`, set `collect_turns: true` **only on consenting nodes** and restart the Add-on. The default is `false`; no new satellite firmware or storage credentials on the hub are needed. Use a trusted internal network or TLS for the bridge: the Add-on bearer token can subscribe to live command audio from opted-in nodes.
 
 Each submitted command, including each follow-up, produces a `_command.wav` and a matching `_interaction.json` under `<node_id>/<UTC date>/`. Check `parent_turn_id` to follow a prompt and answer, and `hub_conversation_id` for the conversation the hub actually used. A wake-only cue has a trace but no command WAV. The collector retains valid audio even on speech recognition errors; it does not record abandoned listening windows. WAVs over 2 MiB are skipped, not truncated. Check `command_capture_skipped` and the collector storage error sensor.
 
 These files can contain private speech and replies. Limit access and set a retention policy on the destination. Disabling the integration collector stops new collection; it does not delete existing files. There is no backfill after a disconnection or a storage outage. Pre-wake uploads remain a separate firmware option.
 
-## 5. Flash ESP32-S3 Satellite Firmware (Optional `direct_ws`)
+## 5. Flash ESP32-S3 Satellite Firmware (`nodelink`)
 
 See [`firmware/README.md`](../firmware/README.md) for board wiring, encrypted OTA, and Flash cue details. Quick steps:
 
 1. Copy `firmware/examples/node.example.yaml` into a private ESPHome folder and point `!include` / `firmware_components_path` to a pinned checkout of this repo.
-2. Set `device_name`, `node_id`, `wake_phrase_label`, `wake_model_path`, and `secrets.yaml` (`wifi_ssid`, `wifi_password`, `api_encryption_key`, optional `direct_ws_token`).
+2. Set `device_name`, `node_id`, `hub_url`, `wake_phrase_label`, `wake_model_path`, and `secrets.yaml` (`wifi_ssid`, `wifi_password`, `api_encryption_key`, optional `hub_token`).
 3. **Built-in Flash audio cues (`local_cue`)**:
    - The `proximity_wake` component automatically compiles two soft, zero-RAM non-verbal earcons into ESP32 Flash `.rodata`: `thinking` (gentle two-note drop played at `thinking_grace_ms`) and a fallback `wake_ack` chime.
    - Optionally add a `proximity_wake: cues:` map pointing to local 16-bit PCM WAV files (`wake_ack`, `checking_device`, `checking_info`, or a custom `thinking` clip). ESPHome trims dead silence and bakes them into Flash at compile time; the satellite advertises `local_cues` on `hello`, and the Hub triggers them with a ~90-byte `local_cue` control frame instead of streaming WAV audio over Wi-Fi.
@@ -157,14 +152,15 @@ Follow [`wakeword/README.md`](../wakeword/README.md) starting from `wakeword/rec
 
 ---
 
-For a `direct_ws` node with a local scalar model, you can set `personal_wake_path: models/personal.local.json` in the private overlay. Use the [calibrated bank format](../firmware/README.md#personal-wake-matching-optional-direct_ws). One scalar model remains active; this does not authenticate anyone or enable recording. Validate the configuration and compile locally. Before changing the running node, check signed-image rollback and test mute, wake, playback, rearm and latency on hardware. Clearing the option and rebuilding restores stock wake behavior. Protect every image and build directory as private voice-derived data.
+For a `nodelink` node with a local scalar model, you can set `personal_wake_path: models/personal.local.json` in the private overlay. Use the [calibrated bank format](../firmware/README.md#personal-wake-matching-optional). One scalar model remains active; this does not authenticate anyone or enable recording. Validate the configuration and compile locally. Before changing the running node, check signed-image rollback and test mute, wake, playback, rearm and latency on hardware. Clearing the option and rebuilding restores stock wake behavior. Protect every image and build directory as private voice-derived data.
 
-For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a private `wake_v8_model_path` alongside the scalar manifest. Only the scalar detector can initiate a conversation in this mode. Compare held-out speech by speaker group, continuous ambient incidents and near misses, and measure on-device latency, audio loss and heap headroom before moving to `active` on `direct_ws`. Do not reuse scalar thresholds, treat a child-head detection as enrollment or assume a successful build proves real-time performance. See [firmware options](../firmware/README.md#optional-v8-wake-model).
+For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a private `wake_v8_model_path` alongside the scalar manifest. Only the scalar detector can initiate a conversation in this mode. Compare held-out speech by speaker group, continuous ambient incidents and near misses, and measure on-device latency, audio loss and heap headroom before moving to `active`. Do not reuse scalar thresholds, treat a child-head detection as enrollment or assume a successful build proves real-time performance. See [firmware options](../firmware/README.md#optional-v8-wake-model).
 
 ## 7. Post-Deployment Verification Checklist
 
-- **Add-on logs**: `Assist pipeline safety check passed` and (for `direct_ws`) `direct_ws node connected node_id=<id> mtls=true`.
-- **Ingress UI** (Home Assistant sidebar → **Family Agent**): healthy status, zero pipeline safety warnings, `/api/v1/nodes` showing each satellite's live HA Area.
+- **Add-on logs**: `family agent listening` and `nodelink node connected node_id=<id> mtls=true`.
+- **Ingress UI** (Home Assistant sidebar → **Family Agent**): healthy status (`Hub Health: ok`) and `/api/v1/nodes` showing each node's live HA Area.
+
 - **Voice smoke test**:
   1. Say your wake word + command continuously (verify no mid-sentence `wake_ack` interruption and soft `thinking` chime if LLM exceeds 1 s).
   2. Say only your wake word and pause ~1.3 s (verify instant Flash `wake_ack` and immediate follow-up listening).

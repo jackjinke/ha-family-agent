@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
+
 
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
@@ -29,6 +31,7 @@ class ProximityWake : public Component {
   Trigger<> *get_on_ready_trigger() { return &this->ready_; }
   Trigger<> *get_on_wake_yield_trigger() { return &this->wake_yield_; }
   Trigger<> *get_on_capture_end_trigger() { return &this->capture_end_; }
+  Trigger<> *get_on_announce_start_trigger() { return &this->announce_start_; }
   Trigger<> *get_on_playback_start_trigger() { return &this->playback_start_; }
   Trigger<> *get_on_playback_stop_trigger() { return &this->playback_stop_; }
   Trigger<> *get_on_turn_idle_trigger() { return &this->turn_idle_; }
@@ -65,6 +68,7 @@ class ProximityWake : public Component {
   bool ws_connected() const;
   bool is_configured() const { return true; }
   bool is_active() const { return this->phase_ != Phase::IDLE; }
+  bool is_announcing() const { return this->phase_ == Phase::ANNOUNCING; }
   bool is_candidate_claim() const { return this->phase_ == Phase::CLAIMING && this->claim_is_candidate_; }
   bool was_candidate_wake() const { return this->claim_is_candidate_; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
@@ -76,7 +80,7 @@ class ProximityWake : public Component {
   }
 
  private:
-  enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED };
+  enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED, ANNOUNCING };
   enum class Vad : uint8_t { QUIET, SPEECH, END, WAKE_ONLY, NO_SPEECH, OVERFLOW };
   struct LocalCue {
     std::string name;
@@ -94,6 +98,11 @@ class ProximityWake : public Component {
   };
 
   void handle_message_(JsonObject root);
+  void handle_announce_message_(std::string_view type, JsonObject root);
+  void send_announce_ack_(const char *announce_id, const char *status);
+  void finish_announce_(const char *status);
+  bool check_announce_timeout_(uint32_t now);
+  void finish_playback_result_(const char *status);
   void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe = false);
   void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe);
   uint32_t stop_capture_();
@@ -133,8 +142,14 @@ class ProximityWake : public Component {
   uint32_t active_generation_{0};
   std::string lease_id_;
   std::string turn_id_;
+  std::string announce_id_;
   std::string hub_conversation_id_;
+  static constexpr uint32_t ANNOUNCE_INACTIVITY_TIMEOUT_MS = 8000;
+  float saved_volume_{0.0f};
+  bool saved_volume_valid_{false};
+  uint32_t announce_last_activity_ms_{0};
   Phase phase_{Phase::IDLE};
+
   uint32_t claim_sent_at_{0};
   bool gentle_vad_for_claim_{false};
   bool claim_is_candidate_{false};
@@ -197,28 +212,14 @@ class ProximityWake : public Component {
   bool continue_conversation_{false};
   bool played_audio_{false};
   bool played_reply_{false};
-#else
-  void feed_audio(const uint8_t *, size_t) {}
-  bool claim_wake(const std::string &, bool = false, bool = false) { return false; }
-  void listen_for_wake_probe(bool) {}
-  bool start_follow_up() { return false; }
-  void on_cancel(const char * = "key1_cancel") {}
-  void on_playback_done(const char *) {}
-  bool ws_connected() const { return false; }
-  bool is_configured() const { return false; }
-  bool is_active() const { return false; }
-  bool is_candidate_claim() const { return false; }
-  bool was_candidate_wake() const { return false; }
-  bool follow_up_armed() const { return false; }
-  bool permits_rearm() const { return true; }
-  bool has_recent_voice(bool = false) const { return true; }
- private:
 #endif
   Trigger<> wake_grant_;
   Trigger<> ready_;
   Trigger<> wake_yield_;
   Trigger<> capture_end_;
+  Trigger<> announce_start_;
   Trigger<> playback_start_;
+
   Trigger<> playback_stop_;
   Trigger<> turn_idle_;
 };

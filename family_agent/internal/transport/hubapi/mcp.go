@@ -1,4 +1,5 @@
-package habridge
+package hubapi
+
 
 import (
 	"net/http"

@@ -43,7 +43,7 @@
       },
       "collector": {
         "title": "语音卫星采集器",
-        "description": "默认关闭。启用后，采集器会存储语音卫星上传的唤醒前音频，并记录卫星的指令音频、转写、回复、工具调用和耗时。对于在中枢上允许采集的直连卫星，也会记录后续对话的音频和详情。不会记录手机或浏览器发起的 Assist 会话。请选择访问受限的存储位置。",
+        "description": "默认关闭。启用后，采集器会存储节点上传的唤醒前音频，并记录在中枢上启用采集（`collect_turns: true`）的 nodelink 节点的指令与追问音频、转写、回复、工具调用和耗时。请选择访问受限的存储位置。",
         "data": {
           "collector_enabled": "启用语音卫星录音",
           "collector_backend": "存储方式"
@@ -93,15 +93,10 @@
     "sensor": {
       "collector_wake_uploads": {"name": "已接收的唤醒录音"},
       "collector_near_miss_uploads": {"name": "已接收的近阈值录音"},
-      "collector_interactions": {"name": "已记录的卫星交互"},
-      "collector_command_recordings": {"name": "已录制的卫星指令"},
+      "collector_interactions": {"name": "已记录的节点交互"},
+      "collector_command_recordings": {"name": "已录制的节点指令"},
       "collector_last_storage_error": {"name": "采集器最近一次存储错误"}
     }
-  },
-  "issues": {
-    "pipeline_safety": {
-      "title": "HA Family Agent 未能确认 Assist 配置安全",
-      "description": "请检查 Assist 流水线和实体公开设置。Assist 的原生命令处理可能绕过 HA Family Agent 中枢。\n\n{warnings}"
-    }
   }
+
 }

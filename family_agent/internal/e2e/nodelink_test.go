@@ -24,7 +24,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/nodelink"
 )
 
 func synthHarmonicPCM16(sampleRate, durationMS int, freqs []float64) []byte {
@@ -95,7 +95,7 @@ func readAudioFramesUntilTurnDone(t *testing.T, conn *websocket.Conn) ([]map[str
 }
 
 func TestDirectWSMultiNodeArbitrationFollowUpAndStaleGeneration(t *testing.T) {
-	results := writeArtifact(t, "direct_ws arbitration, chunked audio, strict ACK ownership, follow-up continuation, Key1 cancel, and stale-generation fence", map[string]any{})
+	results := writeArtifact(t, "nodelink arbitration, chunked audio, strict ACK ownership, follow-up continuation, Key1 cancel, and stale-generation fence", map[string]any{})
 
 	slowBlock := make(chan struct{})
 	h := newTestHub(t, hubOptions{
@@ -132,7 +132,7 @@ func TestDirectWSMultiNodeArbitrationFollowUpAndStaleGeneration(t *testing.T) {
 	h.voice.SetBehavior(speech.FakeBehavior{Transcript: "今天北京天气怎么样？", SynthesizeWAV: longReplyWAV})
 	samplePCM := synthHarmonicPCM16(16000, 300, []float64{220, 660})
 
-	dws := direct_ws.NewServer(direct_ws.Deps{
+	dws := nodelink.NewServer(nodelink.Deps{
 		Nodes:    h.nodes,
 		Identity: h.identity,
 		Brain:    h.brain,
@@ -148,7 +148,7 @@ func TestDirectWSMultiNodeArbitrationFollowUpAndStaleGeneration(t *testing.T) {
 
 	// 1. Auth rejection: missing token and mismatched node token fail closed with 401.
 	if _, resp, err := dialDirectWS(t, srv.URL, sofa, ""); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for missing direct_ws token, got err=%v resp=%v", err, resp)
+		t.Fatalf("expected 401 for missing nodelink token, got err=%v resp=%v", err, resp)
 	}
 	if _, resp, err := dialDirectWS(t, srv.URL, sofa, "tok-dining"); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for cross-node token, got err=%v resp=%v", err, resp)
@@ -336,7 +336,7 @@ func TestDirectWSMultiNodeArbitrationFollowUpAndStaleGeneration(t *testing.T) {
 }
 
 func TestDirectWSSecurityAndFailureControls(t *testing.T) {
-	results := writeArtifact(t, "direct_ws security & liveness: no transcript override, TTS failure aborts turn, silent satellite lease expires", map[string]any{})
+	results := writeArtifact(t, "nodelink security & liveness: no transcript override, TTS failure aborts turn, silent satellite lease expires", map[string]any{})
 
 	h := newTestHub(t, hubOptions{
 		configure: func(cfg *config.Bundle) {
@@ -359,7 +359,7 @@ func TestDirectWSSecurityAndFailureControls(t *testing.T) {
 	fakeClock := func() time.Time { return time.Unix(0, clockUnixNano.Load()) }
 	h.nodes.SetClock(fakeClock)
 
-	dws := direct_ws.NewServer(direct_ws.Deps{
+	dws := nodelink.NewServer(nodelink.Deps{
 		Nodes:    h.nodes,
 		Identity: h.identity,
 		Brain:    h.brain,
@@ -391,14 +391,14 @@ func TestDirectWSSecurityAndFailureControls(t *testing.T) {
 	}
 	results["transcript_override_blocked"] = true
 
-	// 1b. WAV-wrapped binary frame rejected at direct_ws boundary so ASR and identity always see canonical raw PCM16.
+	// 1b. WAV-wrapped binary frame rejected at nodelink boundary so ASR and identity always see canonical raw PCM16.
 	must(t, sofaConn.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 11, "snr_db": 25.0}))
 	grantWAV := readWSMsgOfType(t, sofaConn, "wake_grant")
 	must(t, sofaConn.WriteMessage(websocket.BinaryMessage, speech.WrapPCM16AsWAV(synthHarmonicPCM16(16000, 120, []float64{300}), 16000)))
 	must(t, sofaConn.WriteJSON(map[string]any{"type": "audio_end", "turn_id": grantWAV["turn_id"]}))
 	errWAV := readWSMsgOfType(t, sofaConn, "error")
 	if errWAV["code"] != "invalid_audio_format" {
-		t.Fatalf("expected invalid_audio_format when WAV header sent over direct_ws, got %+v", errWAV)
+		t.Fatalf("expected invalid_audio_format when WAV header sent over nodelink, got %+v", errWAV)
 	}
 	results["wav_container_rejected"] = true
 
@@ -588,7 +588,8 @@ func TestVoiceprintSpeakerIsolationAmbiguousAndConfirmedCuration(t *testing.T) {
 	childPCM := synthHarmonicPCM16(16000, 500, []float64{360, 1080, 2700})
 	strangerPCM := synthHarmonicPCM16(16000, 500, []float64{2100, 4300, 6100})
 
-	// Enroll via authenticated habridge HTTP API (testing WAV auto-normalization too!).
+	// Enroll via authenticated hubapi HTTP API (testing WAV auto-normalization too!).
+
 	bridgeSrv := httptest.NewServer(h.bridge.Handler())
 	t.Cleanup(bridgeSrv.Close)
 
@@ -638,8 +639,8 @@ func TestVoiceprintSpeakerIsolationAmbiguousAndConfirmedCuration(t *testing.T) {
 		t.Fatalf("expected stranger to stay unverified, got %+v", spStranger)
 	}
 
-	// Verify over direct_ws: ASR and voiceprint derive from the exact same captured PCM.
-	dws := direct_ws.NewServer(direct_ws.Deps{
+	// Verify over nodelink: ASR and voiceprint derive from the exact same captured PCM.
+	dws := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
 		Language: "zh-CN", NodeTokens: map[string]string{study: "tok-study"},
 	})
@@ -720,7 +721,7 @@ func TestDirectWSWakeOnlyInstantAckAndFollowUp(t *testing.T) {
 		rounds: []llm.ScriptedRound{textRound("书房灯已经打开。")},
 	})
 	must(t, h.voice.WarmPlaceholders(h.ctx))
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
 		NodeTokens: map[string]string{sofa: "tok-sofa"},
 	})
@@ -779,7 +780,7 @@ func TestDirectWSLocalCueBypassesNetworkAudio(t *testing.T) {
 	// Simulate slow HA tool call (> GraceMS) so both thinking earcon and slow-tool cue fire.
 	h.home.SetServiceHook(nil)
 	must(t, h.voice.WarmPlaceholders(h.ctx))
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
 		NodeTokens: map[string]string{sofa: "tok-sofa"},
 	})
@@ -881,7 +882,7 @@ func TestDirectWSFastToolSkipsSpokenPlaceholder(t *testing.T) {
 		time.Sleep(60 * time.Millisecond)
 		return nil
 	})
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en",
 		NodeTokens: map[string]string{sofa: "tok-sofa"},
 	})
@@ -950,14 +951,14 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 		},
 	})
 	tr := &fakeWakeTranscriber{}
-	verifier, err := direct_ws.NewPatternWakeVerifier(tr, h.home, config.WakeVerifyConfig{
+	verifier, err := nodelink.NewPatternWakeVerifier(tr, h.home, config.WakeVerifyConfig{
 		Enabled:                 true,
 		AcceptedPatterns:        []string{`hey\s*agent|heyagent`},
 		TimeoutMS:               500,
 		RequireWhenMediaPlaying: true,
 	})
 	must(t, err)
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en",
 		NodeTokens:   map[string]string{sofa: "tok-sofa"},
 		WakeVerifier: verifier,
@@ -993,7 +994,7 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 	}
 
 	// 4. Confident with TV off -> grants without a Stage 2 probe.
-	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "off"}, false)
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "off"})
 	beforeCalls := tr.calls.Load()
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 4, "confidence": "confident"}))
 	g := readWSMsgOfType(t, ws, "wake_grant", "wake_need_probe", "wake_yield")
@@ -1011,7 +1012,7 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 	must(t, ws.WriteJSON(map[string]any{"type": "playback_ack", "turn_id": g["turn_id"], "generation": g["generation"], "status": "completed"}))
 
 	// 6. Confident with TV playing (unmuted) -> Stage 2 runs: mismatch yields, error fails open.
-	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "playing", Attributes: map[string]any{"is_volume_muted": false, "volume_level": 0.4}}, false)
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "playing", Attributes: map[string]any{"is_volume_muted": false, "volume_level": 0.4}})
 	tr.setResult("movie dialog", nil)
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 5, "confidence": "confident", "pcm16_b64": probeB64}))
 	if y := readWSMsgOfType(t, ws, "wake_yield"); y["reason"] != "stage2_rejected" {
@@ -1049,8 +1050,8 @@ func TestDirectWSStage2WakeVerifyAndLocalAck(t *testing.T) {
 	results["grant_without_probe"] = g
 
 	// 9. Art mode active -> skips Stage 2 even if media_player reports "on".
-	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "on"}, false)
-	h.home.SetEntity(homebus.EntityState{EntityID: "switch.living_tv_art_mode", State: "on"}, false)
+	h.home.SetEntity(homebus.EntityState{EntityID: "media_player.living_tv", State: "on"})
+	h.home.SetEntity(homebus.EntityState{EntityID: "switch.living_tv_art_mode", State: "on"})
 	beforeCalls = tr.calls.Load()
 	must(t, ws.WriteJSON(map[string]any{"type": "wake_claim", "node_id": sofa, "claim_id": 9, "confidence": "confident"}))
 	if m := readWSMsgOfType(t, ws, "wake_grant", "wake_need_probe", "wake_yield"); m["type"] != "wake_grant" {
@@ -1092,7 +1093,7 @@ func TestDirectWSSilentDismissalAndLocalThinking(t *testing.T) {
 		},
 	})
 	must(t, h.voice.WarmPlaceholders(h.ctx))
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "zh-CN",
 		NodeTokens: map[string]string{sofa: "tok-sofa"},
 	})
@@ -1149,7 +1150,7 @@ func TestDirectWSThinkingPulseOnSlowLLM(t *testing.T) {
 		}},
 	})
 	h.brain.SetThinkingPulse(30*time.Millisecond, 40*time.Millisecond)
-	srv := direct_ws.NewServer(direct_ws.Deps{
+	srv := nodelink.NewServer(nodelink.Deps{
 		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice, Language: "en-US",
 		NodeTokens: map[string]string{sofa: "tok-sofa"},
 	})

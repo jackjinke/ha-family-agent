@@ -14,7 +14,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,7 +32,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/hubapi"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/web"
 )
 
@@ -62,16 +64,44 @@ type hubOptions struct {
 	configure func(*config.Bundle)
 	rounds    []llm.ScriptedRound
 	curation  []string
-	bridge    func(*habridge.Deps)
+	bridge    func(*hubapi.Deps)
 }
 
-// homeFixture keeps the egress fake intact except for scenario-specific latency,
-// subscription readiness, and an injected lack of volume control.
+type recordedAnnouncement struct {
+	NodeID    string
+	Message   string
+	VolumePct int
+}
+
+type fakeAnnouncer struct {
+	mu            sync.RWMutex
+	announcements []recordedAnnouncement
+}
+
+func (a *fakeAnnouncer) Announce(ctx context.Context, nodeID, message string, volumePct int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.announcements = append(a.announcements, recordedAnnouncement{
+		NodeID: nodeID, Message: message, VolumePct: volumePct,
+	})
+	return nil
+}
+
+func (a *fakeAnnouncer) Recorded() []recordedAnnouncement {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return slices.Clone(a.announcements)
+}
+
+// homeFixture keeps the egress fake intact except for scenario-specific latency
+// and subscription readiness.
 type homeFixture struct {
 	*homebus.MemHome
 	beforeGetState func(context.Context, string) error
 	subscribed     chan struct{}
-	noAttenuation  bool
 }
 
 func (f *homeFixture) GetState(ctx context.Context, id string) (homebus.EntityState, bool, error) {
@@ -81,13 +111,6 @@ func (f *homeFixture) GetState(ctx context.Context, id string) (homebus.EntitySt
 		}
 	}
 	return f.MemHome.GetState(ctx, id)
-}
-
-func (f *homeFixture) Announce(ctx context.Context, entity, text string, volume int) error {
-	if f.noAttenuation && volume < 100 {
-		return homebus.ErrVolumeAttenuationUnsupported
-	}
-	return f.MemHome.Announce(ctx, entity, text, volume)
 }
 
 func (f *homeFixture) SubscribeEvents(ctx context.Context) (<-chan homebus.Event, error) {
@@ -107,6 +130,7 @@ type testHub struct {
 	db        *store.DB
 	dbPath    string
 	home      *homeFixture
+	announcer *fakeAnnouncer
 	model     *llm.FakeClient
 	voice     *speech.FakeProvider
 	identity  *identity.StoreResolver
@@ -116,7 +140,7 @@ type testHub struct {
 	guard     *tools.HAGuard
 	registry  *tools.DefaultRegistry
 	brain     *brain.TurnEngine
-	bridge    *habridge.Server
+	bridge    *hubapi.Server
 	tz        *time.Location
 }
 
@@ -145,9 +169,10 @@ func newTestHub(t *testing.T, opts ...hubOptions) *testHub {
 	must(t, err)
 	h := &testHub{
 		ctx: ctx, cfg: cfg, db: db, dbPath: path, tz: tz,
-		home:  &homeFixture{MemHome: homebus.NewMemHome()},
-		model: llm.NewFakeClient(rounds, curation),
-		voice: speech.NewFakeProvider(cfg.Hub.Speech.Placeholder.Phrases),
+		home:      &homeFixture{MemHome: homebus.NewMemHome()},
+		announcer: &fakeAnnouncer{},
+		model:     llm.NewFakeClient(rounds, curation),
+		voice:     speech.NewFakeProvider(cfg.Hub.Speech.Placeholder.Phrases),
 	}
 	h.identity = identity.NewStoreResolver(db, cfg.Members)
 	must(t, h.identity.SeedFromConfig(ctx))
@@ -155,15 +180,15 @@ func newTestHub(t *testing.T, opts ...hubOptions) *testHub {
 	must(t, h.nodes.SeedFromConfig(ctx))
 	h.memory = memory.NewSQLiteStore(db, h.model, cfg.Hub.Memory)
 	t.Cleanup(func() { closeFixture(t, h.memory) })
-	h.scheduler = scheduler.NewSQLiteEngine(db, h.nodes, h.home, h.voice, tz)
+	h.scheduler = scheduler.NewSQLiteEngine(db, h.nodes, h.home, h.announcer, tz)
 	h.guard, err = tools.NewHAGuard(cfg.HAPolicy, h.home)
 	must(t, err)
 	h.registry = tools.NewDefaultRegistry(db, h.guard, h.home, h.memory, h.scheduler, tz, nil)
 	h.brain = brain.NewTurnEngine(db, h.memory, h.registry, h.model, h.voice, cfg.Hub, tz)
-	deps := habridge.Deps{
+	deps := hubapi.Deps{
 		DB: db, Nodes: h.nodes, Identity: h.identity, Memory: h.memory,
-		Scheduler: h.scheduler, Brain: h.brain, Speech: h.voice, Bus: h.home,
-		DeniedDomains: h.guard.DeniedDomains(), APIToken: bridgeToken, IngressUI: web.NewHandler(),
+		Scheduler: h.scheduler, Brain: h.brain, Bus: h.home,
+		APIToken: bridgeToken, IngressUI: web.NewHandler(),
 		IsTrustedIngressPeer: func(string) bool { return false },
 	}
 	for _, opt := range opts {
@@ -171,12 +196,12 @@ func newTestHub(t *testing.T, opts ...hubOptions) *testHub {
 			opt.bridge(&deps)
 		}
 	}
-	h.bridge = habridge.NewServer(deps)
-	h.entity("light.living_main", "living_room", "off", true)
-	h.entity("light.study_main", "study", "off", true)
-	h.entity("light.kids_main", "kids_room", "off", true)
-	h.entity("climate.living_main", "living_room", "cool", true)
-	h.entity("fan.kids_main", "kids_room", "off", true)
+	h.bridge = hubapi.NewServer(deps)
+	h.entity("light.living_main", "living_room", "off")
+	h.entity("light.study_main", "study", "off")
+	h.entity("light.kids_main", "kids_room", "off")
+	h.entity("climate.living_main", "living_room", "cool")
+	h.entity("fan.kids_main", "kids_room", "off")
 	return h
 }
 
@@ -201,8 +226,8 @@ func haUser(member string) string {
 	return "ha-" + member
 }
 
-func (h *testHub) entity(id, area, state string, exposed bool) {
-	h.home.SetEntity(homebus.EntityState{EntityID: id, AreaID: area, State: state}, exposed)
+func (h *testHub) entity(id, area, state string) {
+	h.home.SetEntity(homebus.EntityState{EntityID: id, AreaID: area, State: state})
 }
 
 func (h *testHub) actor(t *testing.T, nodeID, member, turnID string) (domain.NodeProfile, domain.SpeakerContext) {
@@ -222,7 +247,7 @@ func (h *testHub) directInput(t *testing.T, nodeID, member, transcript, continua
 	t.Helper()
 	profile, speaker := h.actor(t, nodeID, member, "")
 	return brain.TurnInput{
-		Node: profile, Speaker: speaker, Transcript: transcript, TransportMode: "direct_ws",
+		Node: profile, Speaker: speaker, Transcript: transcript, TransportMode: "nodelink",
 		HubConversationID: continuationID, ContinuationVerified: continuationID != "",
 	}
 }
@@ -418,7 +443,7 @@ type wireTurn struct {
 	Status       brain.GenerationStatus `json:"status"`
 }
 
-func streamTurn(t *testing.T, server *httptest.Server, in habridge.TurnRequest) []wireEvent {
+func streamTurn(t *testing.T, server *httptest.Server, in hubapi.TurnRequest) []wireEvent {
 	t.Helper()
 	return readSSE(t, request(t, server, http.MethodPost, "/api/v1/turn/stream", in, true, false))
 }
@@ -635,12 +660,11 @@ func (h *testHub) silentStateLease(t *testing.T, ttl, toolDuration time.Duration
 
 func (h *testHub) expectAnnouncement(t *testing.T, nodeID string, index int, message string, volume int) {
 	t.Helper()
-	profile, ok := h.nodes.Profile(nodeID)
-	if !ok {
+	if _, ok := h.nodes.Profile(nodeID); !ok {
 		t.Fatalf("unknown announcement node %q", nodeID)
 	}
-	got := h.home.RecordedAnnouncements()
-	want := homebus.Announcement{AssistEntityID: profile.AssistEntityID, Message: message, VolumePct: volume}
+	got := h.announcer.Recorded()
+	want := recordedAnnouncement{NodeID: nodeID, Message: message, VolumePct: volume}
 	if len(got) != index+1 || got[index] != want {
 		t.Fatalf("announcement %d: want %+v, got %+v", index, want, got)
 	}
@@ -672,7 +696,7 @@ func (h *testHub) restartScheduler(t *testing.T, clock func() time.Time) {
 	h.db = reopened
 	h.nodes = node.NewHubManager(reopened, h.home, h.cfg.Nodes, h.tz)
 	h.nodes.SetClock(clock)
-	h.scheduler = scheduler.NewSQLiteEngine(reopened, h.nodes, h.home, h.voice, h.tz)
+	h.scheduler = scheduler.NewSQLiteEngine(reopened, h.nodes, h.home, h.announcer, h.tz)
 	h.scheduler.SetClock(clock)
 }
 
@@ -693,22 +717,11 @@ func (h *testHub) startScheduler(t *testing.T) {
 	await(t, waitCtx, h.home.subscribed, "scheduler HA subscription")
 }
 
-func (h *testHub) checkBridgeAudio(t *testing.T, server *httptest.Server, uncached string) map[string]int {
+func (h *testHub) checkAudioNormalization(t *testing.T) map[string]int {
 	t.Helper()
-	want := h.cfg.Hub.Speech.Placeholder.Phrases["checking_info"]
-	if want == "" {
-		t.Fatal("example config did not define the requested placeholder")
-	}
 	sizes := make(map[string]int)
-	for _, sample := range []struct{ text, cache string }{{want, "hit"}, {uncached, "miss"}} {
-		res := request(t, server, http.MethodPost, "/api/v1/tts", map[string]string{"text": sample.text}, true, false)
-		body := readBody(t, res, http.StatusOK)
-		if ct, cache := res.Header.Get("Content-Type"), res.Header.Get("X-Placeholder-Cache"); ct != "audio/wav" || cache != sample.cache {
-			t.Fatalf("TTS %q: Content-Type=%q cache=%q; want audio/wav and %s", sample.text, ct, cache, sample.cache)
-		}
-		sizes[sample.cache+"_pcm_bytes"] = len(validateWAV(t, body))
-	}
 	normalized, err := speech.NormalizeWAVTo16kMonoPCM16(wavFixture(24000, 2, 240))
+
 	must(t, err)
 	pcm := validateWAV(t, normalized)
 	if len(pcm) != 320 { // 10 ms at 16 kHz, 2 bytes per frame.

@@ -25,7 +25,7 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/nodelink"
 )
 
 func generateTestPKI(t *testing.T, dir string) (caCertPath, serverCertPath, serverKeyPath, clientCertPath, clientKeyPath string) {
@@ -92,13 +92,13 @@ func generateTestPKI(t *testing.T, dir string) (caCertPath, serverCertPath, serv
 }
 
 func TestDirectWSTLSPinnedCAAndMTLSClientCertAuth(t *testing.T) {
-	results := writeArtifact(t, "direct_ws TLS 1.2+ CA verification, rogue CA rejection, mTLS CN binding, and require_mtls enforcement", map[string]any{})
+	results := writeArtifact(t, "nodelink TLS 1.2+ CA verification, rogue CA rejection, mTLS CN binding, and require_mtls enforcement", map[string]any{})
 
 	h := newTestHub(t, hubOptions{})
 	caPath, srvCert, srvKey, cliCert, cliKey := generateTestPKI(t, t.TempDir())
 	rogueCAPath, _, _, _, _ := generateTestPKI(t, t.TempDir())
 
-	dws := direct_ws.NewServer(direct_ws.Deps{
+	dws := nodelink.NewServer(nodelink.Deps{
 		Nodes:       h.nodes,
 		Identity:    h.identity,
 		Brain:       h.brain,
@@ -107,7 +107,7 @@ func TestDirectWSTLSPinnedCAAndMTLSClientCertAuth(t *testing.T) {
 		NodeTokens:  map[string]string{sofa: "tok-sofa"},
 		RequireMTLS: true,
 	})
-	tlsCfg, err := direct_ws.LoadTLSConfig(srvCert, srvKey, caPath)
+	tlsCfg, err := nodelink.LoadTLSConfig(srvCert, srvKey, caPath)
 	must(t, err)
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
@@ -306,8 +306,8 @@ func TestHAGuardAllowedEntitiesBlocksUnlistedExposedEntities(t *testing.T) {
 			}
 		},
 	})
-	h.home.SetEntity(homebus.EntityState{EntityID: "switch.living_purifier_power", State: "off", AreaID: "living_room"}, true)
-	h.home.SetEntity(homebus.EntityState{EntityID: "switch.wall_relay_kitchen", State: "on", AreaID: "kitchen"}, true)
+	h.home.SetEntity(homebus.EntityState{EntityID: "switch.living_purifier_power", State: "off", AreaID: "living_room"})
+	h.home.SetEntity(homebus.EntityState{EntityID: "switch.wall_relay_kitchen", State: "on", AreaID: "kitchen"})
 
 	allowedRes, allowedCalls, _ := h.executeAudited(t, sofa, adult, tools.ToolCall{
 		CallID: "allow-sw", Name: "ha_call_service",

@@ -8,5 +8,6 @@
   "codeowners": ["@jackjinke"],
   "iot_class": "local_push",
   "requirements": ["smbprotocol>=1.15.0"],
-  "dependencies": ["conversation", "stt", "tts"]
+  "dependencies": ["http", "websocket_api"]
+
 }

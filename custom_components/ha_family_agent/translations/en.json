@@ -43,7 +43,7 @@
       },
       "collector": {
         "title": "Satellite audio collector",
-        "description": "Off by default. If enabled, the collector stores pre-wake uploads and records satellite command audio, transcripts, replies, tool activity, and timings. On direct-connected satellites opted in on the hub, this also includes follow-up audio and details. It does not record phone or browser Assist runs. Choose storage with restricted access.",
+        "description": "Off by default. If enabled, the collector stores pre-wake uploads and records command and follow-up audio, transcripts, replies, tool activity, and timings from nodelink nodes opted in on the hub (`collect_turns: true`). Choose storage with restricted access.",
         "data": {
           "collector_enabled": "Enable satellite recording",
           "collector_backend": "Storage backend"
@@ -93,15 +93,9 @@
     "sensor": {
       "collector_wake_uploads": {"name": "Wake clips received"},
       "collector_near_miss_uploads": {"name": "Near-miss clips received"},
-      "collector_interactions": {"name": "Satellite interactions recorded"},
-      "collector_command_recordings": {"name": "Satellite commands recorded"},
+      "collector_interactions": {"name": "Node interactions recorded"},
+      "collector_command_recordings": {"name": "Node commands recorded"},
       "collector_last_storage_error": {"name": "Last collector storage error"}
-    }
-  },
-  "issues": {
-    "pipeline_safety": {
-      "title": "HA Family Agent could not verify Assist safety",
-      "description": "Check the Assist pipeline and entity exposure settings. Native Assist command handling can bypass the HA Family Agent hub.\n\n{warnings}"
     }
   }
 }

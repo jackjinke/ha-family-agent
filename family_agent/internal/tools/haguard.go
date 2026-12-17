@@ -23,12 +23,15 @@ import (
 // HAGuard evaluates actuation without executing it. The registry persists its
 // decision before sending an authorized call to Home Assistant.
 type HAGuard struct {
-	bus         homebus.Bus
-	denied      map[string]struct{}
-	domainRules map[string]domainRule
-	entityRules map[string]entityRule
-	roleRules   map[domain.Role]config.RoleOverrideConfig
-	scripts     map[string]approvedScript
+	bus             homebus.Bus
+	denied          map[string]struct{}
+	deniedEntities  map[string]struct{}
+	exposedDomains  map[string]struct{}
+	exposedEntities map[string]struct{}
+	domainRules     map[string]domainRule
+	entityRules     map[string]entityRule
+	roleRules       map[domain.Role]config.RoleOverrideConfig
+	scripts         map[string]approvedScript
 }
 
 type domainRule struct {
@@ -118,18 +121,47 @@ func cloneLocationList(field string, values []string) ([]string, error) {
 
 func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error) {
 	g := &HAGuard{
-		bus:         bus,
-		denied:      make(map[string]struct{}, len(policy.DeniedDomains)+6),
-		domainRules: make(map[string]domainRule, len(policy.DomainRules)),
-		entityRules: make(map[string]entityRule, len(policy.EntityRules)),
-		roleRules:   make(map[domain.Role]config.RoleOverrideConfig, len(policy.RoleOverrides)),
-		scripts:     make(map[string]approvedScript, len(policy.ApprovedScripts)),
+		bus:             bus,
+		denied:          make(map[string]struct{}, len(policy.DeniedDomains)+6),
+		deniedEntities:  make(map[string]struct{}, len(policy.DeniedEntities)),
+		exposedDomains:  make(map[string]struct{}, len(policy.ExposedDomains)),
+		exposedEntities: make(map[string]struct{}, len(policy.ExposedEntities)),
+		domainRules:     make(map[string]domainRule, len(policy.DomainRules)),
+		entityRules:     make(map[string]entityRule, len(policy.EntityRules)),
+		roleRules:       make(map[domain.Role]config.RoleOverrideConfig, len(policy.RoleOverrides)),
+		scripts:         make(map[string]approvedScript, len(policy.ApprovedScripts)),
 	}
 	for _, d := range [...]string{"lock", "cover", "camera", "alarm_control_panel", "hassio", "update"} {
 		g.denied[d] = struct{}{}
 	}
 	for _, d := range policy.DeniedDomains {
 		g.denied[d] = struct{}{}
+	}
+	for _, entityID := range policy.DeniedEntities {
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !haSlug(dom) || !haSlug(ent) {
+			return nil, fmt.Errorf("denied_entities: expected a valid domain.entity identifier, got %q", entityID)
+		}
+		g.deniedEntities[entityID] = struct{}{}
+	}
+	for _, dom := range policy.ExposedDomains {
+		if !haSlug(dom) {
+			return nil, fmt.Errorf("exposed_domains: invalid domain %q", dom)
+		}
+		if g.deniesDomain(dom) {
+			return nil, fmt.Errorf("exposed_domains: domain %q is denied", dom)
+		}
+		g.exposedDomains[dom] = struct{}{}
+	}
+	for _, entityID := range policy.ExposedEntities {
+		dom, ent, ok := strings.Cut(entityID, ".")
+		if !ok || !haSlug(dom) || !haSlug(ent) {
+			return nil, fmt.Errorf("exposed_entities: expected a valid domain.entity identifier, got %q", entityID)
+		}
+		if g.deniesDomain(dom) {
+			return nil, fmt.Errorf("exposed_entities: entity %q belongs to denied domain %q", entityID, dom)
+		}
+		g.exposedEntities[entityID] = struct{}{}
 	}
 	for name, rule := range policy.DomainRules {
 		prefix := fmt.Sprintf("domain_rules[%q]", name)
@@ -295,7 +327,30 @@ func (g *HAGuard) deniesDomain(name string) bool {
 
 func (g *HAGuard) deniesEntity(entityID string) bool {
 	d, entity, ok := strings.Cut(entityID, ".")
-	return !ok || !haSlug(d) || !haSlug(entity) || g.deniesDomain(d)
+	if !ok || !haSlug(d) || !haSlug(entity) || g.deniesDomain(d) {
+		return true
+	}
+	_, denied := g.deniedEntities[entityID]
+	return denied
+}
+
+// IsExposed reports whether entityID is exposed by the declarative ha-policy.yaml.
+// Evaluation is fail-closed: denied domains and denied_entities always return false.
+func (g *HAGuard) IsExposed(entityID string) bool {
+	if g.deniesEntity(entityID) {
+		return false
+	}
+	if _, ok := g.exposedEntities[entityID]; ok {
+		return true
+	}
+	dom, _, _ := strings.Cut(entityID, ".")
+	if _, ok := g.exposedDomains[dom]; ok {
+		return true
+	}
+	if rule, exists := g.domainRules[dom]; exists && rule.allowedEntities != nil && slices.Contains(rule.allowedEntities, entityID) {
+		return true
+	}
+	return false
 }
 
 func deny(ruleID, reason string) GuardDecision {
@@ -404,15 +459,18 @@ func (g *HAGuard) hasServiceCalls(node domain.NodeProfile, role domain.Role) boo
 	return false
 }
 
-// AllowsSnapshotEntity reports whether an exposed controllable entity should be
+// AllowsSnapshotEntity reports whether a policy-exposed controllable entity should be
 // visible to the given node in HomeSnapshot prompt assembly.
 func (g *HAGuard) AllowsSnapshotEntity(node domain.NodeProfile, entityID, entityAreaID string) bool {
-	if g.deniesEntity(entityID) {
+	if !g.IsExposed(entityID) {
 		return false
 	}
 	dom, _, _ := strings.Cut(entityID, ".")
 	room := nodeRoomID(node)
 	if rule, exists := g.domainRules[dom]; exists {
+		if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, entityID) {
+			return false
+		}
 		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
 			return false
 		}
@@ -542,13 +600,10 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 		if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, id) {
 			return deny("deny.entity_not_allowlisted", "A target entity is outside the explicit domain allowlist.")
 		}
-		if g.bus == nil {
-			return deny("deny.entity_not_exposed", "A target entity is not confirmed exposed to Assist.")
+		if !g.IsExposed(id) {
+			return deny("deny.entity_not_exposed", "A target entity is not exposed by the guard policy.")
 		}
-		exposed, err := g.bus.IsExposed(ctx, id)
-		if err != nil || !exposed {
-			return deny("deny.entity_not_exposed", "A target entity is not confirmed exposed to Assist.")
-		}
+
 		entRule, hasEntRule := g.entityRules[id]
 		if hasEntRule {
 			if entRule.services != nil && !slices.Contains(entRule.services, req.Service) {

@@ -49,13 +49,14 @@ type SensorSnapshot struct {
 	Signature  string
 }
 
-// HomeSnapshot holds a point-in-time view of Home Assistant areas, satellite
-// placements, conversation-exposed entities, and raw states (for household
-// prompt templates). Authorization ALWAYS remains uncached via Bus.IsExposed.
+// HomeSnapshot holds a point-in-time view of Home Assistant areas, node
+// placements, entities, and raw states (for household prompt templates).
+// Entity visibility and authorization are filtered downstream by HAGuard
+// against the declarative ha-policy.yaml.
 type HomeSnapshot struct {
 	CapturedAt     time.Time
 	Areas          []AreaInfo
-	SatelliteAreas map[string]AreaInfo // keyed by assist entity_id, device name/slug, or node_id
+	SatelliteAreas map[string]AreaInfo // keyed by HA device name/slug or node_id
 	Controllable   []EntitySnapshot
 	Sensors        []SensorSnapshot
 	RawStates      map[string]EntityState
@@ -63,10 +64,9 @@ type HomeSnapshot struct {
 
 // ResolveNodeArea resolves a node's live HA area from the snapshot, falling back
 // to configured area/room IDs when Home Assistant has not assigned the device.
-func (s *HomeSnapshot) ResolveNodeArea(nodeID, assistEntityID, fallbackAreaID string) AreaInfo {
+func (s *HomeSnapshot) ResolveNodeArea(nodeID, fallbackAreaID string) AreaInfo {
 	if s != nil {
 		for _, key := range []string{
-			strings.TrimSpace(assistEntityID),
 			strings.TrimSpace(nodeID),
 			normalizeDeviceKey(nodeID),
 		} {
@@ -222,10 +222,6 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		return nil, err
 	}
 
-	exposed, err := socket.exposedEntities()
-	if err != nil {
-		return nil, err
-	}
 	states, err := b.ListStates(ctx)
 	if err != nil {
 		return nil, err
@@ -289,22 +285,14 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 			name:       strings.TrimSpace(e.Name),
 			aliases:    e.Aliases,
 		}
-		if aid != "" && strings.HasPrefix(e.EntityID, "assist_satellite.") {
-			if area, ok := areaByID[aid]; ok {
-				satAreas[e.EntityID] = area
-			}
-		}
 	}
 
 	rawStates := make(map[string]EntityState, len(states))
-	controllable := make([]EntitySnapshot, 0, len(exposed))
-	sensors := make([]SensorSnapshot, 0, len(exposed))
+	controllable := make([]EntitySnapshot, 0, len(states))
+	sensors := make([]SensorSnapshot, 0, len(states)/2)
 
 	for _, st := range states {
 		rawStates[st.EntityID] = st
-		if !exposed[st.EntityID].Conversation {
-			continue
-		}
 		dom, _, _ := strings.Cut(st.EntityID, ".")
 		meta := entByID[st.EntityID]
 		area := areaByID[meta.areaID]

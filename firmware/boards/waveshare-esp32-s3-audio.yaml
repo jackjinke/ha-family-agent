@@ -20,14 +20,14 @@ substitutions:
   stock_wake: ${wake_v8_mode == 'scalar' and personal_wake_path == ''}
   legacy_near_miss_active: ${stock_wake and nearmiss_model_path != '' and wake_upload_url != '' and wake_upload_token != ''}
   near_miss_active: ${(legacy_near_miss_active or not stock_wake) and wake_upload_url != '' and wake_upload_token != ''}
-  direct_ws_wake_probe: false
+  hub_wake_probe: false
   wake_candidate_verify: false
-  direct_ws_url: ''
-  direct_ws_token: ''
-  direct_ws_ca_cert_path: ''
-  direct_ws_client_cert_path: ''
-  direct_ws_client_key_path: ''
-  direct_ws_language: en
+  hub_url: ''
+  hub_token: ''
+  hub_ca_cert_path: ''
+  hub_client_cert_path: ''
+  hub_client_key_path: ''
+  hub_language: en
 
 esphome:
   name: ${device_name}
@@ -44,10 +44,13 @@ esphome:
           id(board_microphone).set_mute_state(id(microphone_muted).state);
           id(wake_uploader).set_suspended(id(microphone_muted).state);
           ${'id(nearmiss_model).enable();' if legacy_near_miss_active else ''}
+      - speaker.volume_set:
+          id: board_speaker
+          volume: !lambda 'return id(speaker_volume).state / 100.0f;'
       - light.turn_on:
           id: status_ring
           brightness: 55%
-          effect: Assist status
+          effect: Node status
       - script.execute: resume_wake_detection
 
 esp32:
@@ -87,7 +90,7 @@ wifi:
   on_disconnect:
     - lambda: id(proximity).on_cancel("network_disconnected");
     - lambda: id(wake_uploader).reset_ring(false, false);
-    - script.execute: cancel_assist
+    - script.execute: cancel_turn
 
 network:
   enable_high_performance: false
@@ -102,7 +105,7 @@ ota:
           id(board_microphone).set_mute_state(true);
           id(wake_uploader).set_suspended(true);
           id(proximity).on_cancel("ota");
-      - script.execute: cancel_assist
+      - script.execute: cancel_turn
     on_error:
       - lambda: |-
           id(maintenance) = false;
@@ -136,15 +139,15 @@ proximity_wake:
   id: proximity
   microphone: board_microphone
   speaker: board_speaker
-  url: ${direct_ws_url}
-  token: ${direct_ws_token}
-  ca_certificate_path: ${direct_ws_ca_cert_path}
-  client_cert_path: ${direct_ws_client_cert_path}
-  client_key_path: ${direct_ws_client_key_path}
+  url: ${hub_url}
+  token: ${hub_token}
+  ca_certificate_path: ${hub_ca_cert_path}
+  client_cert_path: ${hub_client_cert_path}
+  client_key_path: ${hub_client_key_path}
   node_id: ${node_id}
   firmware_version: ${firmware_version}
-  language: ${direct_ws_language}
-  wake_probe: ${direct_ws_wake_probe}
+  language: ${hub_language}
+  wake_probe: ${hub_wake_probe}
   on_ready:
     - script.execute: resume_wake_detection
   on_wake_grant:
@@ -157,15 +160,23 @@ proximity_wake:
                                             id(pending_candidate_cutoff));
         }
         id(pending_candidate_cutoff) = -1;
-        id(assist_phase) = 2;
+        id(node_phase) = 2;
   on_wake_yield:
     - lambda: id(pending_candidate_cutoff) = -1;
     - script.execute: resume_wake_detection
   on_capture_end:
-    - lambda: id(assist_phase) = 3;
+    - lambda: id(node_phase) = 3;
+  on_announce_start:
+    - script.stop: candidate_holdoff
+    - script.stop: resume_wake_detection
+    - script.execute: stop_wake_detection
+    - lambda: |-
+        id(cancelled) = false;
+        id(node_phase) = 4;
+        id(wake_uploader).reset_ring(true, false);
   on_playback_start:
     - lambda: |-
-        id(assist_phase) = 4;
+        id(node_phase) = 4;
         id(wake_uploader).reset_ring(true, false);
         id(board_speaker).set_pause_state(true);
     - script.execute: enable_speaker_output
@@ -249,72 +260,23 @@ speaker:
     buffer_duration: 500ms
     timeout: never
 
-media_player:
-  - platform: speaker
-    id: response_player
-    name: Speaker
-    buffer_size: 32768
-    volume_initial: 50%
-    volume_min: 25%
-    volume_max: 75%
-    volume_increment: 5%
-    announcement_pipeline:
-      speaker: board_speaker
-      format: WAV
-      sample_rate: 16000
-      num_channels: 1
-    on_announcement:
-      - if:
-          condition:
-            lambda: return id(proximity).is_active();
-          then:
-            - media_player.stop:
-                id: response_player
-                announcement: true
-          else:
-            - lambda: |-
-                id(announcement_active) = true;
-                id(wake_uploader).reset_ring(true, false);
-                id(board_speaker).set_pause_state(true);
-            - switch.turn_off: amplifier
-            - script.stop: resume_wake_detection
-            - script.execute: stop_wake_detection
-            # Native Assist defers marking its early streaming response.
-            - delay: 0ms
-            - if:
-                condition:
-                  lambda: return id(cancelled) || id(microphone_muted).state || id(maintenance);
-                then:
-                  - script.execute: cancel_assist
-                else:
-                  - if:
-                      condition:
-                        lambda: return !id(assistant_response) && id(assist).is_running();
-                      then:
-                        - voice_assistant.stop:
-                            id: assist
-                  - lambda: id(assist_microphone_source).stop();
-                  - wait_until:
-                      lambda: return id(board_microphone).is_stopped();
-                  - if:
-                      condition:
-                        lambda: |-
-                          return id(announcement_active) && !id(cancelled) && !id(microphone_muted).state && !id(maintenance);
-                      then:
-                        - lambda: id(assist_phase) = 4;
-                        - script.execute: enable_speaker_output
-    on_idle:
-      - if:
-          condition:
-            lambda: return id(announcement_active);
-          then:
-            - lambda: |-
-                id(announcement_active) = false;
-                id(assistant_response) = false;
-                id(board_speaker).set_pause_state(false);
-            - script.stop: enable_speaker_output
-            - switch.turn_off: amplifier
-            - script.execute: resume_wake_detection
+number:
+  - platform: template
+    id: speaker_volume
+    name: Speaker volume
+    icon: mdi:volume-high
+    unit_of_measurement: "%"
+    mode: slider
+    min_value: 25
+    max_value: 75
+    step: 5
+    initial_value: 50
+    optimistic: true
+    restore_value: true
+    set_action:
+      - speaker.volume_set:
+          id: board_speaker
+          volume: !lambda 'return x / 100.0f;'
 
 micro_wake_word:
   id: wake_detector
@@ -349,68 +311,13 @@ wake_heads:
     - script.execute: stop_wake_detection
     - script.execute: resume_wake_detection
 
-voice_assistant:
-  id: assist
-  microphone:
-    id: assist_microphone_source
-    microphone: board_microphone
-  micro_wake_word: wake_detector
-  media_player: response_player
-  use_wake_word: false
-  conversation_timeout: 300s
-  on_client_connected:
-    - lambda: id(ha_ready) = true;
-    - script.execute: resume_wake_detection
-  on_client_disconnected:
-    - lambda: id(ha_ready) = false;
-    - if:
-        condition:
-          lambda: return !id(proximity).is_active();
-        then:
-          - script.execute: cancel_assist
-  on_start:
-    - script.execute: stop_wake_detection
-    - script.stop: resume_wake_detection
-    - if:
-        condition:
-          lambda: return id(microphone_muted).state || id(cancelled) || id(maintenance);
-        then:
-          - script.execute: cancel_assist
-        else:
-          - lambda: id(assist_phase) = 1;
-  on_listening:
-    - if:
-        condition:
-          lambda: return !id(microphone_muted).state && !id(cancelled) && !id(maintenance);
-        then:
-          - lambda: id(assist_phase) = 2;
-        else:
-          - script.execute: cancel_assist
-  on_stt_vad_end:
-    - lambda: id(assist_phase) = 3;
-  on_stt_end:
-    - lambda: id(assist_phase) = 3;
-  on_intent_progress:
-    - if:
-        condition:
-          lambda: return !x.empty();
-        then:
-          - script.execute: prepare_native_response
-  on_tts_start:
-    - script.execute: prepare_native_response
-  on_end:
-    - script.execute: resume_wake_detection
-  on_error:
-    - script.execute: show_error
-    - script.execute: cancel_assist
+
 
 globals:
   - id: boot_ready
     type: bool
     initial_value: 'false'
-  - id: ha_ready
-    type: bool
-    initial_value: 'false'
+
   - id: maintenance
     type: bool
     initial_value: 'false'
@@ -420,16 +327,10 @@ globals:
   - id: key1_cancelled
     type: bool
     initial_value: 'false'
-  - id: assistant_response
-    type: bool
-    initial_value: 'false'
-  - id: announcement_active
-    type: bool
-    initial_value: 'false'
   - id: error_visible
     type: bool
     initial_value: 'false'
-  - id: assist_phase
+  - id: node_phase
     type: int
     initial_value: '0'
   - id: pending_candidate_cutoff
@@ -447,20 +348,12 @@ script:
       - if:
           condition:
             lambda: |-
-              return !id(cancelled) && !id(microphone_muted).state && !id(maintenance)
-                  && (id(announcement_active) || id(proximity).is_active());
+              return !id(cancelled) && !id(maintenance) && id(proximity).is_active()
+                  && (!id(microphone_muted).state || id(proximity).is_announcing());
           then:
             - switch.turn_on: amplifier
             - delay: 20ms
             - lambda: id(board_speaker).set_pause_state(false);
-
-  - id: prepare_native_response
-    mode: restart
-    then:
-      - script.execute: stop_wake_detection
-      - lambda: |-
-          id(assistant_response) = true;
-          id(assist_microphone_source).stop();
 
   - id: stop_wake_detection
     then:
@@ -476,23 +369,23 @@ script:
       candidate: bool
     then:
       - lambda: |-
-          if (id(cancelled) || id(maintenance) || id(microphone_muted).state || id(assist).is_running() ||
+          if (id(cancelled) || id(maintenance) || id(microphone_muted).state ||
               (id(proximity).is_active() && (candidate || !id(proximity).is_candidate_claim())) ||
-              !id(board_speaker).is_stopped() || id(announcement_active)) {
+              !id(board_speaker).is_stopped()) {
             return;
           }
           const std::string phrase = ${wake_phrase_label | tojson};
           if (candidate) {
             id(wake_uploader).on_near_miss_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
-            if (${'true' if wake_candidate_verify else 'false'} && id(proximity).is_configured() &&
+            if (${'true' if wake_candidate_verify else 'false'} &&
                 !id(candidate_holdoff).is_running() && id(proximity).has_recent_voice(gentle_vad)) {
               id(pending_candidate_cutoff) = cutoff;
               id(candidate_holdoff).execute(phrase, gentle_vad);
             }
           } else {
             id(candidate_holdoff).stop();
-            if (id(proximity).is_configured() && !id(proximity).has_recent_voice(gentle_vad)) {
-              ESP_LOGD("assist", "Ignoring quiet-room false wake trigger");
+            if (!id(proximity).has_recent_voice(gentle_vad)) {
+              ESP_LOGD("nodelink", "Ignoring quiet-room false wake trigger");
               return;
             }
             id(wake_uploader).on_wake_detected(phrase, id(microphone_adc).mic_gain(), cutoff);
@@ -507,9 +400,8 @@ script:
     then:
       - delay: 180ms
       - lambda: |-
-          if (!id(proximity).is_active() && id(proximity).is_configured() && !id(maintenance) &&
-              !id(microphone_muted).state && !id(assist).is_running() && !id(announcement_active) &&
-              !id(cancelled)) {
+          if (!id(proximity).is_active() && !id(maintenance) &&
+              !id(microphone_muted).state && !id(cancelled)) {
             id(route_wake).execute(phrase, gentle_vad, true);
           }
 
@@ -523,47 +415,32 @@ script:
           condition:
             lambda: |-
               return id(boot_ready) && id(satellite_wifi).is_connected() && !id(microphone_muted).state
-                  && !id(maintenance) && !id(assist).is_running()
+                  && !id(maintenance)
                   && (!id(proximity).is_active() || (!candidate && id(proximity).is_candidate_claim()))
-                  && !id(announcement_active) && id(board_speaker).is_stopped();
+                  && id(board_speaker).is_stopped();
           then:
             - script.stop: resume_wake_detection
             - lambda: |-
                 id(cancelled) = false;
-                if (id(proximity).is_configured()) {
-                  if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
-                    id(assist_phase) = candidate ? 5 : 1;
-                  } else {
-                    ESP_LOGW("assist", "Direct wake arbitration unavailable");
-                    if (!candidate) {
-                      id(show_error).execute();
-                    }
-                    id(resume_wake_detection).execute();
+                if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
+                  id(node_phase) = candidate ? 5 : 1;
+                } else {
+                  ESP_LOGW("nodelink", "Hub wake arbitration unavailable");
+                  if (!candidate) {
+                    id(show_error).execute();
                   }
-                } else if (!candidate && id(ha_ready)) {
-                  // Assist acquires an I2S RX reference before its on_start releases the detector's.
-                  id(assistant_response) = false;
-                  id(assist_phase) = 1;
-                  id(assist).set_wake_word(detected_phrase);
-                  id(assist).request_start(false, true);
+                  id(resume_wake_detection).execute();
                 }
 
-  - id: cancel_assist
+  - id: cancel_turn
     mode: restart
     then:
-      - lambda: |-
-          id(cancelled) = true;
-          id(assistant_response) = false;
+      - lambda: id(cancelled) = true;
       - script.stop: resume_wake_detection
       - script.stop: enable_speaker_output
       - switch.turn_off: amplifier
       - lambda: id(board_speaker).set_pause_state(false);
       - script.execute: stop_wake_detection
-      - voice_assistant.stop:
-          id: assist
-      - media_player.stop:
-          id: response_player
-          announcement: true
       - speaker.stop: board_speaker
       - script.execute: resume_wake_detection
 
@@ -571,16 +448,14 @@ script:
     mode: restart
     then:
       - wait_until:
-          lambda: |-
-            return !id(assist).is_running() && id(proximity).permits_rearm()
-                && id(board_speaker).is_stopped() && !id(announcement_active);
+          lambda: return id(proximity).permits_rearm() && id(board_speaker).is_stopped();
       - switch.turn_off: amplifier
       - if:
           condition:
             lambda: return id(proximity).follow_up_armed();
           then:
             # Follow-up capture needs only brief acoustic settle so immediate answers aren't clipped.
-            - lambda: id(assist_phase) = 1;
+            - lambda: id(node_phase) = 1;
             - delay: 120ms
           else:
             # Wait for reverberation after playback before re-opening micro_wake_word.
@@ -588,16 +463,15 @@ script:
       - if:
           condition:
             lambda: |-
-              return id(boot_ready) && id(satellite_wifi).is_connected() && (id(ha_ready) || id(proximity).is_configured())
-                  && !id(microphone_muted).state && !id(maintenance) && !id(assist).is_running()
-                  && id(proximity).permits_rearm() && id(board_speaker).is_stopped() && !id(announcement_active);
+              return id(boot_ready) && id(satellite_wifi).is_connected() && !id(microphone_muted).state
+                  && !id(maintenance) && id(proximity).permits_rearm() && id(board_speaker).is_stopped();
           then:
             - switch.turn_off: amplifier
             - lambda: |-
                 id(cancelled) = false;
-                id(assist_phase) = 0;
+                id(node_phase) = 0;
                 if (id(proximity).start_follow_up()) {
-                  id(assist_phase) = 1;
+                  id(node_phase) = 1;
                 } else {
                   id(wake_uploader).flush_if_idle();
                   if (${'true' if stock_wake else 'false' if wake_v8_mode == 'active' else 'id(wake_heads_detector).is_failed()'}) {
@@ -621,7 +495,7 @@ script:
     then:
       - script.stop: candidate_holdoff
       - lambda: id(proximity).on_cancel();
-      - script.execute: cancel_assist
+      - script.execute: cancel_turn
 
 switch:
   - platform: gpio
@@ -647,7 +521,7 @@ switch:
             - lambda: |-
                 id(wake_uploader).set_suspended(true);
                 id(proximity).on_cancel("microphone_muted");
-            - script.execute: cancel_assist
+            - script.execute: cancel_turn
     on_turn_off:
       - if:
           condition:
@@ -671,8 +545,7 @@ binary_sensor:
       - delayed_on_off: 30ms
     on_press:
       - lambda: |-
-          id(key1_cancelled) = id(assist_phase) != 0 || id(proximity).is_active() || id(assist).is_running()
-                              || id(announcement_active);
+          id(key1_cancelled) = id(node_phase) != 0 || id(proximity).is_active();
           if (id(key1_cancelled)) {
             id(cancel_active_turn).execute();
           }
@@ -706,7 +579,9 @@ binary_sensor:
     filters:
       - delayed_on_off: 30ms
     on_press:
-      - media_player.volume_down: response_player
+      - number.decrement:
+          id: speaker_volume
+          cycle: false
   - platform: gpio
     id: key3
     name: Key3
@@ -719,15 +594,17 @@ binary_sensor:
     filters:
       - delayed_on_off: 30ms
     on_press:
-      - media_player.volume_up: response_player
+      - number.increment:
+          id: speaker_volume
+          cycle: false
 
 button:
   - platform: template
-    name: Start or cancel Assist
+    name: Start or cancel turn
     on_press:
       - if:
           condition:
-            lambda: return id(assist_phase) != 0 || id(proximity).is_active() || id(assist).is_running() || id(announcement_active);
+            lambda: return id(node_phase) != 0 || id(proximity).is_active();
           then:
             - script.execute: cancel_active_turn
           else:
@@ -756,7 +633,7 @@ light:
     restore_mode: ALWAYS_OFF
     effects:
       - addressable_lambda:
-          name: Assist status
+          name: Node status
           update_interval: 80ms
           lambda: |-
             const uint32_t tick = millis() / 80;
@@ -771,26 +648,26 @@ light:
                        || id(board_speaker).is_failed() || id(wake_detector).is_failed()
                        || ${'id(wake_heads_detector).is_failed()' if wake_v8_mode == 'active' else 'false'}) {
               it.all() = (tick % 8 < 4) ? Color(200, 0, 0) : Color::BLACK;
-            } else if (!id(satellite_wifi).is_connected()
-                       || (id(proximity).is_configured() ? !id(proximity).ws_connected() : !id(ha_ready))) {
+            } else if (!id(satellite_wifi).is_connected() || !id(proximity).ws_connected()) {
               it[dot] = Color(160, 60, 0);
-            } else if (id(assist_phase) == 1) {
+            } else if (id(node_phase) == 1) {
               it.all() = Color(0, 210, 255);
-            } else if (id(assist_phase) == 5) {
+            } else if (id(node_phase) == 5) {
               const uint8_t p = 60 + 18 * ((tick % 10 < 5) ? tick % 10 : 9 - tick % 10);
               it.all() = Color(p / 2, p, p + 35 > 255 ? 255 : p + 35);
-            } else if (id(assist_phase) == 2) {
+            } else if (id(node_phase) == 2) {
               const size_t fast = tick % 7;
               it.all() = Color(0, 120, 255);
               it[fast] = Color(220, 250, 255);
               it[(fast + 6) % 7] = Color(90, 210, 255);
-            } else if (id(assist_phase) == 3) {
+            } else if (id(node_phase) == 3) {
               it.all() = Color(20, 0, 35);
               it[dot] = Color(180, 40, 255);
               it[(dot + 1) % 7] = Color(75, 10, 120);
-            } else if (id(assist_phase) == 4) {
+            } else if (id(node_phase) == 4) {
               const uint8_t pulse = 50 + 12 * ((tick % 20 < 10) ? tick % 20 : 19 - tick % 20);
               it.all() = Color(0, pulse, pulse / 4);
             } else {
               it.all() = Color::BLACK;
             }
+

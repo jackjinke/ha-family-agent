@@ -1,4 +1,5 @@
-package direct_ws
+package nodelink
+
 
 import (
 	"crypto/tls"

@@ -152,12 +152,12 @@ func (r *DefaultRegistry) HomeSnapshot(ctx context.Context, maxAge time.Duration
 		Sensors:        make([]homebus.SensorSnapshot, 0, len(raw.Sensors)),
 	}
 	for _, e := range raw.Controllable {
-		if !r.guard.deniesEntity(e.EntityID) {
+		if r.guard.IsExposed(e.EntityID) {
 			filtered.Controllable = append(filtered.Controllable, e)
 		}
 	}
 	for _, s := range raw.Sensors {
-		if !r.guard.deniesEntity(s.EntityID) {
+		if r.guard.IsExposed(s.EntityID) {
 			filtered.Sensors = append(filtered.Sensors, s)
 		}
 	}
@@ -530,14 +530,7 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 		if args.AreaID != "" {
 			return invalidArgs(errors.New("specify entity_id or area_id, not both"))
 		}
-		if r.guard.deniesEntity(args.EntityID) {
-			return deniedResult("deny.entity_not_exposed", "This entity is not available.")
-		}
-		exposed, err := r.bus.IsExposed(ctx, args.EntityID)
-		if err != nil {
-			return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
-		}
-		if !exposed {
+		if !r.guard.IsExposed(args.EntityID) {
 			return deniedResult("deny.entity_not_exposed", "This entity is not available.")
 		}
 		state, found, err := r.bus.GetState(ctx, args.EntityID)
@@ -559,33 +552,14 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	if err != nil {
 		return failedResult("error.ha_state", errors.New("Could not read the Home Assistant area."))
 	}
-	var exposedMap map[string]bool
-	if batchBus, ok := r.bus.(interface {
-		ExposedEntities(context.Context) (map[string]bool, error)
-	}); ok {
-		exposedMap, err = batchBus.ExposedEntities(ctx)
-		if err != nil {
-			return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
-		}
-	}
 	out := make([]homebus.EntityState, 0, len(states))
 	for _, state := range states {
-		if !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
+		if !r.guard.IsExposed(state.EntityID) || !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
 			continue
 		}
-		var exposed bool
-		if exposedMap != nil {
-			exposed = exposedMap[state.EntityID]
-		} else {
-			exposed, err = r.bus.IsExposed(ctx, state.EntityID)
-			if err != nil {
-				return failedResult("error.ha_exposure", errors.New("Could not verify entity exposure."))
-			}
-		}
-		if exposed {
-			out = append(out, compactEntityState(state))
-		}
+		out = append(out, compactEntityState(state))
 	}
+
 	return jsonResult("allow.ha_get_state", out)
 }
 

@@ -1,5 +1,5 @@
-// Package direct_ws implements the direct LAN WebSocket transport for ESP32-S3 satellites.
-package direct_ws
+// Package nodelink implements the LAN WebSocket transport for ESP32-S3 voice nodes.
+package nodelink
 
 import (
 	"crypto/subtle"
@@ -87,19 +87,20 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		slog.WarnContext(r.Context(), "direct_ws upgrade failed", "node_id", nodeID, "error", err)
+		slog.WarnContext(r.Context(), "nodelink upgrade failed", "node_id", nodeID, "error", err)
 		return
 	}
 
 	conn := newNodeConn(s, ws, profile)
 	s.registerConn(conn)
 	mtlsAuth := r.TLS != nil && len(r.TLS.VerifiedChains) > 0
-	slog.InfoContext(r.Context(), "direct_ws node connected", "node_id", nodeID, "mtls", mtlsAuth, "remote", r.RemoteAddr)
+	slog.InfoContext(r.Context(), "nodelink node connected", "node_id", nodeID, "mtls", mtlsAuth, "remote", r.RemoteAddr)
 	defer func() {
 		conn.shutdown()
 		s.unregisterConn(conn)
 		_ = ws.Close()
-		slog.InfoContext(r.Context(), "direct_ws node disconnected", "node_id", nodeID)
+		slog.InfoContext(r.Context(), "nodelink node disconnected", "node_id", nodeID)
+
 	}()
 	conn.readLoop(r.Context())
 }

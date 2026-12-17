@@ -84,18 +84,21 @@ func (m *HubManager) RouteAnnouncement(ctx context.Context, spec domain.TargetSp
 	}
 	if spec.Priority != "urgent" && len(route.Nodes) > 0 {
 		localNow := m.clockNow().In(m.tz)
-		playing := route.Nodes[:0]
+		var playing []domain.NodeProfile
 		for _, p := range route.Nodes {
 			if !p.QuietHours.IsActive(localNow) || p.QuietHours.VolumePct > 0 {
 				playing = append(playing, p)
 			}
 		}
-		route.Nodes = playing
-		if len(playing) == 0 {
-			route.Nodes = nil
+		if len(playing) > 0 {
+			route.Nodes = playing
+		} else {
+			// Retain the quiet-muted nodes so the scheduler can defer until quietEnd
+			// instead of polling every 5 minutes or missing the morning window on reboot.
 			route.Deferred = true
 		}
 	}
+
 	return route, nil
 }
 

@@ -51,7 +51,7 @@ def _validate_mode(config):
 def _validate_capture(config):
     full = fv.full_config.get()
     if (config[CONF_MODE] == "active" or config[CONF_PERSONAL]) and not full.get("proximity_wake", {}).get("url"):
-        raise cv.Invalid("Active or personal wake requires direct_ws for pronunciation-specific VAD", [CONF_MODE])
+        raise cv.Invalid("Active or personal wake requires nodelink for pronunciation-specific VAD", [CONF_MODE])
     if descriptor := config[CONF_PERSONAL]:
         models = full["micro_wake_word"]["models"]
         if len(models) != 1 or models[0][CONF_MODEL]["type"] != "local":

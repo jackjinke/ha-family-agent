@@ -1,4 +1,4 @@
-package direct_ws
+package nodelink
 
 import (
 	"cmp"
@@ -37,6 +37,7 @@ type inboundMessage struct {
 	Generation          uint64   `json:"generation"`
 	LeaseGeneration     uint64   `json:"lease_generation"`
 	TurnID              string   `json:"turn_id"`
+	AnnounceID          string   `json:"announce_id"`
 	Language            string   `json:"language"`
 	WakeOnly            bool     `json:"wake_only"`
 	LocalAckPlayed      bool     `json:"local_ack_played"`
@@ -82,6 +83,8 @@ type nodeConn struct {
 	armedLeaseID        string
 	armedGen            uint64
 	priorFollowUpTurnID string
+	activeAnnounceID    string
+	announceAckCh       chan announceResult
 
 	genMu         sync.Mutex
 	pendingGen    uint64
@@ -228,6 +231,8 @@ func (c *nodeConn) readLoop(ctx context.Context) {
 			c.handleTurnCancel(msg)
 		case "playback_ack":
 			c.handlePlaybackAck(msg)
+		case "announce_ack":
+			c.handleAnnounceAck(msg)
 		case "heartbeat":
 			c.handleHeartbeat(msg)
 		default:
@@ -288,7 +293,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 				})
 				return
 			}
-			slog.DebugContext(parentCtx, "direct_ws ignored invalid wake claim probe", "node_id", c.profile.NodeID, "error", err)
+			slog.DebugContext(parentCtx, "nodelink ignored invalid wake claim probe", "node_id", c.profile.NodeID, "error", err)
 		}
 	}
 
@@ -354,7 +359,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 						resp["claim_id"] = msg.ClaimID
 					}
 					if c.writeJSON(resp) == nil {
-						slog.InfoContext(claimCtx, "direct_ws wake probe requested",
+						slog.InfoContext(claimCtx, "nodelink wake probe requested",
 							"node_id", c.profile.NodeID, "claim_id", msg.ClaimID)
 					}
 					return
@@ -363,7 +368,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 			var ok bool
 			ok, verifyReason = verifier.VerifyWake(claimCtx, c.profile, msg.Confidence, probePCM)
 			if !ok {
-				slog.InfoContext(claimCtx, "direct_ws wake claim rejected", "node_id", c.profile.NodeID,
+				slog.InfoContext(claimCtx, "nodelink wake claim rejected", "node_id", c.profile.NodeID,
 					"confidence", msg.Confidence, "claim_id", msg.ClaimID, "reason", verifyReason, "probe_bytes", len(probePCM))
 				yield(verifyReason)
 				return
@@ -473,7 +478,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 			resp["claim_id"] = msg.ClaimID
 		}
 		if c.writeJSON(resp) == nil {
-			slog.InfoContext(claimCtx, "direct_ws wake granted", "node_id", c.profile.NodeID,
+			slog.InfoContext(claimCtx, "nodelink wake granted", "node_id", c.profile.NodeID,
 				"confidence", msg.Confidence, "claim_id", msg.ClaimID, "turn_id", turnID,
 				"had_probe", hadProbe, "verify_reason", verifyReason, "ask_probe", askProbe)
 		}
@@ -950,6 +955,7 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 	c.armedLeaseID = ""
 	c.armedGen = 0
 	c.priorFollowUpTurnID = ""
+	c.resolveAnnounceLocked("cancelled", errors.New("announcement cancelled by active turn"))
 	if releaseLease {
 		c.activeLeaseID = ""
 		c.activeGen = 0
@@ -973,6 +979,8 @@ func (c *nodeConn) cancelInFlight(releaseLease bool) {
 func (c *nodeConn) shutdown() {
 	c.mu.Lock()
 	c.closed = true
+	c.resolveAnnounceLocked("failed", ErrNodeOffline)
 	c.mu.Unlock()
 	c.cancelInFlight(true)
 }
+

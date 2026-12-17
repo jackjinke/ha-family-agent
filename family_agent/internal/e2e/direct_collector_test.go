@@ -15,14 +15,14 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/direct_ws"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/hubapi"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/nodelink"
 )
 
 func TestDirectCollectorTurnBoundaries(t *testing.T) {
 	const path = "/api/v1/collector/direct"
 	results := writeArtifact(t, "only opted-in submitted commands cross the live collector stream; playback and follow-ups stay correlated", map[string]any{"node": sofa, "excluded": study})
-	var collector *direct_ws.Collector
+	var collector *nodelink.Collector
 	h := newTestHub(t, hubOptions{
 		configure: func(cfg *config.Bundle) {
 			for i := range cfg.Nodes.AcousticGroups {
@@ -30,8 +30,8 @@ func TestDirectCollectorTurnBoundaries(t *testing.T) {
 				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
 			}
 		},
-		bridge: func(deps *habridge.Deps) {
-			collector = direct_ws.NewCollector(t.Context(), deps.DB, []config.NodeConfig{{NodeID: sofa, CollectDirectTurns: true}, {NodeID: study}})
+		bridge: func(deps *hubapi.Deps) {
+			collector = nodelink.NewCollector(t.Context(), deps.DB, []config.NodeConfig{{NodeID: sofa, CollectTurns: true}, {NodeID: study}})
 			deps.DirectCollector = collector
 			deps.IsTrustedIngressPeer = func(string) bool { return true }
 		},
@@ -41,7 +41,7 @@ func TestDirectCollectorTurnBoundaries(t *testing.T) {
 		},
 	})
 	bridge := h.httpServer(t)
-	lan := httptest.NewServer(direct_ws.NewServer(direct_ws.Deps{
+	lan := httptest.NewServer(nodelink.NewServer(nodelink.Deps{
 		Collector: collector, Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
 		NodeTokens: map[string]string{sofa: "living", study: "study"},
 	}).Handler())
@@ -97,7 +97,8 @@ func TestDirectCollectorTurnBoundaries(t *testing.T) {
 		must(t, err)
 		var meta map[string]any
 		must(t, json.Unmarshal(data, &meta))
-		if meta["run_id"] != turn || meta["hub_turn_id"] != turn || meta["node_id"] != sofa || meta["transport"] != "direct_ws" || meta["pcm_bytes"] != float64(len(want)) || bytes.Contains(data, []byte("sensitive upstream")) || bytes.Contains(data, []byte("light.living_main")) {
+		if meta["run_id"] != turn || meta["hub_turn_id"] != turn || meta["node_id"] != sofa || meta["transport"] != "nodelink" || meta["pcm_bytes"] != float64(len(want)) || bytes.Contains(data, []byte("sensitive upstream")) || bytes.Contains(data, []byte("light.living_main")) {
+
 			t.Fatalf("wrong command or leaked details: %s", data)
 		}
 		got := make([]byte, len(want))

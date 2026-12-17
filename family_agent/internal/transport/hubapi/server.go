@@ -1,5 +1,5 @@
-// Package habridge serves the Home Assistant integration and Ingress management API.
-package habridge
+// Package hubapi serves the authenticated HTTP/SSE API and Ingress management UI.
+package hubapi
 
 import (
 	"context"
@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	maxJSONBytes = 1 << 20
-	maxSTTBytes  = 10 << 20
+	maxJSONBytes       = 1 << 20
+	maxVoiceprintBytes = 10 << 20
 )
 
 type Deps struct {
@@ -42,10 +42,8 @@ type Deps struct {
 	Memory               memory.Store
 	Scheduler            scheduler.Engine
 	Brain                brain.Engine
-	Speech               speech.Provider
 	Bus                  homebus.Bus
 	MCP                  *tools.MCPManager
-	DeniedDomains        []string
 	APIToken             string
 	IngressUI            http.Handler
 	DirectCollector      http.Handler
@@ -67,10 +65,7 @@ func NewServer(deps Deps) *Server {
 	if deps.DirectCollector != nil {
 		api.Handle("GET /api/v1/collector/direct", deps.DirectCollector)
 	}
-	api.HandleFunc("POST /api/v1/stt", s.stt)
-	api.HandleFunc("POST /api/v1/tts", s.tts)
-	api.HandleFunc("POST /api/v1/wake/claim", s.claimWake)
-	api.HandleFunc("POST /api/v1/wake/release", s.releaseWake)
+
 	api.HandleFunc("GET /api/v1/nodes", s.listNodes)
 	api.HandleFunc("GET /api/v1/members", s.listMembers)
 	api.HandleFunc("POST /api/v1/members", s.upsertMember)
@@ -184,42 +179,14 @@ func (p *supervisorPeers) trusted(remoteAddr string) bool {
 	return slices.Contains(p.addresses, peer.Addr().Unmap())
 }
 
-type pipelineSafetyResponse struct {
-	Healthy               bool                   `json:"healthy"`
-	Warnings              []string               `json:"warnings"`
-	ExposedDeniedEntities []string               `json:"exposed_denied_entities"`
-	Pipelines             []homebus.PipelineInfo `json:"pipelines"`
-}
-
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	report, err := s.deps.Bus.CheckPipelineSafety(r.Context(), s.deps.DeniedDomains)
-	if err != nil {
-		slog.WarnContext(r.Context(), "checking Assist pipeline safety", "error", err)
-		report.Healthy = false
-		report.Warnings = append(report.Warnings, "Unable to verify Assist pipeline safety.")
-	}
-	writeJSON(w, http.StatusOK, struct {
-		Status         string                 `json:"status"`
-		PipelineSafety pipelineSafetyResponse `json:"pipeline_safety"`
-	}{
-		Status: "ok",
-		PipelineSafety: pipelineSafetyResponse{
-			Healthy:               report.Healthy,
-			Warnings:              jsonList(report.Warnings),
-			ExposedDeniedEntities: jsonList(report.ExposedDeniedEntities),
-			Pipelines:             jsonList(report.Pipelines),
-		},
-	})
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 type TurnRequest struct {
 	TurnID               string `json:"turn_id"`
 	HAConversationID     string `json:"ha_conversation_id"`
 	HAUserID             string `json:"ha_user_id"`
-	SatelliteID          string `json:"satellite_id"`
-	NodeID               string `json:"node_id"`
-	DeviceID             string `json:"device_id"`
-	LeaseID              string `json:"lease_id"`
 	ContinuationVerified bool   `json:"continuation_verified"`
 	Transcript           string `json:"transcript"`
 }
@@ -234,12 +201,9 @@ func (s *Server) turnStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "transcript must not be empty")
 		return
 	}
-	req.SatelliteID = strings.TrimSpace(req.SatelliteID)
-	req.NodeID = strings.TrimSpace(req.NodeID)
-	isSatellite := req.SatelliteID != "" || req.NodeID != ""
-	profile, ok := s.turnNode(req)
-	if !ok {
-		writeError(w, http.StatusNotFound, "node or satellite is not configured")
+	haUserID := strings.TrimSpace(req.HAUserID)
+	if haUserID == "" {
+		writeError(w, http.StatusBadRequest, "ha_user_id is required")
 		return
 	}
 	if _, ok := w.(http.Flusher); !ok {
@@ -251,24 +215,10 @@ func (s *Server) turnStream(w http.ResponseWriter, r *http.Request) {
 		turnID = domain.NewULID(receivedAt)
 	}
 
+	// An authenticated HA UI chat has no physical room and cannot establish member presence.
+	profile := domain.NodeProfile{PrivacyLevel: domain.PrivacyPublic, DefaultSpeechPace: "normal"}
 	turnCtx, cancelTurn := context.WithCancel(r.Context())
 	defer cancelTurn()
-	var heartbeatDone <-chan struct{}
-	if req.LeaseID != "" {
-		ttl, ok := s.deps.Nodes.RenewLeaseWithTTL(req.LeaseID)
-		if !ok {
-			writeError(w, http.StatusConflict, "wake lease expired or inactive")
-			return
-		}
-		heartbeatDone = s.heartbeat(turnCtx, cancelTurn, req.LeaseID, max(10*time.Millisecond, ttl/3))
-	}
-	// Stock satellites reuse an HA entity context that does not identify the speaker.
-	var haUserID string
-	var continuationVerified bool
-	if !isSatellite {
-		haUserID = strings.TrimSpace(req.HAUserID)
-		continuationVerified = req.ContinuationVerified && haUserID != ""
-	}
 	speaker := s.deps.Identity.Resolve(turnCtx, identity.IdentityInput{Node: profile, HAUserID: haUserID, TurnID: turnID})
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -279,60 +229,16 @@ func (s *Server) turnStream(w http.ResponseWriter, r *http.Request) {
 		TurnID:               turnID,
 		HAConversationID:     req.HAConversationID,
 		HAUserID:             haUserID,
-		ContinuationVerified: continuationVerified,
-		LeaseID:              req.LeaseID,
+		ContinuationVerified: req.ContinuationVerified,
 		Node:                 profile,
 		Speaker:              speaker,
 		Transcript:           req.Transcript,
 		ReceivedAt:           receivedAt,
-		TransportMode:        "ha_bridge",
+		TransportMode:        "hubapi",
 	})
-	outcome := streamEvents(turnCtx, w, events, haUserID != "")
+	outcome := streamEvents(turnCtx, w, events, true)
 	cancelTurn()
-	if heartbeatDone != nil {
-		<-heartbeatDone
-	}
 	s.deps.Brain.AcknowledgePlayback(turnID, outcome)
-}
-
-func (s *Server) turnNode(req TurnRequest) (domain.NodeProfile, bool) {
-	if req.NodeID != "" {
-		if profile, ok := s.deps.Nodes.Profile(req.NodeID); ok {
-			return profile, true
-		}
-	}
-	if req.SatelliteID != "" {
-		return s.deps.Nodes.ProfileByAssistEntity(req.SatelliteID)
-	}
-	if req.NodeID != "" {
-		return domain.NodeProfile{}, false
-	}
-	// An HA UI chat has no physical room and cannot establish member presence.
-	return domain.NodeProfile{PrivacyLevel: domain.PrivacyPublic, DefaultSpeechPace: "normal"}, true
-}
-
-func (s *Server) heartbeat(ctx context.Context, cancelTurn context.CancelFunc, leaseID string, interval time.Duration) <-chan struct{} {
-	done := make(chan struct{})
-	ticker := time.NewTicker(interval)
-	go func() {
-		defer close(done)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if ctx.Err() != nil {
-					return
-				}
-				if !s.deps.Nodes.RenewLease(leaseID) {
-					cancelTurn()
-					return
-				}
-			}
-		}
-	}()
-	return done
 }
 
 func streamEvents(ctx context.Context, w http.ResponseWriter, events <-chan brain.TurnEvent, supportsContinuation bool) brain.PlaybackOutcome {
@@ -412,136 +318,7 @@ func writeEvent(w http.ResponseWriter, event brain.TurnEvent, supportsContinuati
 	return err
 }
 
-func (s *Server) stt(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSTTBytes))
-	if err != nil {
-		writeBodyError(w, err, "could not read audio")
-		return
-	}
-	if speech.IsWAV(body) {
-		body, err = speech.StripWAVHeader(body)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "WAV audio must be 16 kHz mono PCM16")
-			return
-		}
-	}
-	if len(body) == 0 {
-		writeError(w, http.StatusBadRequest, "audio must not be empty")
-		return
-	}
-	text, err := s.deps.Speech.Transcribe(r.Context(), body, r.URL.Query().Get("language"))
-	if err != nil {
-		requestFailure(w, r, http.StatusBadGateway, "transcribe audio", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"text": text})
-}
 
-func (s *Server) tts(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Text string `json:"text"`
-		Pace string `json:"pace"`
-	}
-	if !readJSON(w, r, &req) {
-		return
-	}
-	if strings.TrimSpace(req.Text) == "" {
-		writeError(w, http.StatusBadRequest, "text must not be empty")
-		return
-	}
-	if req.Pace == "" {
-		req.Pace = "normal"
-	}
-	if req.Pace != "normal" && req.Pace != "clear_slow" {
-		writeError(w, http.StatusBadRequest, "invalid speech pace")
-		return
-	}
-	wav, hit, err := synthesize(r.Context(), s.deps.Speech, req.Text, req.Pace)
-	if err != nil {
-		requestFailure(w, r, http.StatusBadGateway, "synthesize speech", err)
-		return
-	}
-	cache := "miss"
-	if hit {
-		cache = "hit"
-	}
-	w.Header().Set("X-Placeholder-Cache", cache)
-	w.Header().Set("Content-Type", "audio/wav")
-	if _, err := w.Write(wav); err != nil {
-		slog.DebugContext(r.Context(), "writing synthesized audio", "error", err)
-	}
-}
-
-func synthesize(ctx context.Context, provider speech.Provider, text, pace string) ([]byte, bool, error) {
-	if reporting, ok := provider.(interface {
-		SynthesizeWithCacheStatus(context.Context, string, string) ([]byte, bool, error)
-	}); ok {
-		return reporting.SynthesizeWithCacheStatus(ctx, text, pace)
-	}
-	// A provider without cache status can still expose the built-in placeholders by key.
-	for _, key := range [...]string{"checking_info", "checking_device", "thinking"} {
-		if phrase, ok := provider.PlaceholderText(key); ok && phrase == text {
-			if wav, _, hit := provider.CachedPlaceholder(key); hit {
-				return wav, true, ctx.Err()
-			}
-		}
-	}
-	wav, err := provider.Synthesize(ctx, text, pace)
-	return wav, false, err
-}
-
-func (s *Server) claimWake(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		NodeID          string  `json:"node_id"`
-		AcousticGroupID string  `json:"acoustic_group_id"`
-		SpeechRMSdB     float64 `json:"speech_rms_db"`
-		NoiseFloordB    float64 `json:"noise_floor_db"`
-	}
-	receivedAt := time.Now()
-	if !readJSON(w, r, &req) {
-		return
-	}
-	if strings.TrimSpace(req.NodeID) == "" {
-		writeError(w, http.StatusBadRequest, "node_id must not be empty")
-		return
-	}
-	result, err := s.deps.Nodes.ClaimWake(r.Context(), node.WakeClaim{
-		NodeID: req.NodeID, AcousticGroupID: req.AcousticGroupID,
-		SpeechRMSdB: req.SpeechRMSdB, NoiseFloordB: req.NoiseFloordB, ReceivedAt: receivedAt,
-	})
-	if err != nil {
-		requestFailure(w, r, http.StatusBadRequest, "claim wake lease", err)
-		return
-	}
-	if r.Context().Err() != nil {
-		if result.Won {
-			s.deps.Nodes.ReleaseLease(result.LeaseID)
-		}
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(result); err != nil {
-		if result.Won {
-			s.deps.Nodes.ReleaseLease(result.LeaseID)
-		}
-		slog.DebugContext(r.Context(), "writing wake lease", "error", err)
-	}
-}
-
-func (s *Server) releaseWake(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		LeaseID string `json:"lease_id"`
-	}
-	if !readJSON(w, r, &req) {
-		return
-	}
-	if strings.TrimSpace(req.LeaseID) == "" {
-		writeError(w, http.StatusBadRequest, "lease_id must not be empty")
-		return
-	}
-	s.deps.Nodes.ReleaseLease(req.LeaseID)
-	w.WriteHeader(http.StatusNoContent)
-}
 
 func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	profiles := s.deps.Nodes.ListProfiles()
@@ -551,7 +328,8 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	if sb, ok := s.deps.Bus.(snapshotBus); ok {
 		if snap, err := sb.HomeSnapshot(r.Context(), 15*time.Second); err == nil && snap != nil {
 			for i := range profiles {
-				if area := snap.ResolveNodeArea(profiles[i].NodeID, profiles[i].AssistEntityID, profiles[i].HAAreaID); area.AreaID != "" {
+				if area := snap.ResolveNodeArea(profiles[i].NodeID, profiles[i].HAAreaID); area.AreaID != "" {
+
 					profiles[i].HAAreaID = area.AreaID
 					profiles[i].RoomID = area.AreaID
 				}
@@ -628,12 +406,12 @@ func (s *Server) enrollVoiceprint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	memberID := r.PathValue("member_id")
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSTTBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxVoiceprintBytes+1))
 	if err != nil {
 		requestFailure(w, r, http.StatusBadRequest, "read voiceprint sample", err)
 		return
 	}
-	if len(raw) > maxSTTBytes {
+	if len(raw) > maxVoiceprintBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "voiceprint sample exceeds maximum size")
 		return
 	}

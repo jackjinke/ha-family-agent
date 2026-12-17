@@ -1,4 +1,4 @@
-"""Offline collector E2E tests against HTTP, storage, and Assist's run hooks."""
+"""Offline collector E2E tests against HTTP, storage, and nodelink turn streaming."""
 
 import asyncio
 from base64 import b64encode
@@ -33,11 +33,9 @@ with pytest.MonkeyPatch.context() as import_path:
         StorageError,
         WebDavStorageBackend,
     )
-    from custom_components.ha_family_agent.conversation import async_run_bridge_turn
     from custom_components.ha_family_agent.hub_client import HubClient
 
 NODE = "living_room_satellite"
-SATELLITE = f"assist_satellite.{NODE}_assist_satellite"
 TOKEN = "fixture-upload-only"
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "X-Device-Id": NODE, "Content-Type": "audio/wav"}
 START = datetime(2026, 12, 5, 17, tzinfo=UTC)
@@ -341,53 +339,8 @@ def test_smb_forwarding_resets_only_its_connection_and_retries(monkeypatch):
     asyncio.run(exercise())
 
 
-class _PipelineRun:
-    """Assist's per-run hook contract and its independent device debug queue."""
-
-    def __init__(self, hass, run_id):
-        self.hass = hass
-        self.id = run_id
-        self.context = SimpleNamespace(id="context-shared")
-        self._device_id = "device-shared"
-        self.events = []
-
-    def process_event(self, event):
-        self.events.append(event)
-
-    def _forward_audio(self, audio):
-        if queue := self.hass.data["assist_pipeline"].device_audio_queues.get(self._device_id):
-            queue.put_nowait(audio)
-
-    def emit(self, stage, ms=0, **data):
-        self.process_event(SimpleNamespace(
-            type=stage, timestamp=(START + timedelta(milliseconds=ms)).isoformat(), data=data,
-        ))
-
-
-@pytest.fixture(params=["current", "minimum"], ids=["capture_audio", "_capture_chunk"])
-def offline_ha(monkeypatch, request):
-    if request.param == "minimum":
-        class PipelineRun(_PipelineRun):
-            def _capture_chunk(self, audio_bytes):
-                self._forward_audio(audio_bytes)
-
-            def feed_audio(self, audio_bytes):
-                self._capture_chunk(audio_bytes)
-    else:
-        class PipelineRun(_PipelineRun):
-            @property
-            def device_id(self):
-                return self._device_id
-
-            def capture_audio(self, audio_bytes):
-                self._forward_audio(audio_bytes)
-
-            def feed_audio(self, audio_bytes):
-                self.capture_audio(audio_bytes)
-
-    class State:
-        running = object()
-
+@pytest.fixture
+def offline_ha(monkeypatch):
     async def forward(entry, platforms):
         loaded[:] = platforms
 
@@ -408,13 +361,10 @@ def offline_ha(monkeypatch, request):
     app = web.Application()
     loaded = []
     tasks = []
-    queues = {}
-    satellite = SimpleNamespace(config_entry_id="esphome-entry", device_id="device-shared", area_id=None)
-    esphome = SimpleNamespace(domain="esphome", runtime_data=SimpleNamespace(device_info=SimpleNamespace(name=NODE)))
     hass = SimpleNamespace(
-        data={"assist_pipeline": SimpleNamespace(device_audio_queues=queues)},
+        data={},
         config_entries=SimpleNamespace(
-            async_forward_entry_setups=forward, async_unload_platforms=unload, async_get_entry=lambda _id: esphome,
+            async_forward_entry_setups=forward, async_unload_platforms=unload,
         ),
         async_create_background_task=background,
         http=Http(),
@@ -422,129 +372,19 @@ def offline_ha(monkeypatch, request):
     )
     entry = SimpleNamespace(data={}, options={}, async_on_unload=lambda _: None)
     _module(monkeypatch, "homeassistant.components.http", HomeAssistantView=object)
-    _module(monkeypatch, "homeassistant.components.assist_pipeline.pipeline",
-            KEY_ASSIST_PIPELINE="assist_pipeline", PipelineRun=PipelineRun)
-    _module(monkeypatch, "homeassistant.core", CoreState=State, callback=lambda func: func)
     _module(monkeypatch, "homeassistant.helpers.aiohttp_client", async_get_clientsession=lambda h: h.session)
-    _module(monkeypatch, "homeassistant.helpers.start", async_at_started=lambda hass, action: lambda: None)
-    _module(monkeypatch, "homeassistant.helpers.issue_registry", async_delete_issue=lambda *args: None)
     _module(monkeypatch, "homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *args: None)
-    _module(monkeypatch, "homeassistant.helpers.device_registry",
-            async_get=lambda _: SimpleNamespace(async_get=lambda _id: SimpleNamespace(area_id="living_room")))
-    _module(monkeypatch, "homeassistant.helpers.entity_registry",
-            async_get=lambda _: SimpleNamespace(async_get={SATELLITE: satellite}.get))
-    return hass, entry, app, loaded, queues, tasks, PipelineRun
+    return hass, entry, app, loaded, {}, tasks, None
 
 
-def _begin(run, **data):
-    run.emit("run-start", pipeline="test-pipeline", conversation_id="ha-chat", **data)
-    run.feed_audio(b"\x01\x02" * 16)  # Wake-stage samples must not enter the command artifact.
-    run.emit("stt-start", 100, metadata={"sample_rate": 16000, "bit_rate": 16, "channel": 1})
-
-
-def _finish(run, text):
-    run.emit("stt-end", 650, stt_output={"text": text})
-    run.emit("intent-start", 675)
-    run.emit("intent-progress", 800, chat_log_delta={"tool_calls": [{"tool_name": "measure"}]})
-    run.emit("intent-end", 950, intent_output={
-        "response": {"speech": {"plain": {"speech": "It is clear."}}},
-        "conversation_id": "ha-new-chat",
-    })
-    run.emit("run-end", 1250)
-
-
-def test_satellite_run_artifacts_and_private_browser_audio_exclusion(tmp_path, offline_ha):
+def test_collector_opt_in_reload_and_token_rotation(tmp_path, offline_ha):
     async def exercise():
-        hass, entry, _, _, queues, tasks, pipeline_run = offline_ha
-        async with TestServer(web.Application()) as hub, ClientSession() as session:
-            hass.session = session
-            entry.data = {"hub_url": str(hub.make_url("/"))}
-            entry.options = {
-                "collector_enabled": True, "collector_storage_path": str(tmp_path), "collector_ingest_token": TOKEN,
-            }
-            assert await async_setup_entry(hass, entry)
-            recorder = get_collector(hass).recorder
-            satellite = pipeline_run(hass, "satellite-run")
-            browser = pipeline_run(hass, "browser-run")
-            impersonation = pipeline_run(hass, "other-domain-run")
-            _begin(satellite, satellite_id=SATELLITE)
-            _begin(browser)
-            _begin(impersonation, satellite_id="mobile_app.example")
-            command_pcm = b"\x20\x01\x30\x01" * 240
-            satellite.feed_audio(command_pcm[:64])
-            browser.feed_audio(b"\x02\x03" * 480)
-            impersonation.feed_audio(b"\x04\x05" * 480)
-            satellite.feed_audio(command_pcm[64:])
-            satellite.emit("stt-vad-start", 150, timestamp=180)
-            satellite.emit("stt-vad-end", 500, timestamp=470)
-
-            async def hub_turn(request):
-                return web.Response(content_type="text/event-stream", body=(
-                    b'event: tool_started\ndata: {"tool_name":"weather"}\n\n'
-                    b'event: text_clause\ndata: {"text":"It is clear."}\n\n'
-                    b'event: generation_done\ndata: {"turn_id":"hub-turn","hub_conversation_id":"hub-chat",'
-                    b'"status":"succeeded","node_id":"living_room_satellite","room_id":"living_room",'
-                    b'"speaker_kind":"ambiguous"}\n\n'
-                ))
-
-            hub_app = web.Application()
-            hub_app.router.add_post("/api/v1/turn/stream", hub_turn)
-            async with TestServer(hub_app) as server:
-                bridge = HubClient(session, str(server.make_url("/")), "fixture-hub-token")
-                user_input = SimpleNamespace(
-                    context=SimpleNamespace(id=satellite.context.id, user_id=None), text="What is the weather?",
-                    satellite_id=SATELLITE, conversation_id="ha-chat",
-                )
-                await async_run_bridge_turn(bridge, user_input, on_event=recorder.bridge_observer(user_input))
-                user_input.satellite_id = None
-                assert recorder.bridge_observer(user_input) is None
-
-            previous_tasks = len(tasks)
-            _finish(browser, "Browser only")
-            _finish(impersonation, "Other domain only")
-            _finish(satellite, "What is the weather?")
-            await asyncio.gather(*tasks[previous_tasks:])
-            assert not queues
-            root = tmp_path / NODE / "2026-12-05"
-            wav_path = root / "20261205T170000.000000Z_satellite-run_command.wav"
-            record_path = root / "20261205T170000.000000Z_satellite-run_interaction.json"
-            assert sorted(path for path in tmp_path.rglob("*") if path.is_file()) == [wav_path, record_path]
-            record = json.loads(record_path.read_bytes())
-            assert record["schema_version"] == 1
-            assert record["node_id"] == NODE
-            assert record["room_id"] == "living_room"
-            assert record["stt_text"] == "What is the weather?"
-            assert record["conversation_id"] == "ha-new-chat"
-            assert record["speaker_kind"] == "ambiguous"
-            assert record["hub_conversation_id"] == "hub-chat"
-            assert record["hub_turn_id"] == "hub-turn"
-            assert record["status"] == "succeeded"
-            assert record["reply"] == "It is clear."
-            assert record["tools"] == [
-                {"kind": "started", "tool_name": "weather"}, {"kind": "call", "tool_name": "measure"},
-            ]
-            assert record["timings_ms"] == {"stt_ms": 550, "intent_ms": 275, "vad_speech_ms": 290, "total_ms": 1250}
-            with wave.open(str(wav_path), "rb") as saved:
-                assert (saved.getframerate(), saved.getnchannels(), saved.getsampwidth()) == (16000, 1, 2)
-                assert saved.readframes(saved.getnframes()) == command_pcm
-            assert record["command_audio"] == {
-                "wav_file": wav_path.name, "num_frames": 480, "duration_ms": 30,
-                "sample_rate": 16000, "channels": 1, "bits_per_sample": 16, "wav_bytes": 1004,
-                "wav_sha256": sha256(wav_path.read_bytes()).hexdigest(),
-            }
-            assert await async_unload_entry(hass, entry)
-
-    asyncio.run(exercise())
-
-
-def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
-    async def exercise():
-        hass, entry, app, loaded, queues, tasks, pipeline_run = offline_ha
+        hass, entry, app, loaded, _, _, _ = offline_ha
         async with TestServer(web.Application()) as hub, ClientSession() as session:
             hass.session = session
             entry.data = {"hub_url": str(hub.make_url("/"))}
             assert await async_setup_entry(hass, entry)
-            assert "sensor" not in loaded
+            assert loaded == []
             assert not list(app.router.routes())
             assert await async_unload_entry(hass, entry)
             enabled = {
@@ -552,43 +392,17 @@ def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
             }
             entry.options = enabled
             assert await async_setup_entry(hass, entry)
-            assert "sensor" in loaded
+            assert loaded == ["sensor"]
             async with TestServer(app) as server:
                 url = server.make_url(UPLOAD_API_PATH)
                 assert (await _post(session, url, HEADERS, _wav()))[0] == 201
-                run = pipeline_run(hass, "ui-debug-run")
-                _begin(run, satellite_id=SATELLITE)
-                run.feed_audio(b"\x10\x00" * 16)
-                debug_queue = asyncio.Queue()
-                queues[run._device_id] = debug_queue
-                debug_pcm = b"\x20\x00" * 16
-                run.feed_audio(debug_pcm)
-                run.feed_audio(None)
-                assert debug_queue.get_nowait() == debug_pcm
-                assert debug_queue.get_nowait() is None
-                assert queues.pop(run._device_id) is debug_queue
-                run.feed_audio(b"\x30\x00" * 16)
-                run.emit("error", 700, code="stt-no-text-recognized")
-                previous_tasks = len(tasks)
-                run.emit("run-end", 750)
-                await asyncio.gather(*tasks[previous_tasks:])
-                record_path, = tmp_path.rglob("*_interaction.json")
-                record = json.loads(record_path.read_bytes())
-                assert record["status"] == "error"
-                assert record["error"] == {"code": "stt-no-text-recognized"}
-                assert record["command_audio"] is None
-                assert record["command_capture_skipped"] == "ha_debug_capture"
-                assert not list(tmp_path.rglob("*_command.wav"))
 
                 entry.options = {**enabled, "collector_enabled": False}
                 assert await async_unload_entry(hass, entry)
                 assert await async_setup_entry(hass, entry)
-                assert "sensor" not in loaded
+                assert loaded == []
                 async with session.post(url, headers=HEADERS, data=_wav()) as response:
                     assert response.status == 404
-                _begin(run, satellite_id=SATELLITE)
-                _finish(run, "Recording is disabled")
-                assert list(tmp_path.rglob("*_interaction.json")) == [record_path]
 
                 new_upload_token = "fixture-new-upload-only"
                 entry.options = {**enabled, "collector_ingest_token": new_upload_token}
@@ -605,7 +419,7 @@ def test_collector_opt_in_reload_and_debug_capture_yield(tmp_path, offline_ha):
 
 def _direct_record(run_id, **fields):
     return {
-        "schema_version": 1, "transport": "direct_ws", "node_id": NODE, "room_id": "living_room",
+        "schema_version": 1, "transport": "nodelink", "node_id": NODE, "room_id": "living_room",
         "run_id": run_id, "hub_turn_id": run_id, "hub_conversation_id": "conv-fixture",
         "started_utc": "2026-12-05T17:00:00.123456789Z", "ended_utc": "2026-12-05T17:00:01Z",
         "is_follow_up": False, "stt_text": "Is it clear?", "speaker_kind": "unenrolled",
@@ -625,7 +439,7 @@ def _direct_settings(entry, server, **options):
     entry.options = {"collector_enabled": True, "collector_ingest_token": TOKEN, **options}
 
 
-@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+
 def test_direct_collector_saves_two_turns_and_audio_free_trace(tmp_path, offline_ha):
     async def exercise():
         hass, entry, _, _, _, _, _ = offline_ha
@@ -690,7 +504,7 @@ def test_direct_collector_saves_two_turns_and_audio_free_trace(tmp_path, offline
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+
 def test_direct_reconnects_after_invalid_http_and_frames(tmp_path, offline_ha, monkeypatch):
     async def exercise():
         hass, entry, _, _, _, _, _ = offline_ha
@@ -765,12 +579,11 @@ def test_direct_reconnects_after_invalid_http_and_frames(tmp_path, offline_ha, m
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+
 def test_direct_collector_stops_after_failed_setup_unload_and_reload(tmp_path, offline_ha):
     async def exercise():
-        hass, entry, _, _, _, tasks, pipeline = offline_ha
+        hass, entry, _, _, _, tasks, _ = offline_ha
         normal_forward = hass.config_entries.async_forward_entry_setups
-        handle = pipeline.process_event
         opened = asyncio.Queue()
         release = asyncio.Event()
 
@@ -806,7 +619,6 @@ def test_direct_collector_stops_after_failed_setup_unload_and_reload(tmp_path, o
                         await async_setup_entry(hass, entry)
                     assert get_collector(hass) is None
                     assert all(task.done() for task in tasks)
-                    assert pipeline.process_event is handle
 
                     hass.config_entries.async_forward_entry_setups = normal_forward
                     for _ in range(2):
@@ -823,7 +635,7 @@ def test_direct_collector_stops_after_failed_setup_unload_and_reload(tmp_path, o
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+
 def test_direct_collector_nas_failure_does_not_block_next_turn(offline_ha):
     async def exercise():
         hass, entry, _, _, _, _, _ = offline_ha
@@ -871,7 +683,7 @@ def test_direct_collector_nas_failure_does_not_block_next_turn(offline_ha):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("offline_ha", ["current"], indirect=True)
+
 def test_direct_idle_reconnect_and_unload_cancels_pending_nas_write(offline_ha, monkeypatch):
     async def exercise():
         hass, entry, _, _, _, _, _ = offline_ha

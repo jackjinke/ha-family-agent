@@ -1,4 +1,4 @@
-package direct_ws
+package nodelink
 
 import (
 	"context"
@@ -31,7 +31,7 @@ type subscription struct {
 func NewCollector(ctx context.Context, db *store.DB, nodes []config.NodeConfig) *Collector {
 	c := &Collector{stop: ctx.Done(), db: db, nodes: make(map[string]bool)}
 	for _, n := range nodes {
-		if n.CollectDirectTurns {
+		if n.CollectTurns {
 			c.nodes[n.NodeID] = true
 		}
 	}
@@ -86,7 +86,8 @@ func (c *Collector) begin(node domain.NodeProfile, id, parent string) *interacti
 		return nil
 	}
 	return &interaction{
-		owner: c, sub: sub, SchemaVersion: 1, Transport: "direct_ws",
+		owner: c, sub: sub, SchemaVersion: 1, Transport: "nodelink",
+
 		NodeID: node.NodeID, RoomID: node.RoomID, RunID: id, TurnID: id,
 		ParentTurnID: parent, FollowUp: parent != "", Started: time.Now().UTC(),
 		Timings: make(map[string]int64), Tools: []toolDecision{},

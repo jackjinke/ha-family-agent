@@ -94,8 +94,8 @@ type Engine interface {
 }
 
 const (
-	transportHABridge    = "ha_bridge"
-	transportDirectWS    = "direct_ws"
+	transportHubAPI      = "hubapi"
+	transportNodeLink    = "nodelink"
 	defaultMaxToolRounds = 4
 	defaultGraceMS       = 400
 	defaultFollowUpTTL   = 30 * time.Second
@@ -243,7 +243,7 @@ func (e *TurnEngine) RunTurn(ctx context.Context, in TurnInput) <-chan TurnEvent
 		in.ReceivedAt = clock()
 	}
 	if in.TransportMode == "" {
-		in.TransportMode = transportHABridge
+		in.TransportMode = transportHubAPI
 	}
 	var continueReminder bool
 	if slot, ok := e.takeFollowUp(in); ok {
@@ -296,7 +296,7 @@ func (e *TurnEngine) takeFollowUp(in TurnInput) (followUpSlot, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch in.TransportMode {
-	case transportDirectWS:
+	case transportNodeLink:
 		e.activeDirect[in.Node.NodeID] = in.TurnID
 		if !in.ContinuationVerified {
 			delete(e.directSlots, in.Node.NodeID)
@@ -307,7 +307,7 @@ func (e *TurnEngine) takeFollowUp(in TurnInput) (followUpSlot, bool) {
 			delete(e.directSlots, in.Node.NodeID)
 			return slot, true
 		}
-	case transportHABridge:
+	case transportHubAPI:
 		if !in.ContinuationVerified || in.HAUserID == "" || in.HAConversationID == "" {
 			break
 		}
@@ -327,7 +327,7 @@ func (e *TurnEngine) finishFollowUp(run *turnRun, wantContinue bool, expiresAt t
 		tools.IsPersonalReminderRequest(in.Transcript)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if in.TransportMode == transportDirectWS {
+	if in.TransportMode == transportNodeLink {
 		// A new turn on this node may have started while the previous one
 		// was generating; the older turn must not rearm its dialogue.
 		if e.activeDirect[in.Node.NodeID] != in.TurnID {
@@ -343,7 +343,7 @@ func (e *TurnEngine) finishFollowUp(run *turnRun, wantContinue bool, expiresAt t
 		SourceTurnID:     in.TurnID, HubConversationID: in.HubConversationID, TurnIndex: in.TurnIndex,
 		PrincipalKind: in.Speaker.Kind, PrincipalMemberID: in.Speaker.MemberID, ExpiresAt: expiresAt,
 	}
-	if in.TransportMode == transportDirectWS {
+	if in.TransportMode == transportNodeLink {
 		e.directSlots[in.Node.NodeID] = slot
 	} else {
 		e.uiSlots[uiSlotKey{in.HAUserID, in.HAConversationID}] = slot
@@ -354,7 +354,7 @@ func (e *TurnEngine) finishFollowUp(run *turnRun, wantContinue bool, expiresAt t
 func (e *TurnEngine) disarmFollowUp(in TurnInput) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if in.TransportMode == transportDirectWS {
+	if in.TransportMode == transportNodeLink {
 		if e.directSlots[in.Node.NodeID].SourceTurnID == in.TurnID {
 			delete(e.directSlots, in.Node.NodeID)
 		}
@@ -382,11 +382,11 @@ func (e *TurnEngine) AcknowledgePlayback(turnID string, outcome PlaybackOutcome)
 		return
 	}
 	switch pending.transportMode {
-	case transportHABridge:
+	case transportHubAPI:
 		if outcome.Status == PlaybackUnobserved {
 			e.mem.EnqueueCuration(pending.turn)
 		}
-	case transportDirectWS:
+	case transportNodeLink:
 		if outcome.Status == PlaybackConfirmedCompleted {
 			e.mem.EnqueueCuration(pending.turn)
 		}
@@ -563,7 +563,7 @@ func (r *turnRun) elapsedMS(at time.Time) int64 {
 func (r *turnRun) canFollowUp() bool {
 	in := r.in
 	return in.TurnIndex < in.Speaker.Policy.MaxFollowUpTurns &&
-		(in.TransportMode == transportDirectWS || in.TransportMode == transportHABridge && in.HAUserID != "")
+		(in.TransportMode == transportNodeLink || in.TransportMode == transportHubAPI && in.HAUserID != "")
 }
 
 func (r *turnRun) generate(ctx context.Context) error {
@@ -575,7 +575,8 @@ func (r *turnRun) generate(ctx context.Context) error {
 		snap = sp.HomeSnapshot(ctx, 15*time.Second)
 	}
 	if snap != nil && r.in.Node.NodeID != "" {
-		if area := snap.ResolveNodeArea(r.in.Node.NodeID, r.in.Node.AssistEntityID, r.in.Node.HAAreaID); area.AreaID != "" {
+		if area := snap.ResolveNodeArea(r.in.Node.NodeID, r.in.Node.HAAreaID); area.AreaID != "" {
+
 			prevRoom := r.in.Node.RoomID
 			r.in.Node.HAAreaID = area.AreaID
 			r.in.Node.RoomID = area.AreaID
@@ -645,7 +646,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	instructions := buildInstructions(e.promptTmpl, data)
 
-	if r.thinkingGrace > 0 && in.TransportMode == transportDirectWS {
+	if r.thinkingGrace > 0 && in.TransportMode == transportNodeLink {
 		delay := r.thinkingGrace - r.now().Sub(in.ReceivedAt)
 		if delay < 0 {
 			delay = 0
@@ -654,7 +655,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 		defer timer.Stop()
 		r.thinkingCh = timer.C
 	}
-	if r.pulseInitial > 0 && r.pulseInterval > 0 && in.TransportMode == transportDirectWS {
+	if r.pulseInitial > 0 && r.pulseInterval > 0 && in.TransportMode == transportNodeLink {
 		delay := r.pulseInitial - r.now().Sub(in.ReceivedAt)
 		if delay < 0 {
 			delay = 0

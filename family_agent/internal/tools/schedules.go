@@ -307,8 +307,7 @@ func (r *DefaultRegistry) checkScheduleEvent(ctx context.Context, node domain.No
 	if !errors.Is(err, sql.ErrNoRows) {
 		return deniedResult("deny.entity_not_exposed", "This event source is not available for general schedules.")
 	}
-	exposed, err := r.bus.IsExposed(ctx, entity)
-	if err != nil || !exposed {
+	if !r.guard.IsExposed(entity) {
 		return deniedResult("deny.entity_not_exposed", "This event source is not available.")
 	}
 	area := areaMembership{bus: r.bus, id: node.HAAreaID}

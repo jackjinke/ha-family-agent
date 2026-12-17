@@ -84,7 +84,8 @@ func TestPersonalReminderRoutingAndOwnership(t *testing.T) {
 	h.scheduler.SetClock(func() time.Time { return now })
 	h.nodes.SetClock(func() time.Time { return now })
 	// Proven presence in a speakable room must not divert the default delivery.
-	h.entity(adultTracker, "", "study", false)
+	h.entity(adultTracker, "", "study")
+
 	self := h.observeScheduleConfirmation(t, h.directInput(t, study, adult, "Remind me in one minute to collect the parcel.", ""), selfTitle, selfMessage, "The reminder is set.")
 	create := func(nodeID, member, request, title, message string, at time.Time, extra string, continuation bool) tools.ToolResult {
 		t.Helper()
@@ -95,7 +96,7 @@ func TestPersonalReminderRoutingAndOwnership(t *testing.T) {
 	continued := createdReminder(t, create(sofa, otherAdult, "明天下午三点", "Other member's clarified time", "Meet the courier.", due.Add(time.Hour), "", true))
 	for _, request := range []struct {
 		node, member, utterance, extra string
-		continuation                  bool
+		continuation                   bool
 	}{
 		{sofa, adult, "Remind me to collect the parcel.", `,"target_scope":"node"`, false},
 		{sofa, adult, "Remind me to collect the parcel.", `,"recipient_name":"Adult Two"`, false},
@@ -181,8 +182,8 @@ func TestPersonalReminderRoutingAndOwnership(t *testing.T) {
 	must(t, h.scheduler.Tick(h.ctx))
 	got := h.home.RecordedNotifications()
 	results["notifications"] = got
-	if !slices.Equal(got, want) || len(h.home.RecordedAnnouncements()) != 0 || scheduleStatus(t, h, other) != "cancelled" {
-		t.Fatalf("personal deliveries = %v, announcements = %v; want %v and no announcements", got, h.home.RecordedAnnouncements(), want)
+	if !slices.Equal(got, want) || len(h.announcer.Recorded()) != 0 || scheduleStatus(t, h, other) != "cancelled" {
+		t.Fatalf("personal deliveries = %v, announcements = %v; want %v and no announcements", got, h.announcer.Recorded(), want)
 	}
 	must(t, h.scheduler.Tick(h.ctx))
 	if !slices.Equal(h.home.RecordedNotifications(), want) {
@@ -222,13 +223,13 @@ func TestMemberReturnReminderUsesLiveBoundTransitions(t *testing.T) {
 	h := newTestHub(t, hubOptions{configure: withReminderBindings})
 	phone := &reminderTestBus{Bus: h.home}
 	phone.failNotification.Store(true)
-	h.scheduler = scheduler.NewSQLiteEngine(h.db, h.nodes, phone, h.voice, h.tz)
+	h.scheduler = scheduler.NewSQLiteEngine(h.db, h.nodes, phone, h.announcer, h.tz)
 	h.registry = tools.NewDefaultRegistry(h.db, h.guard, phone, h.memory, h.scheduler, h.tz, nil)
 	var elapsed atomic.Int64
 	h.scheduler.SetClock(func() time.Time { return base.Add(time.Duration(elapsed.Load())) })
 	advance := func(d time.Duration) time.Time { elapsed.Store(int64(d)); return base.Add(d) }
 	setState := func(entity, state string, at time.Time) {
-		h.home.SetEntity(homebus.EntityState{EntityID: entity, State: state, LastChanged: at}, false)
+		h.home.SetEntity(homebus.EntityState{EntityID: entity, State: state, LastChanged: at})
 	}
 	emit := func(entity, from, to string, at time.Time) {
 		h.home.EmitEvent(homebus.Event{EventType: "state_changed", EntityID: entity, OldState: from, NewState: to, StateChangedAt: at})
@@ -317,7 +318,8 @@ func TestMemberReturnReminderUsesLiveBoundTransitions(t *testing.T) {
 	if !slices.Equal(got, []homebus.Notification{want, want}) || scheduleStatus(t, h, second) != "fired" {
 		t.Fatalf("bound home transitions did not each fire once: %+v", got)
 	}
-	for _, ann := range h.home.RecordedAnnouncements() {
+	for _, ann := range h.announcer.Recorded() {
+
 		if ann.Message != "Marker." {
 			t.Fatalf("return home reminder leaked to a speaker: %+v", ann)
 		}
@@ -350,8 +352,8 @@ func TestScheduleMigrationPreservesLegacyPrivateReminders(t *testing.T) {
 	_, err = h.db.SQL().ExecContext(h.ctx, `UPDATE sqlite_sequence SET seq = 20 WHERE name = 'schedules'`)
 	must(t, err)
 	h.restartScheduler(t, func() time.Time { return now })
-	h.entity(adultTracker, "", "study", false)
-	h.entity(otherTracker, "", "study", false)
+	h.entity(adultTracker, "", "study")
+	h.entity(otherTracker, "", "study")
 	must(t, h.scheduler.Tick(h.ctx))
 	h.expectAnnouncement(t, study, 0, "Legacy private announcement", 100)
 	if len(h.home.RecordedNotifications()) != 0 || scheduleStatus(t, h, 7) != "fired" || scheduleStatus(t, h, 8) != "active" {

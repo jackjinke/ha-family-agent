@@ -94,24 +94,7 @@ func (b *SupervisorBus) CallService(ctx context.Context, call ServiceCall) error
 	return err
 }
 
-func (b *SupervisorBus) Announce(ctx context.Context, assistEntityID, message string, volumePct int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if volumePct > 0 && volumePct < 100 {
-		// Core has no per-announcement volume field. Do not play at an unknown
-		// volume when the scheduler requested attenuation.
-		return ErrVolumeAttenuationUnsupported
-	}
-	objectID, ok := strings.CutPrefix(assistEntityID, "assist_satellite.")
-	if !ok || !validSlug(objectID) {
-		return fmt.Errorf("invalid Assist satellite entity ID %q", assistEntityID)
-	}
-	return b.CallService(ctx, ServiceCall{
-		Domain: "assist_satellite", Service: "announce", EntityIDs: []string{assistEntityID},
-		Data: map[string]any{"message": message},
-	})
-}
+
 
 func (b *SupervisorBus) Notify(ctx context.Context, service, title, message string) error {
 	return b.CallService(ctx, ServiceCall{
@@ -256,106 +239,7 @@ func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaQuery string) ([
 	return out, nil
 }
 
-func (b *SupervisorBus) ExposedEntities(ctx context.Context) (map[string]bool, error) {
-	socket, err := b.openSocket(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer socket.close()
-	exposed, err := socket.exposedEntities()
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]bool, len(exposed))
-	for id, entry := range exposed {
-		if entry.Conversation {
-			out[id] = true
-		}
-	}
-	return out, nil
-}
 
-type exposureList map[string]struct {
-	Conversation bool `json:"conversation"`
-}
-
-func (s *haSocket) exposedEntities() (exposureList, error) {
-	var result struct {
-		Entities exposureList `json:"exposed_entities"`
-	}
-	if err := s.request("homeassistant/expose_entity/list", "", &result); err != nil {
-		return nil, err
-	}
-	if result.Entities == nil {
-		return nil, fmt.Errorf("HA exposure response is missing exposed_entities")
-	}
-	return result.Entities, nil
-}
-
-func (b *SupervisorBus) IsExposed(ctx context.Context, entityID string) (bool, error) {
-	socket, err := b.openSocket(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer socket.close()
-	exposed, err := socket.exposedEntities()
-	if err != nil {
-		return false, err
-	}
-	return exposed[entityID].Conversation, nil
-}
-
-func (b *SupervisorBus) CheckPipelineSafety(ctx context.Context, deniedDomains []string) (PipelineSafetyReport, error) {
-	socket, err := b.openSocket(ctx)
-	if err != nil {
-		return PipelineSafetyReport{}, err
-	}
-	defer socket.close()
-
-	var result struct {
-		Pipelines []PipelineInfo `json:"pipelines"`
-	}
-	if err := socket.request("assist_pipeline/pipeline/list", "", &result); err != nil {
-		return PipelineSafetyReport{}, err
-	}
-	if result.Pipelines == nil {
-		return PipelineSafetyReport{}, fmt.Errorf("HA pipeline response is missing pipelines")
-	}
-	exposed, err := socket.exposedEntities()
-	if err != nil {
-		return PipelineSafetyReport{}, err
-	}
-
-	// HA stores conversation engine entity IDs, which users can rename. Only
-	// engines with local intents enabled need a registry lookup to identify them.
-	var familyEntities map[string]struct{}
-	for _, pipeline := range result.Pipelines {
-		engine := pipeline.ConversationEngine
-		if pipeline.PreferLocalIntents && strings.HasPrefix(engine, "conversation.") && !isFamilyAgent(engine) && engine != "conversation.home_assistant" {
-			var entities []entityRegistryEntry
-			if err := socket.request("config/entity_registry/list", "", &entities); err != nil {
-				return PipelineSafetyReport{}, err
-			}
-			familyEntities = make(map[string]struct{})
-			for _, entity := range entities {
-				if entity.Platform == familyAgent {
-					familyEntities[entity.EntityID] = struct{}{}
-				}
-			}
-			break
-		}
-	}
-	return pipelineSafetyReport(result.Pipelines, deniedDomains, func(engine string) bool {
-		_, registered := familyEntities[engine]
-		return registered || isFamilyAgent(engine)
-	}, func(yield func(string) bool) {
-		for entityID, settings := range exposed {
-			if settings.Conversation && !yield(entityID) {
-				return
-			}
-		}
-	}), nil
-}
 
 func (b *SupervisorBus) SubscribeEvents(ctx context.Context) (<-chan Event, error) {
 	socket, err := b.openSocket(ctx)

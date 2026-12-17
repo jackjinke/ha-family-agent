@@ -10,15 +10,15 @@ substitutions:
   # The board's native OTA encryption reuses this API key.
   api_encryption_key: !secret api_encryption_key
 
-  direct_ws_ca_cert_path: certs/lan-ca.crt
-  direct_ws_url: 'wss://192.0.2.10:8443/ws/node'
-  direct_ws_token: !secret direct_ws_token
+  hub_ca_cert_path: certs/lan-ca.crt
+  hub_url: 'wss://192.0.2.10:8443/ws/node'
+  hub_token: !secret hub_token
   # For mutual TLS, replace the bearer token with both client credential paths.
-  # direct_ws_client_cert_path: certs/node-client.crt
-  # direct_ws_client_key_path: certs/node-client-private
+  # hub_client_cert_path: certs/node-client.crt
+  # hub_client_key_path: certs/node-client-private
   wake_phrase_label: Hey Agent
   wake_model_path: models/hey_agent.json
-  # Optional direct_ws pronunciation assistance with one local scalar model.
+  # Optional nodelink pronunciation assistance with one local scalar model.
   # Keep the descriptor and sibling .bin outside Git. Incompatible with shadow/active.
   # personal_wake_path: models/personal.local.json
   # Start with V8 in shadow; the scalar manifest above still controls wake.
@@ -29,11 +29,11 @@ substitutions:
   # wake_v8_confusable_cutoff: 180
   # wake_v8_candidate_cutoff: 115
   # Independently opt in to a pre-wake probe for hub wake verification / speaker verification.
-  # direct_ws_wake_probe: true
-  # Forward candidate wake detections silently for hub Stage 2 wake_verify (default false; requires direct_ws_wake_probe: true).
+  # hub_wake_probe: true
+  # Forward candidate wake detections silently for hub Stage 2 wake_verify (default false; requires hub_wake_probe: true).
   # wake_candidate_verify: false
   # Pre-wake uploads are optional. Post-wake recording is configured separately
-  # in the HA integration and via collect_direct_turns in the hub's nodes.yaml.
+  # in the HA integration and via collect_turns in the hub's nodes.yaml.
   # wake_upload_url: 'https://example.invalid/api/ha_family_agent/collector/upload'
   # wake_upload_token: !secret wake_upload_token
   # wake_upload_ca_cert_path: certs/lan-ca.crt

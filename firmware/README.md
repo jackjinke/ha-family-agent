@@ -21,16 +21,18 @@ adjust speaker volume.
    sent to the hub and collector, not a speaker identity. There is no
    downloaded or built-in fallback model. Validate with
    `uv run --with 'esphome==2026.10.1' esphome config node.yaml`.
-3. For `direct_ws`, set `direct_ws_url` and register the node on the hub.
-   Authenticate with `direct_ws_token` or with both
-   `direct_ws_client_cert_path` and `direct_ws_client_key_path`. For mutual
+3. Set `hub_url` (required) and register the node on the hub.
+   Authenticate with `hub_token` or with both
+   `hub_client_cert_path` and `hub_client_key_path`. For mutual
    TLS the hub must trust the client certificate's issuing CA, and its common
    name must match `node_id`. Keep the client key in your private overlay.
-   Set `direct_ws_ca_cert_path` to the CA that issued the hub certificate.
-   The WSS URL must use a host or IP listed on that certificate. Leave
-   `direct_ws_url` blank to use native Home Assistant Assist. A direct node
-   does not bypass arbitration if another node wins or the hub is unreachable.
-   Trying to start a turn without the hub pulses the error light.
+   Set `hub_ca_cert_path` to the CA that issued the hub certificate.
+   The WSS URL must use a host or IP listed on that certificate. A `nodelink`
+   node does not bypass arbitration if another node wins or the hub is unreachable.
+   Trying to start a turn without the hub pulses the error light. (ESPHome's
+   native `api:` and Noise-encrypted `ota:` stay enabled for OTA updates and
+   live Home Assistant Area assignment, with no `voice_assistant` or Assist
+   entity.)
 4. **Built-in Flash audio cues (`local_cue`)**: `proximity_wake` compiles four
    soft non-verbal PCM16 earcons directly into Flash `.rodata` (0 bytes extra
    RAM): a matching velvet Rhodes family comprising `thinking` (420 ms single
@@ -75,12 +77,12 @@ adjust speaker volume.
    `wake_word: "__near_miss__"`. Without this second manifest, only full wake
    events are collected. Microphone mute and OTA suspend wake capture and
    discard pending uploads.
-   These settings control pre-wake uploads only. To save submitted `direct_ws`
+   These settings control pre-wake uploads only. To save submitted `nodelink`
    commands and follow-ups, enable the HA integration collector and set
-   `collect_direct_turns: true` for that node in the hub's `nodes.yaml`.
+   `collect_turns: true` for that node in the hub's `nodes.yaml`.
    The hub uses the same audio it sends for recognition; no OTA is needed.
 
-## Personal wake matching (optional, `direct_ws`)
+## Personal wake matching (optional)
 
 Keep `wake_v8_mode: scalar`. Set `personal_wake_path: models/personal.local.json` in a **private** node manifest. Leave it empty for stock ESPHome behavior. This option is independent of wake probes and recording uploads. It cannot be combined with multi-head active or shadow mode.
 
@@ -110,8 +112,8 @@ For V8, set `wake_v8_model_path` to a private local `.tflite` and select a mode:
   Only the scalar model can wake the node. Set `logger.level: DEBUG` to see
   the V8 decisions and their three smoothed scores. If V8 inference fails or
   cannot keep pace, scalar wake continues. Start evaluation here.
-- `active`: run one V8 interpreter and omit the scalar model. This mode
-  requires `direct_ws` for local command VAD. Both general and child
+- `active`: run one V8 interpreter and omit the scalar model, using the
+  `nodelink` local command VAD. Both general and child
   pronunciation can wake the node. When the child head passes, the command
   VAD uses a gentler energy threshold, allows 1.00 s for command onset
   (up to 1.30 s near the voice threshold), and requires at least 1.60 s
@@ -136,9 +138,9 @@ Set the candidate cutoff lower than both wake cutoffs. The default
 needs a different arena. Compiling an image does not validate on-board
 latency, detection accuracy, or arena size.
 
-## Optional direct WebSocket wake probe and candidate verification
+## Optional NodeLink wake probe and candidate verification
 
-`direct_ws_wake_probe: true` enables a separate, temporary 1.6 s pre-wake
+`hub_wake_probe: true` enables a separate, temporary 1.6 s pre-wake
 buffer of 16 kHz mono PCM16 in PSRAM. It does not enable the recording
 collector. When claiming an acoustic wake (`wake_claim`), the node freezes
 the buffer alongside `confidence` (`"confident"` or `"candidate"`). Candidate
@@ -156,17 +158,17 @@ probe result changes the node's wake authority; the hub handles identity
 verification separately.
 
 Set `wake_candidate_verify: true` (board default `false`, requires
-`direct_ws_wake_probe: true` and hub `wake_verify.enabled: true`) to forward
+`hub_wake_probe: true` and hub `wake_verify.enabled: true`) to forward
 candidate wake detections with `confidence: "candidate"` for Stage 2
 verification. Candidate detections wait through a 180 ms holdoff before
 claiming and are promoted or superseded if a `confident` detection arrives.
 The ring stays completely off (`Color::BLACK`) while idle. During candidate
-verification (`assist_phase=5`), the node gives no audio feedback and shows a
+verification (`node_phase=5`), the node gives no audio feedback and shows a
 soft breathing ice-cyan LED ring, silently turning off if unverified. If a
 verified candidate wake yields no speech (`WAKE_ONLY`), the node skips
 `wake_ack` audio and sends `silent_ack: true` so the hub closes the turn
 silently without arming follow-up; `confident` wakes still speak `wake_ack`
-when no command follows. Once listening (`assist_phase=2`), the ring shows a
+when no command follows. Once listening (`node_phase=2`), the ring shows a
 bright sky-blue ring with a 2-LED white-cyan comet.
 
 ## Encrypted ESPHome OTA

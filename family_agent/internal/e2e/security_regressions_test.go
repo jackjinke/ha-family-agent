@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,18 +19,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/brain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/config"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/homebus"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/identity"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/llm"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/node"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/hubapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -40,28 +37,7 @@ func writeArtifact(t *testing.T, contract string, fixture any) map[string]any {
 	return acceptanceArtifact(t, map[string]any{"security_contract": contract, "fixture": fixture})
 }
 
-func checkBridgePipelineSafety(t *testing.T, h *testHub, server *httptest.Server, results map[string]any) {
-	t.Helper()
-	for _, local := range []bool{true, false} {
-		h.home.SetPipelines([]homebus.PipelineInfo{{ID: "example", Name: "Example Assist", ConversationEngine: "conversation.ha_family_agent", PreferLocalIntents: local}})
-		health := readBody(t, request(t, server, http.MethodGet, "/api/v1/health", nil, false, false), http.StatusOK)
-		var response struct {
-			Safety struct {
-				Healthy  *bool    `json:"healthy"`
-				Warnings []string `json:"warnings"`
-			} `json:"pipeline_safety"`
-		}
-		must(t, json.Unmarshal(health, &response))
-		results[fmt.Sprintf("prefer_local_intents_%t", local)] = json.RawMessage(health)
-		if response.Safety.Healthy == nil || *response.Safety.Healthy == local ||
-			(local && !strings.Contains(strings.Join(response.Safety.Warnings, "\n"), "prefer_local_intents")) ||
-			(!local && len(response.Safety.Warnings) != 0) {
-			t.Fatalf("incorrect health for prefer_local_intents=%t: %s", local, health)
-		}
-	}
-}
-
-func checkBridgeTurn(t *testing.T, h *testHub, server *httptest.Server, in habridge.TurnRequest, wantKind domain.IdentityKind, wantMember, reply string, wantContinue bool) []wireEvent {
+func checkBridgeTurn(t *testing.T, h *testHub, server *httptest.Server, in hubapi.TurnRequest, wantKind domain.IdentityKind, wantMember, reply string, wantContinue bool) []wireEvent {
 	t.Helper()
 	events := streamTurn(t, server, in)
 	done := wireOutcome(t, events, wantContinue)
@@ -77,12 +53,12 @@ func checkBridgeTurn(t *testing.T, h *testHub, server *httptest.Server, in habri
 }
 
 func TestBridgeFailsClosedWhenAPITokenUnset(t *testing.T) {
-	endpoints := []string{"turn/stream", "stt", "tts", "wake/claim"}
+	endpoints := []string{"turn/stream"}
 	results := writeArtifact(t, "missing bearer token configuration does not authorize data-plane operations", map[string]any{
 		"token_configured": false, "protected_endpoints": endpoints, "ingress_header": []bool{false, true},
 	})
 	var trusted atomic.Bool
-	h := newTestHub(t, hubOptions{bridge: func(deps *habridge.Deps) {
+	h := newTestHub(t, hubOptions{bridge: func(deps *hubapi.Deps) {
 		deps.APIToken = ""
 		deps.IsTrustedIngressPeer = func(string) bool { return trusted.Load() }
 	}})
@@ -126,8 +102,8 @@ func TestHAGuardHonorsExplicitEmptyOverrides(t *testing.T) {
 			cfg.HAPolicy.RoleOverrides[role] = override
 		}
 	}})
-	h.entity("fan.living_main", "living_room", "off", true)
-	h.entity("media_player.living_main", "living_room", "playing", true)
+	h.entity("fan.living_main", "living_room", "off")
+	h.entity("media_player.living_main", "living_room", "playing")
 	for _, who := range []struct{ member, rule string }{{adult, "deny.role_service_not_allowed"}, {senior, "deny.room_privacy_mismatch"}} {
 		profile, speaker := h.actor(t, sofa, who.member, "")
 		defs := h.registry.Definitions(profile, speaker.Policy)
@@ -371,88 +347,6 @@ func TestMiMoChatCompletionsProtocolAndWAVNormalization(t *testing.T) {
 	}
 }
 
-func TestLeaseLossCancelsRunningTurn(t *testing.T) {
-	const slowTool = 1500 * time.Millisecond
-	const maxCancel = 800 * time.Millisecond
-	results := writeArtifact(t, "revoked wake ownership cancels silent generation and stale leases reject new turns", map[string]any{
-		"group_ttl_ms": 1000, "slow_tool_ms": slowTool.Milliseconds(), "cancel_deadline_ms": maxCancel.Milliseconds(), "node": study,
-	})
-	h := newTestHub(t, hubOptions{
-		configure: useOneSecondStudyLease,
-		rounds: []llm.ScriptedRound{
-			toolRound(callItem("silent-state", "ha_get_state", `{"entity_id":"light.study_main"}`)), textRound("The study light is off."),
-		},
-	})
-	h.brain.SetPlaceholderGrace(2 * time.Second)
-	s := h.httpServer(t)
-	started, toolFinished := make(chan struct{}, 1), make(chan error, 1)
-	h.home.beforeGetState = func(ctx context.Context, _ string) error {
-		timer := time.NewTimer(slowTool)
-		defer timer.Stop()
-		started <- struct{}{}
-		select {
-		case <-ctx.Done():
-			toolFinished <- ctx.Err()
-			return ctx.Err()
-		case <-timer.C:
-			toolFinished <- nil
-			return nil
-		}
-	}
-	claim := func() node.ElectionResult {
-		t.Helper()
-		lease, err := h.nodes.ClaimWake(h.ctx, node.WakeClaim{NodeID: study, SpeechRMSdB: -20, NoiseFloordB: -40})
-		must(t, err)
-		if ttl, ok := h.nodes.LeaseTTL(lease.LeaseID); !lease.Won || !ok || ttl != time.Second {
-			t.Fatalf("fixture failed to issue a 1 s lease: %+v TTL=%s", lease, ttl)
-		}
-		return lease
-	}
-	lease := claim()
-	in := habridge.TurnRequest{TurnID: "lease-revocation", NodeID: study, LeaseID: lease.LeaseID, Transcript: "Is the study light on?"}
-	resp := request(t, s, http.MethodPost, "/api/v1/turn/stream", in, true, false)
-	startedCtx, cancelStarted := context.WithTimeout(h.ctx, time.Second)
-	defer cancelStarted()
-	await(t, startedCtx, started, "slow tool to start under the lease")
-	if !h.nodes.IsLeaseActive(lease.LeaseID) {
-		t.Fatal("lease expired before the disconnect stimulus")
-	}
-	revokedAt := time.Now()
-	h.nodes.DisconnectNode(study)
-	cancelCtx, cancel := context.WithTimeout(h.ctx, maxCancel)
-	defer cancel()
-	toolErr := await(t, cancelCtx, toolFinished, "lease renewal failure to cancel the tool")
-	sse := readBody(t, resp, http.StatusOK)
-	elapsed := time.Since(revokedAt)
-	results["revocation_elapsed_ms"] = elapsed.Milliseconds()
-	results["tool_error"] = fmt.Sprint(toolErr)
-	results["sse_until_cancellation"] = string(sse)
-	if !errors.Is(toolErr, context.Canceled) || elapsed >= maxCancel || bytes.Contains(sse, []byte("event: text_clause")) {
-		t.Fatalf("revoked lease did not stop the turn promptly: %s, tool=%v SSE=%s", elapsed, toolErr, sse)
-	}
-	eventually(t, func() bool {
-		return sqlValue[string](t, h, `SELECT generation_status FROM turn_audit WHERE turn_id = ?`, in.TurnID) == string(brain.GenCancelled)
-	}, "cancelled generation audit after lease revocation")
-	results["generation_status"] = string(brain.GenCancelled)
-
-	in.TurnID = "revoked-lease"
-	invalid := request(t, s, http.MethodPost, "/api/v1/turn/stream", in, true, false)
-	readBody(t, invalid, http.StatusConflict)
-	h.nodes.SetNodeOnline(study, true)
-	future := time.Now().Add(time.Second)
-	h.nodes.SetClock(func() time.Time { return future })
-	expiries := claim()
-	h.nodes.SetClock(func() time.Time { return expiries.ExpiresAt.Add(time.Nanosecond) })
-	in.TurnID, in.LeaseID = "expired-lease", expiries.LeaseID
-	expired := request(t, s, http.MethodPost, "/api/v1/turn/stream", in, true, false)
-	readBody(t, expired, http.StatusConflict)
-	results["revoked_status"] = invalid.StatusCode
-	results["expired_status"] = expired.StatusCode
-	if n := sqlValue[int](t, h, `SELECT count(*) FROM turn_audit WHERE turn_id IN ('revoked-lease', 'expired-lease')`); n != 0 {
-		t.Fatalf("rejected lease requests still started %d audited turns", n)
-	}
-}
-
 func TestPrivateTurnCurationKeepsCandidatesInMemberScope(t *testing.T) {
 	const candidates = `[
 		{"scope":"household","owner_id":"household","sensitivity":"normal","content":"shared violet note"},
@@ -570,7 +464,7 @@ func TestUnenrolledFollowUpDoesNotReplayWithoutSessionScope(t *testing.T) {
 		rounds: []llm.ScriptedRound{textRound("Which color do you prefer?"), textRound("Thanks for the answer.")},
 	})
 	s := h.httpServer(t)
-	req := habridge.TurnRequest{TurnID: "guest-ui-first", HAUserID: unknownHAUser, HAConversationID: "guest-ui",
+	req := hubapi.TurnRequest{TurnID: "guest-ui-first", HAUserID: unknownHAUser, HAConversationID: "guest-ui",
 		ContinuationVerified: true, Transcript: firstText}
 	first := wireOutcome(t, streamTurn(t, s, req), true)
 	profile := domain.NodeProfile{PrivacyLevel: domain.PrivacyPublic}
@@ -594,50 +488,6 @@ func TestUnenrolledFollowUpDoesNotReplayWithoutSessionScope(t *testing.T) {
 	}
 }
 
-func useOneSecondStudyLease(cfg *config.Bundle) {
-	for i := range cfg.Nodes.AcousticGroups {
-		if group := &cfg.Nodes.AcousticGroups[i]; group.GroupID == "study" {
-			group.LeaseTTLSeconds = 1
-			return
-		}
-	}
-}
-
-func TestTurnAdmissionRenewsLeaseBeforeFirstHeartbeat(t *testing.T) {
-	const ttl = time.Second
-	const leaseAge = 700 * time.Millisecond
-	const slowTool = 450 * time.Millisecond
-	const reply = "The study light is off."
-	results := writeArtifact(t, "turn admission renews a live lease that would otherwise expire before its first heartbeat", map[string]any{
-		"group_ttl_ms": ttl.Milliseconds(), "age_at_admission_ms": leaseAge.Milliseconds(), "slow_tool_ms": slowTool.Milliseconds(),
-	})
-	h := newTestHub(t, hubOptions{
-		configure: useOneSecondStudyLease,
-		rounds: []llm.ScriptedRound{
-			toolRound(callItem("near-expiry-state", "ha_get_state", `{"entity_id":"light.study_main"}`)), textRound(reply),
-		},
-	})
-	h.brain.SetPlaceholderGrace(time.Second)
-	s := h.httpServer(t)
-	lease, observed := h.silentStateLease(t, ttl, slowTool)
-	// Age the lease without sleeping. Its old deadline is now only 300 ms
-	// away, before a heartbeat scheduled at one third of the one-second TTL.
-	start := time.Now()
-	admissionTime := lease.ExpiresAt.Add(leaseAge - ttl)
-	h.nodes.SetClock(func() time.Time { return admissionTime.Add(time.Since(start)) })
-	events := streamTurn(t, s, habridge.TurnRequest{NodeID: study, LeaseID: lease.LeaseID, Transcript: "Is the study light on?"})
-	done := wireOutcome(t, events, false)
-	assertTextClause(t, events, reply)
-	ctx, cancel := context.WithTimeout(h.ctx, time.Second)
-	defer cancel()
-	o := await(t, ctx, observed, "lease observations from the near-expiry turn")
-	results["tool_lease_observations"] = o
-	results["generation"] = done
-	if o.Expired || o.Samples < 2 || o.ElapsedMS < slowTool.Milliseconds() {
-		t.Fatalf("admission did not keep the lease alive through its original deadline: %+v", o)
-	}
-}
-
 func TestLocationScopedPolicyEnforcesRoomAndNodeAllowlists(t *testing.T) {
 	results := writeArtifact(t, "domain_rules, entity_rules, and approved_scripts enforce room/node allowlists and per-entity bounds fail-closed", map[string]any{
 		"bedroom_node": study, "living_node": sofa,
@@ -655,6 +505,7 @@ func TestLocationScopedPolicyEnforcesRoomAndNodeAllowlists(t *testing.T) {
 			AllowedServices: []string{"media_pause", "volume_up"},
 			Scope:           "current_room_only",
 		}
+		cfg.HAPolicy.ExposedEntities = append(cfg.HAPolicy.ExposedEntities, "media_player.study_display")
 		cfg.HAPolicy.EntityRules = map[string]config.EntityRuleConfig{
 			"number.study_desk_height": {
 				Scope:        "current_room_only",
@@ -691,9 +542,9 @@ func TestLocationScopedPolicyEnforcesRoomAndNodeAllowlists(t *testing.T) {
 			},
 		}
 	}})
-	h.entity("number.study_desk_height", "study", "0", true)
-	h.entity("number.living_humidifier_target", "living_room", "50", true)
-	h.entity("media_player.study_display", "study", "playing", true)
+	h.entity("number.study_desk_height", "study", "0")
+	h.entity("number.living_humidifier_target", "living_room", "50")
+	h.entity("media_player.study_display", "study", "playing")
 
 	// 1. Definitions hide room/node-restricted scripts outside their allowed room/node.
 	studyProfile, studyAdult := h.actor(t, study, adult, "")
@@ -823,19 +674,25 @@ func TestInvalidEntityRulesFailPolicyStartup(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "denied_domain",
-			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"cover.bedroom_shade": {AllowedRooms: []string{"master_bedroom"}}} },
-			want:   `domain "cover" is denied`,
+			name: "denied_domain",
+			mutate: func(p *config.HAPolicyConfig) {
+				p.EntityRules = map[string]config.EntityRuleConfig{"cover.bedroom_shade": {AllowedRooms: []string{"master_bedroom"}}}
+			},
+			want: `domain "cover" is denied`,
 		},
 		{
-			name:   "outside_domain_allowed_entities",
-			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"number.other_one": {AllowedRooms: []string{"master_bedroom"}}} },
-			want:   `not listed in domain_rules["number"].allowed_entities`,
+			name: "outside_domain_allowed_entities",
+			mutate: func(p *config.HAPolicyConfig) {
+				p.EntityRules = map[string]config.EntityRuleConfig{"number.other_one": {AllowedRooms: []string{"master_bedroom"}}}
+			},
+			want: `not listed in domain_rules["number"].allowed_entities`,
 		},
 		{
-			name:   "invalid_scope",
-			mutate: func(p *config.HAPolicyConfig) { p.EntityRules = map[string]config.EntityRuleConfig{"number.allowed_one": {Scope: "same_floor"}} },
-			want:   `unknown scope "same_floor"`,
+			name: "invalid_scope",
+			mutate: func(p *config.HAPolicyConfig) {
+				p.EntityRules = map[string]config.EntityRuleConfig{"number.allowed_one": {Scope: "same_floor"}}
+			},
+			want: `unknown scope "same_floor"`,
 		},
 	}
 	for _, tc := range cases {

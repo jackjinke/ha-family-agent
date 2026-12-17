@@ -146,7 +146,7 @@ type AcousticGroupConfig struct {
 
 type NodeConfig struct {
 	NodeID                       string              `yaml:"node_id"`
-	CollectDirectTurns           bool                `yaml:"collect_direct_turns"`
+	CollectTurns                 bool                `yaml:"collect_turns"`
 	VerifyWakeSpeaker            bool                `yaml:"verify_wake_speaker"`
 	RoomID                       string              `yaml:"room_id"`
 	HAAreaID                     string              `yaml:"ha_area_id"`
@@ -156,7 +156,6 @@ type NodeConfig struct {
 	DefaultVADSilenceMS          int                 `yaml:"default_vad_silence_ms"`
 	QuietHours                   QuietWindowConfig   `yaml:"quiet_hours"`
 	OccupancyEntity              string              `yaml:"occupancy_entity"`
-	AssistEntityID               string              `yaml:"assist_entity_id"`
 	AmbientMediaEntities         []string            `yaml:"ambient_media_entities"`
 	AmbientMediaInactiveSwitches []string            `yaml:"ambient_media_inactive_switches"`
 }
@@ -181,7 +180,6 @@ func (n NodeConfig) ToDomain() domain.NodeProfile {
 			Start: n.QuietHours.Start, End: n.QuietHours.End, VolumePct: n.QuietHours.VolumePct,
 		},
 		OccupancyEntity:              n.OccupancyEntity,
-		AssistEntityID:               n.AssistEntityID,
 		AmbientMediaEntities:         slices.Clone(n.AmbientMediaEntities),
 		AmbientMediaInactiveSwitches: slices.Clone(n.AmbientMediaInactiveSwitches),
 	}
@@ -221,6 +219,9 @@ type MemberConfig struct {
 type HAPolicyConfig struct {
 	Version                      int                                `yaml:"version"`
 	DeniedDomains                []string                           `yaml:"denied_domains"`
+	DeniedEntities               []string                           `yaml:"denied_entities"`
+	ExposedDomains               []string                           `yaml:"exposed_domains"`
+	ExposedEntities              []string                           `yaml:"exposed_entities"`
 	RejectWildcards              bool                               `yaml:"reject_wildcards"`
 	RejectRawAreaOrDeviceTargets bool                               `yaml:"reject_raw_area_or_device_targets"`
 	DomainRules                  map[string]DomainRuleConfig        `yaml:"domain_rules"`
@@ -228,6 +229,7 @@ type HAPolicyConfig struct {
 	ApprovedScripts              map[string]ApprovedScriptConfig    `yaml:"approved_scripts"`
 	RoleOverrides                map[domain.Role]RoleOverrideConfig `yaml:"role_overrides"`
 }
+
 
 type DomainRuleConfig struct {
 	AllowedServices []string                     `yaml:"allowed_services"`

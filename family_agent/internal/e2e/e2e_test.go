@@ -23,9 +23,8 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/memory"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/node"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/scheduler"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/store"
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/tools"
-	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/habridge"
+	"github.com/jackjinke/ha-family-agent/family_agent/internal/transport/hubapi"
 )
 
 const coverScript = "operate_interlocked_cover"
@@ -334,15 +333,15 @@ func TestConversationIsolationAndContinuationVerified(t *testing.T) {
 		"direct_principals":   []string{adult, otherAdult}, "model_question": question,
 		"direct_initiators": []string{"WakeClaim", "FollowUpStart"},
 	})
-	t.Run("HA_UI_chat_slots_and_stock_satellite", func(t *testing.T) {
+	t.Run("HA_UI_chat_slots", func(t *testing.T) {
 		h := newTestHub(t, hubOptions{
-			rounds:   []llm.ScriptedRound{textRound(question), textRound(question), textRound(reply), textRound(question), textRound(question)},
+			rounds:   []llm.ScriptedRound{textRound(question), textRound(question), textRound(reply)},
 			curation: []string{"[]", "[]", "[]"},
 		})
 		s := h.httpServer(t)
-		send := func(label, chatID, nodeID, member, transcript string, wantContinue bool) wireTurn {
-			in := habridge.TurnRequest{TurnID: label, HAConversationID: chatID, HAUserID: haUser(member),
-				NodeID: nodeID, ContinuationVerified: true, Transcript: transcript}
+		send := func(label, chatID, member, transcript string, wantContinue bool) wireTurn {
+			in := hubapi.TurnRequest{TurnID: label, HAConversationID: chatID, HAUserID: haUser(member),
+				ContinuationVerified: true, Transcript: transcript}
 			done := wireOutcome(t, streamTurn(t, s, in), wantContinue)
 			results[label] = done
 			if done.TurnID != label {
@@ -350,9 +349,9 @@ func TestConversationIsolationAndContinuationVerified(t *testing.T) {
 			}
 			return done
 		}
-		a := send("ui-a-first", "chat-A", "", adult, "Help me choose a paint color.", true)
-		b := send("ui-b-first", "chat-B", "", adult, "Help me choose a curtain color.", true)
-		aNext := send("ui-a-follow-up", "chat-A", "", adult, "Blue for the paint.", false)
+		a := send("ui-a-first", "chat-A", adult, "Help me choose a paint color.", true)
+		b := send("ui-b-first", "chat-B", adult, "Help me choose a curtain color.", true)
+		aNext := send("ui-a-follow-up", "chat-A", adult, "Blue for the paint.", false)
 		if a.Conversation == b.Conversation || aNext.Conversation != a.Conversation {
 			t.Fatalf("UI conversations crossed or got lost: A=%+v B=%+v A-follow-up=%+v", a, b, aNext)
 		}
@@ -368,21 +367,9 @@ func TestConversationIsolationAndContinuationVerified(t *testing.T) {
 		if member := sqlValue[string](t, h, `SELECT member_id FROM turn_audit WHERE turn_id = ?`, a.TurnID); member != adult {
 			t.Fatalf("authenticated UI mapped to member %q", member)
 		}
-
-		stock := send("stock-first", "stock-chat", sofa, "", "Choose a color.", false)
-		stockAgain := send("stock-fresh", "stock-chat", sofa, "", "Red today.", false)
-		if stockAgain.Conversation == stock.Conversation || h.sessionIndex(t, stockAgain.Conversation, "Red today.") != 0 {
-			t.Fatalf("stock satellite reused a conversation despite lacking a verified initiator: %+v %+v", stock, stockAgain)
-		}
-		firstAt, err := store.ParseTime(sqlValue[string](t, h, `SELECT created_at FROM turn_audit WHERE turn_id = ?`, stock.TurnID))
-		must(t, err)
-		secondAt, err := store.ParseTime(sqlValue[string](t, h, `SELECT created_at FROM turn_audit WHERE turn_id = ?`, stockAgain.TurnID))
-		must(t, err)
-		elapsed := secondAt.Sub(firstAt)
-		results["stock_gap_ms"] = elapsed.Milliseconds()
-		if elapsed < 0 || elapsed >= time.Second {
-			t.Fatalf("stock negative control must be consecutive within one second, got %s", elapsed)
-		}
+		// Unauthenticated / anonymous HTTP turn requests are rejected.
+		anon := request(t, s, http.MethodPost, "/api/v1/turn/stream", hubapi.TurnRequest{TurnID: "anon", Transcript: "Hi"}, true, false)
+		readBody(t, anon, http.StatusBadRequest)
 	})
 
 	t.Run("direct_principal_change_and_explicit_initiators", func(t *testing.T) {
@@ -689,7 +676,7 @@ func TestWakeArbitrationLeasesHeartbeatAndMemberPresenceRouting(t *testing.T) {
 			}
 			for _, candidate := range cfg.Nodes.Nodes {
 				if candidate.NodeID == sofa {
-					candidate.NodeID, candidate.AssistEntityID = third, "assist_satellite.node_living_entry"
+					candidate.NodeID = third
 					cfg.Nodes.Nodes = append(cfg.Nodes.Nodes, candidate)
 					break
 				}
@@ -777,7 +764,7 @@ func TestWakeArbitrationLeasesHeartbeatAndMemberPresenceRouting(t *testing.T) {
 		elect("three_way_top_band", sofa, "tie_earliest",
 			claim(third, 18, now), claim(sofa, 19, now.Add(time.Millisecond)), claim(dining, 20, now.Add(2*time.Millisecond)))
 
-		h.entity("binary_sensor.living_room_occupancy", "living_room", "on", false)
+		h.entity("binary_sensor.living_room_occupancy", "living_room", "on")
 		target := domain.TargetSpec{Scope: "member_presence", TargetID: adult, Priority: "normal"}
 		unknown, err := h.nodes.RouteAnnouncement(h.ctx, target)
 		must(t, err)
@@ -785,7 +772,7 @@ func TestWakeArbitrationLeasesHeartbeatAndMemberPresenceRouting(t *testing.T) {
 		if len(unknown.Nodes) != 0 || unknown.FallbackNotify != fallback || unknown.Deferred {
 			t.Fatalf("anonymous occupancy must not establish the member's presence: %+v", unknown)
 		}
-		h.entity(tracker, "", "study", false)
+		h.entity(tracker, "", "study")
 		located, err := h.nodes.RouteAnnouncement(h.ctx, target)
 		must(t, err)
 		results["tracked_member_route"] = located
@@ -794,37 +781,6 @@ func TestWakeArbitrationLeasesHeartbeatAndMemberPresenceRouting(t *testing.T) {
 		}
 	})
 
-	t.Run("SSE_heartbeat_during_silent_tool", func(t *testing.T) {
-		h := newTestHub(t, hubOptions{
-			configure: func(cfg *config.Bundle) {
-				for i := range cfg.Nodes.AcousticGroups {
-					group := &cfg.Nodes.AcousticGroups[i]
-					if group.GroupID == "study" {
-						group.LeaseTTLSeconds = 1
-					}
-				}
-			},
-			rounds: []llm.ScriptedRound{toolRound(callItem("slow-state", "ha_get_state", `{"entity_id":"light.study_main"}`)), textRound("The study light is off.")},
-		})
-		s := h.httpServer(t)
-		h.brain.SetPlaceholderGrace(2 * time.Second)
-		lease, observed := h.silentStateLease(t, leaseTTL, slowTool)
-		events := streamTurn(t, s, habridge.TurnRequest{NodeID: study, LeaseID: lease.LeaseID, Transcript: "Is the study light on?"})
-		wireOutcome(t, events, false)
-		ctx, cancel := context.WithTimeout(h.ctx, time.Second)
-		defer cancel()
-		o := await(t, ctx, observed, "silent tool lease observations")
-		results["silent_tool_lease_observations"] = o
-		if o.Expired || o.Samples < 2 || o.ElapsedMS < slowTool.Milliseconds() {
-			t.Fatalf("lease was not kept alive throughout a tool longer than its original TTL: %+v", o)
-		}
-		for _, ev := range events {
-			if ev.Kind == brain.EventPlaceholder {
-				t.Fatalf("heartbeat scenario must have no audio during the silent tool: %+v", ev)
-			}
-		}
-		eventually(t, func() bool { return !h.nodes.IsLeaseActive(lease.LeaseID) }, "lease to expire after SSE completion")
-	})
 }
 
 func TestSchedulerPersistenceTimezoneCronRebootAndQuietHours(t *testing.T) {
@@ -864,7 +820,7 @@ func TestSchedulerPersistenceTimezoneCronRebootAndQuietHours(t *testing.T) {
 		return h.nextRun(t, id)
 	}
 	tick()
-	if len(h.home.RecordedAnnouncements()) != 0 {
+	if len(h.announcer.Recorded()) != 0 {
 		t.Fatal("one-shot fired before its deadline")
 	}
 	now = due
@@ -902,48 +858,62 @@ func TestSchedulerPersistenceTimezoneCronRebootAndQuietHours(t *testing.T) {
 	oneShot("quiet reminder", now, target)
 	tick()
 	expectAnnouncement(3, "quiet reminder", 25)
-	h.home.noAttenuation = true
-	deferred := oneShot("defer without attenuation", now, target)
 	urgentTarget := target
 	urgentTarget.Priority = "urgent"
 	urgent := oneShot("urgent reminder", now, urgentTarget)
 	tick()
 	expectAnnouncement(4, "urgent reminder", 100)
+	if status(urgent) != "fired" {
+		t.Fatal("urgent reminder did not bypass quiet hours")
+	}
+	// When quiet_hours.volume_pct is 0, normal announcements defer until quiet hours end.
+	for i := range h.cfg.Nodes.Nodes {
+		if h.cfg.Nodes.Nodes[i].NodeID == sofa {
+			h.cfg.Nodes.Nodes[i].QuietHours.VolumePct = 0
+		}
+	}
+	h.restartScheduler(t, func() time.Time { return now })
+	deferred := oneShot("defer when muted in quiet hours", now, target)
+	tick()
 	quietEnd := base.Add(23*time.Hour + 30*time.Minute) // 07:30 the next local morning.
 	results["deferred_retry"] = nextRun(deferred)
-	if status(deferred) != "active" || !nextRun(deferred).Equal(quietEnd) || status(urgent) != "fired" {
-		t.Fatal("quiet hours did not safely defer normal playback or bypass attenuation for urgent playback")
+	if status(deferred) != "active" || !nextRun(deferred).Equal(quietEnd) || len(h.announcer.Recorded()) != 5 {
+		t.Fatalf("quiet hours with volume_pct=0 did not defer normal playback until quiet end: status=%s next=%s want=%s announcements=%d", status(deferred), nextRun(deferred), quietEnd, len(h.announcer.Recorded()))
 	}
 
 	now = quietEnd
 	event := create(scheduler.ScheduleSpec{Kind: scheduler.ScheduleHAEvent, Title: "contact", Message: "The contact opened.",
 		EventRule: &scheduler.EventRule{EntityID: "binary_sensor.example_contact", FromState: "off", ToState: "on"}, Target: target})
 	h.startScheduler(t)
-	expectAnnouncement(5, "defer without attenuation", 100)
+	expectAnnouncement(5, "defer when muted in quiet hours", 100)
 	h.home.EmitEvent(homebus.Event{EventType: "state_changed", EntityID: "binary_sensor.example_contact", OldState: "unknown", NewState: "on"})
 	h.home.EmitEvent(homebus.Event{EventType: "state_changed", EntityID: "binary_sensor.example_contact", OldState: "off", NewState: "on"})
 	eventually(t, func() bool {
 		return sqlValue[int](t, h, `SELECT count(*) FROM schedules WHERE id = ? AND last_run_at IS NOT NULL AND next_run_at IS NULL`, event) == 1
 	}, "matching HA event to persist its delivery")
 	expectAnnouncement(6, "The contact opened.", 100)
-	results["announcements"] = h.home.RecordedAnnouncements()
+	results["announcements"] = h.announcer.Recorded()
 }
 
-func TestHABridgeHTTPSSESecurityWAVAndIngressUI(t *testing.T) {
-	const uncached = "An uncached synthesis request."
+func TestHubAPIHTTPSSESecurityWAVAndIngressUI(t *testing.T) {
 	const reply = "Would you like to continue?"
 	results := acceptanceArtifact(t, map[string]any{
-		"security_cases":       []string{"forged ingress", "trusted ingress management", "trusted ingress turn without bearer", "bearer turn"},
-		"prefer_local_intents": []bool{true, false}, "uncached_text": uncached, "synthetic_audio": "24 kHz stereo PCM16, 240 frames",
+		"security_cases":  []string{"forged ingress", "trusted ingress management", "trusted ingress turn without bearer", "removed assist routes", "bearer turn"},
+		"synthetic_audio": "24 kHz stereo PCM16, 240 frames",
 	})
 	var trusted atomic.Bool
 	h := newTestHub(t, hubOptions{
-		bridge:   func(deps *habridge.Deps) { deps.IsTrustedIngressPeer = func(string) bool { return trusted.Load() } },
-		rounds:   []llm.ScriptedRound{textRound(reply), textRound(reply)},
+		bridge:   func(deps *hubapi.Deps) { deps.IsTrustedIngressPeer = func(string) bool { return trusted.Load() } },
+		rounds:   []llm.ScriptedRound{textRound(reply)},
 		curation: []string{"[]"},
 	})
 	server := h.httpServer(t)
-	checkBridgePipelineSafety(t, h, server, results)
+	healthBody := readBody(t, request(t, server, http.MethodGet, "/api/v1/health", nil, false, false), http.StatusOK)
+	var health map[string]any
+	must(t, json.Unmarshal(healthBody, &health))
+	if health["status"] != "ok" {
+		t.Fatalf("unexpected health response: %s", healthBody)
+	}
 	forged := request(t, server, http.MethodGet, "/api/v1/nodes", nil, false, true)
 	readBody(t, forged, http.StatusUnauthorized)
 	trusted.Store(true)
@@ -954,22 +924,18 @@ func TestHABridgeHTTPSSESecurityWAVAndIngressUI(t *testing.T) {
 		t.Fatalf("trusted Ingress did not return configured nodes: %+v", profiles)
 	}
 	adult1User := haUser(adult)
-	turn := habridge.TurnRequest{TurnID: "bearer-sse", HAUserID: adult1User, HAConversationID: "ha-ui",
+	turn := hubapi.TurnRequest{TurnID: "bearer-sse", HAUserID: adult1User, HAConversationID: "ha-ui",
 		ContinuationVerified: true, Transcript: "Are you ready?"}
 	deniedTurn := request(t, server, http.MethodPost, "/api/v1/turn/stream", turn, false, true)
 	readBody(t, deniedTurn, http.StatusUnauthorized)
-	results["security_statuses"] = []int{forged.StatusCode, management.StatusCode, deniedTurn.StatusCode}
-	results["audio"] = h.checkBridgeAudio(t, server, uncached)
-
-	stock := habridge.TurnRequest{TurnID: "stock-injected-user", HAUserID: adult1User, SatelliteID: "assist_satellite.node_living_sofa",
-		HAConversationID: "stock-chat", ContinuationVerified: true, Transcript: "Are you ready, satellite?"}
-	results["stock_sse_events"] = checkBridgeTurn(t, h, server, stock, domain.IdentityUnenrolled, "", reply, false)
-	route, err := h.nodes.RouteAnnouncement(h.ctx, domain.TargetSpec{Scope: "member_presence", TargetID: adult})
-	must(t, err)
-	results["stock_member_presence"] = route
-	if len(route.Nodes) != 0 || !route.Deferred {
-		t.Fatalf("stock satellite falsely established member presence: %+v", route)
+	for _, removed := range []string{"/api/v1/stt", "/api/v1/tts", "/api/v1/wake/claim", "/api/v1/wake/release"} {
+		readBody(t, request(t, server, http.MethodPost, removed, nil, true, false), http.StatusNotFound)
 	}
+	missingUser := request(t, server, http.MethodPost, "/api/v1/turn/stream", hubapi.TurnRequest{TurnID: "no-user", Transcript: "Hello"}, true, false)
+	readBody(t, missingUser, http.StatusBadRequest)
+	results["security_statuses"] = []int{forged.StatusCode, management.StatusCode, deniedTurn.StatusCode, missingUser.StatusCode}
+	results["audio"] = h.checkAudioNormalization(t)
+
 	results["ui_sse_events"] = checkBridgeTurn(t, h, server, turn, domain.IdentityIdentified, adult, reply, true)
 	ui := request(t, server, http.MethodGet, "/", nil, false, false)
 	html := readBody(t, ui, http.StatusOK)
@@ -1106,14 +1072,15 @@ func TestBatchServiceCallPartialFailureIsolatesFailedEntity(t *testing.T) {
 			textRound("客厅灯已关，书房灯暂时没响应。"),
 		},
 	})
-	h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "on", AreaID: "living_room"}, true)
-	h.home.SetEntity(homebus.EntityState{EntityID: "light.study_main", State: "on", AreaID: "study"}, true)
+	h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "on", AreaID: "living_room"})
+	h.home.SetEntity(homebus.EntityState{EntityID: "light.study_main", State: "on", AreaID: "study"})
 
 	// Simulate HA Core behavior: batch fails when light.study_main errors, even though light.living_main already turned off.
 	h.home.SetServiceHook(func(_ context.Context, call homebus.ServiceCall) error {
 		if slices.Contains(call.EntityIDs, "light.living_main") {
-			h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "off", AreaID: "living_room"}, true)
+			h.home.SetEntity(homebus.EntityState{EntityID: "light.living_main", State: "off", AreaID: "living_room"})
 		}
+
 		if slices.Contains(call.EntityIDs, "light.study_main") {
 			return errors.New("HA POST /services/light/turn_off returned HTTP 500: device offline")
 		}

@@ -1,4 +1,4 @@
-"""Read final direct_ws turns from the hub's opt-in framed stream."""
+"""Read final nodelink turns from the hub's opt-in framed stream."""
 
 from __future__ import annotations
 
@@ -66,7 +66,8 @@ def _decode_metadata(raw: bytes) -> tuple[dict, int, str]:
             or pcm_size % (CHANNELS * SAMPLE_WIDTH)
             or type(record.get("schema_version")) is not int
             or record["schema_version"] != 1
-            or record.get("transport") != "direct_ws"
+            or record.get("transport") != "nodelink"
+
             or not _safe_id(record.get("node_id"))
             or not _safe_id(record.get("run_id"))
             or record.get("hub_turn_id") != record["run_id"]
