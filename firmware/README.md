@@ -13,10 +13,13 @@ ESP-IDF 5.5.6, and the same node-manifest substitution contract):
   (Home Assistant Voice Preview Edition): XMOS XU316 DSP (pinned `voice_kit`
   component, I²C `0x42`, firmware `1.3.1`) clocking separate TX (48 kHz stereo
   32-bit → TI AIC3204 DAC + internal amp + 3.5 mm jack) and RX (16 kHz stereo
-  32-bit) I²S buses with on-board hardware AEC. Demuxes channel 0 (`AGC`) to
-  `proximity_wake` for far-field STT/VAD and channel 1 (`NS`, no AGC, scaled in
-  Q25 by `wake_channel_gain`, default `4`) to wake detection and
-  `wake_audio_upload`. Enables `proximity_wake.full_duplex: true` for instant
+  32-bit) I²S buses with on-board hardware AEC. Uses the fixed-gain
+  noise-suppressed channel (`NS`, `AEC→IC→NS`, no AGC so the room noise floor
+  stays stable for `proximity_wake` VAD and wake gating), scaling 32-bit XMOS
+  samples in `int64_t` by `speech_channel_gain` (default `12`, +21.6 dB) for
+  `proximity_wake` STT/VAD/probe and `wake_channel_gain` (default `4`, +12 dB)
+  for wake detection and `wake_audio_upload`. Enables
+  `proximity_wake.full_duplex: true` for instant
   wake-word barge-in during playback/announcements (short 30 ms follow-up /
   80 ms idle re-arm; `turn_cancel` with `reason: "fresh_wake"` bypasses the
   hub's acoustic-group cooldown while preserving the pre-wake probe). Adds a

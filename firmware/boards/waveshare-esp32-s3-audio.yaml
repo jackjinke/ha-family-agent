@@ -272,7 +272,7 @@ number:
     min_value: 25
     max_value: 75
     step: 5
-    initial_value: 50
+    initial_value: 65
     optimistic: true
     restore_value: true
     set_action:

@@ -10,7 +10,9 @@
 #include "proximity_socket.h"
 
 #ifdef USE_PROXIMITY_WAKE_WS
+#include <array>
 #include <deque>
+
 #include <mutex>
 #include <vector>
 
@@ -80,11 +82,16 @@ class ProximityWake : public Component {
   bool was_candidate_wake() const { return this->claim_is_candidate_; }
   bool follow_up_armed() const { return this->phase_ == Phase::FOLLOW_UP_ARMED; }
   bool permits_rearm() const { return !this->is_active() || this->follow_up_armed(); }
+  float noise_floor_dbfs() const { return this->published_noise_.load(std::memory_order_relaxed); }
+  float recent_peak_dbfs() const { return this->published_recent_peak_.load(std::memory_order_relaxed); }
   bool has_recent_voice(bool gentle_vad = false) const {
-    const float rms = this->published_rms_.load(std::memory_order_relaxed);
+    // Check an 800 ms window peak so TFLite MixConv + sliding-window lag (~350-700 ms)
+    // does not miss the wake syllable when a hardware NS stage slams silence quickly.
+    const float peak = this->published_recent_peak_.load(std::memory_order_relaxed);
     const float floor = this->published_noise_.load(std::memory_order_relaxed);
-    return rms >= (gentle_vad ? std::max(floor + 2.0f, -64.0f) : std::max(floor + 3.0f, -58.0f));
+    return peak >= (gentle_vad ? std::max(floor + 3.0f, -64.0f) : std::max(floor + 4.5f, -58.0f));
   }
+
 
  private:
   enum class Phase { IDLE, CLAIMING, FOLLOW_UP_PENDING, CAPTURING, PROCESSING, FOLLOW_UP_ARMED, ANNOUNCING };
@@ -204,9 +211,27 @@ class ProximityWake : public Component {
   float noise_floor_{-60.0f};
   float speech_rms_{-90.0f};
   float capture_peak_dbfs_{-90.0f};
+  static constexpr size_t RECENT_PEAK_WINDOWS = 40;  // 800 ms at 20 ms/window.
+  std::array<float, RECENT_PEAK_WINDOWS> recent_db_{};
+  size_t recent_db_idx_{0};
+  size_t recent_db_count_{0};
   std::atomic<float> published_noise_{-60.0f};
   std::atomic<float> published_rms_{-90.0f};
+  std::atomic<float> published_recent_peak_{-90.0f};
   std::atomic<float> published_capture_peak_{-90.0f};
+  void push_recent_peak_(float dbfs) {
+    this->recent_db_[this->recent_db_idx_] = dbfs;
+    this->recent_db_idx_ = (this->recent_db_idx_ + 1) % RECENT_PEAK_WINDOWS;
+    if (this->recent_db_count_ < RECENT_PEAK_WINDOWS) ++this->recent_db_count_;
+    this->published_recent_peak_.store(
+        *std::max_element(this->recent_db_.begin(), this->recent_db_.begin() + this->recent_db_count_),
+        std::memory_order_relaxed);
+  }
+  void reset_recent_peak_() {
+    this->recent_db_idx_ = this->recent_db_count_ = 0;
+    this->published_recent_peak_.store(this->noise_floor_, std::memory_order_relaxed);
+  }
+
 
   std::vector<LocalCue> local_cues_;
   std::deque<PlaybackChunk> playback_;

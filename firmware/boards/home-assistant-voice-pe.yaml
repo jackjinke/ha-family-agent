@@ -22,10 +22,12 @@ substitutions:
   stock_wake: ${wake_v8_mode == 'scalar' and personal_wake_path == ''}
   legacy_near_miss_active: ${stock_wake and nearmiss_model_path != '' and wake_upload_active}
   near_miss_active: ${(legacy_near_miss_active or not stock_wake) and wake_upload_active}
-  xmos_channel_0_stage: AGC
+  xmos_channel_0_stage: NS
   xmos_channel_1_stage: NS
   wake_channel_gain: 4
+  speech_channel_gain: 12
   hub_wake_probe: false
+
   wake_candidate_verify: false
   hub_url: ''
   hub_token: ''
@@ -33,7 +35,8 @@ substitutions:
   hub_client_cert_path: ''
   hub_client_key_path: ''
   hub_language: en
-  initial_volume: 0.35
+  initial_volume: 0.60
+
 
 esphome:
   name: ${device_name}
@@ -51,10 +54,8 @@ esphome:
           id(board_microphone).set_mute_state(muted);
           id(wake_uploader).set_suspended(muted);
           ${'id(nearmiss_model).enable();' if legacy_near_miss_active else ''}
-      - media_player.volume_set:
-          id: external_media_player
-          volume: ${initial_volume}
       - script.execute: control_leds
+
       - delay: 1s
       - switch.turn_on: internal_speaker_amp
       - script.execute: resume_wake_detection
@@ -194,10 +195,10 @@ microphone:
           if (id(board_microphone).get_mute_state() || id(hardware_mute_switch).state) {
             return;
           }
-          // Demux XMOS 32-bit interleaved stereo: ch0 = AGC (STT/VAD), ch1 = NS (no AGC, wake).
-          constexpr int32_t kQ25Max = (1 << 25) - 1;
-          constexpr int32_t kQ25Min = ~kQ25Max;
-          constexpr int32_t kWakeGain = ${wake_channel_gain};
+          // Use XMOS fixed-gain ch1 (AEC+IC+NS, no AGC) so the noise floor stays flat for VAD
+          // and wake gating. Scale 32-bit samples in int64_t to preserve sub-16-bit precision.
+          constexpr int64_t kSpeechGain = ${speech_channel_gain};
+          constexpr int64_t kWakeGain = ${wake_channel_gain};
           const size_t total_frames = x.size() / 8;
           const uint8_t *src = x.data();
           int16_t ch0_buf[128];
@@ -205,14 +206,12 @@ microphone:
           for (size_t off = 0; off < total_frames; off += 128) {
             const size_t n = std::min<size_t>(128, total_frames - off);
             for (size_t i = 0; i < n; ++i) {
-              int32_t s0, s1;
-              memcpy(&s0, src + (off + i) * 8, 4);
+              int32_t s1;
               memcpy(&s1, src + (off + i) * 8 + 4, 4);
-              ch0_buf[i] = static_cast<int16_t>(s0 >> 16);
-              int32_t g1 = (s1 >> 6) * kWakeGain;
-              g1 = std::clamp(g1, kQ25Min, kQ25Max);
-              ch1_buf[i] = static_cast<int16_t>((g1 << 6) >> 16);
+              ch0_buf[i] = static_cast<int16_t>(std::clamp<int64_t>((int64_t(s1) * kSpeechGain) >> 16, -32768, 32767));
+              ch1_buf[i] = static_cast<int16_t>(std::clamp<int64_t>((int64_t(s1) * kWakeGain) >> 16, -32768, 32767));
             }
+
             const size_t bytes = n * sizeof(int16_t);
             id(proximity).feed_audio(reinterpret_cast<const uint8_t *>(ch0_buf), bytes);
             id(wake_uploader).feed_audio(reinterpret_cast<const uint8_t *>(ch1_buf), bytes);
@@ -276,9 +275,11 @@ media_player:
       speaker: media_resampling_speaker
       sources:
         - http_media_source
+    volume_initial: ${initial_volume}
     volume_increment: 0.05
     volume_min: 0.4
     volume_max: 0.85
+
     on_mute:
       - script.execute: control_leds
     on_unmute:
@@ -326,9 +327,11 @@ proximity_wake:
         duration: 0.0s
     - lambda: |-
         if (id(proximity).was_candidate_wake() && id(pending_candidate_cutoff) >= 0) {
-          id(wake_uploader).on_wake_detected(${wake_phrase_label | tojson}, 0.0f,
+          const float gain_db = 20.0f * log10f(static_cast<float>(${wake_channel_gain}));
+          id(wake_uploader).on_wake_detected(${wake_phrase_label | tojson}, gain_db,
                                             id(pending_candidate_cutoff));
         }
+
         id(pending_candidate_cutoff) = -1;
         id(node_phase) = 2;
     - script.execute: control_leds
@@ -489,22 +492,30 @@ script:
             return;
           }
           const std::string phrase = ${wake_phrase_label | tojson};
+          const float gain_db = 20.0f * log10f(static_cast<float>(${wake_channel_gain}));
           if (candidate) {
-            id(wake_uploader).on_near_miss_detected(phrase, 0.0f, cutoff);
+            id(wake_uploader).on_near_miss_detected(phrase, gain_db, cutoff);
             if (${'true' if wake_candidate_verify else 'false'} &&
-                !id(candidate_holdoff).is_running() && id(proximity).has_recent_voice(gentle_vad)) {
-              id(pending_candidate_cutoff) = cutoff;
-              id(candidate_holdoff).execute(phrase, gentle_vad);
+                !id(candidate_holdoff).is_running()) {
+              if (id(proximity).has_recent_voice(gentle_vad)) {
+                id(pending_candidate_cutoff) = cutoff;
+                id(candidate_holdoff).execute(phrase, gentle_vad);
+              } else {
+                ESP_LOGI("nodelink", "Ignoring quiet-room candidate wake (peak=%.1f floor=%.1f)",
+                         id(proximity).recent_peak_dbfs(), id(proximity).noise_floor_dbfs());
+              }
             }
           } else {
             id(candidate_holdoff).stop();
             if (!id(proximity).has_recent_voice(gentle_vad)) {
-              ESP_LOGD("nodelink", "Ignoring quiet-room false wake trigger");
+              ESP_LOGI("nodelink", "Ignoring quiet-room wake trigger (peak=%.1f floor=%.1f)",
+                       id(proximity).recent_peak_dbfs(), id(proximity).noise_floor_dbfs());
               return;
             }
-            id(wake_uploader).on_wake_detected(phrase, 0.0f, cutoff);
+            id(wake_uploader).on_wake_detected(phrase, gain_db, cutoff);
             id(route_wake).execute(phrase, gentle_vad, false);
           }
+
 
   - id: candidate_holdoff
     mode: single

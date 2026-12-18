@@ -483,7 +483,9 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
     this->heard_speech_ = false;
     this->capture_peak_dbfs_ = -90.0f;
     this->published_capture_peak_.store(-90.0f, std::memory_order_relaxed);
+    if (capture == 0) this->reset_recent_peak_();
   }
+
   for (size_t i = 0; i < size; i += 2) {
     const int32_t sample = static_cast<int16_t>(le16(data + i));
     this->sample_squares_ += sample * sample;
@@ -501,7 +503,9 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       this->speech_rms_ += (dbfs > this->speech_rms_ ? 0.55f : 0.06f) * (dbfs - this->speech_rms_);
       this->published_noise_.store(this->noise_floor_, std::memory_order_relaxed);
       this->published_rms_.store(this->speech_rms_, std::memory_order_relaxed);
+      this->push_recent_peak_(dbfs);
       continue;
+
     }
     ++this->capture_windows_;
     if (dbfs > this->capture_peak_dbfs_) {
