@@ -20,9 +20,11 @@
 #include "esphome/components/microphone/microphone.h"
 #include "esphome/components/speaker/speaker.h"
 
+#include "command_vad.h"
 #ifdef USE_PROXIMITY_WAKE_PROBE
 #include "wake_probe.h"
 #endif
+
 #endif
 
 namespace esphome::proximity_wake {
@@ -205,9 +207,12 @@ class ProximityWake : public Component {
   unsigned capture_windows_{0};
   unsigned onset_windows_{0};
   unsigned quiet_windows_{0};
+  unsigned keep_run_{0};
   bool heard_speech_{false};
-  uint64_t sample_squares_{0};
+  float sample_squares_{0.0f};
   unsigned sample_count_{0};
+  VadBandpass vad_bp_{};
+
   float noise_floor_{-60.0f};
   float speech_rms_{-90.0f};
   float capture_peak_dbfs_{-90.0f};

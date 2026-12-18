@@ -18,8 +18,13 @@ ESP-IDF 5.5.6, and the same node-manifest substitution contract):
   stays stable for `proximity_wake` VAD and wake gating), scaling 32-bit XMOS
   samples in `int64_t` by `speech_channel_gain` (default `12`, +21.6 dB) for
   `proximity_wake` STT/VAD/probe and `wake_channel_gain` (default `4`, +12 dB)
-  for wake detection and `wake_audio_upload`. Enables
-  `proximity_wake.full_duplex: true` for instant
+  for wake detection and `wake_audio_upload`. Exposes `volume_max` (default `0.85`, +10.5 dB AIC3204
+  DAC cap; raise toward `0.95`–`1.0` for louder output with possible clipping on
+  peaks). Both board packages accept optional `wake_probability_cutoff` to
+  override the model JSON's direct-pass threshold (routing lower scores through
+  Stage-2 verification when enabled), and `proximity_wake` runs a 1st-order
+  200 Hz–3 kHz bandpass filter with 2-frame (40 ms) hold for VAD/gate energy
+  only (leaving STT PCM unaltered). Enables `proximity_wake.full_duplex: true` for instant
   wake-word barge-in during playback/announcements (short 30 ms follow-up /
   80 ms idle re-arm; `turn_cancel` with `reason: "fresh_wake"` bypasses the
   hub's acoustic-group cooldown while preserving the pre-wake probe). Adds a

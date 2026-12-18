@@ -7,6 +7,8 @@ substitutions:
   firmware_version: '0.1.0'
   wake_phrase_label: Hey Agent
   wake_model_path: ''
+  wake_probability_cutoff: ''
+
   personal_wake_path: ''
   wake_v8_mode: scalar
   wake_v8_model_path: ''
@@ -36,6 +38,9 @@ substitutions:
   hub_client_key_path: ''
   hub_language: en
   initial_volume: 0.60
+  # AIC3204 DAC cap at 100% slider: 0.85 = +10.5 dB (stock), 0.95 = +19.5 dB, 1.0 = +24.0 dB (peaks may clip).
+  volume_max: 0.85
+
 
 
 esphome:
@@ -278,7 +283,8 @@ media_player:
     volume_initial: ${initial_volume}
     volume_increment: 0.05
     volume_min: 0.4
-    volume_max: 0.85
+    volume_max: ${volume_max}
+
 
     on_mute:
       - script.execute: control_leds
@@ -389,7 +395,7 @@ micro_wake_word:
   stop_after_detection: false
   models: >-
     ${[] if wake_v8_mode == 'active' else
-        [{'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}}]
+        [{'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}, 'probability_cutoff': wake_probability_cutoff} if wake_probability_cutoff != '' else {'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}}]
         + ([{'id': 'nearmiss_model', 'internal': true, 'probability_cutoff': 0.45,
              'sliding_window_size': 4, 'model': {'type': 'local', 'path': nearmiss_model_path}}]
            if legacy_near_miss_active else [])}

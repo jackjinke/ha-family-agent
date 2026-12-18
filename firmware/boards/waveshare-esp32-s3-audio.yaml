@@ -5,6 +5,8 @@ substitutions:
   firmware_version: '0.1.0'
   wake_phrase_label: Hey Agent
   wake_model_path: ''
+  wake_probability_cutoff: ''
+
   personal_wake_path: ''
   wake_v8_mode: scalar
   wake_v8_model_path: ''
@@ -287,7 +289,7 @@ micro_wake_word:
   # Active V8 neither embeds nor starts a scalar model.
   models: >-
     ${[] if wake_v8_mode == 'active' else
-        [{'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}}]
+        [{'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}, 'probability_cutoff': wake_probability_cutoff} if wake_probability_cutoff != '' else {'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}}]
         + ([{'id': 'nearmiss_model', 'internal': true, 'probability_cutoff': 0.45,
              'sliding_window_size': 4, 'model': {'type': 'local', 'path': nearmiss_model_path}}]
            if legacy_near_miss_active else [])}

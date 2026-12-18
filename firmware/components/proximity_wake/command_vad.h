@@ -26,4 +26,22 @@ constexpr CommandVad command_vad(bool gentle) {
                 : CommandVad{4.5f, -59.5f, 3.5f, -62.0f, 35, 48, 0};
 }
 
+// 1st-order 200 Hz - 3 kHz bandpass at 16 kHz for VAD/gate energy estimation only
+// (rejects desk/AC rumble and sharp keystroke transients without altering STT PCM).
+struct VadBandpass {
+  static constexpr float HP_ALPHA = 0.9272060f;
+  static constexpr float LP_ALPHA = 0.5408727f;
+  float prev_x{0.0f};
+  float hp_y{0.0f};
+  float lp_y{0.0f};
+
+  float process(float x) {
+    this->hp_y = HP_ALPHA * (this->hp_y + x - this->prev_x);
+    this->prev_x = x;
+    this->lp_y += LP_ALPHA * (this->hp_y - this->lp_y);
+    return this->lp_y;
+  }
+};
+
 }  // namespace esphome::proximity_wake
+

@@ -475,26 +475,29 @@ void ProximityWake::feed_audio(const uint8_t *data, size_t size) {
 void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t capture, bool allow_wake_only) {
   if (capture != this->observed_capture_) {
     this->observed_capture_ = capture;
-    this->sample_squares_ = 0;
+    this->sample_squares_ = 0.0f;
     this->sample_count_ = 0;
     this->capture_windows_ = 0;
     this->onset_windows_ = 0;
     this->quiet_windows_ = 0;
+    this->keep_run_ = 0;
     this->heard_speech_ = false;
+
     this->capture_peak_dbfs_ = -90.0f;
     this->published_capture_peak_.store(-90.0f, std::memory_order_relaxed);
     if (capture == 0) this->reset_recent_peak_();
   }
 
   for (size_t i = 0; i < size; i += 2) {
-    const int32_t sample = static_cast<int16_t>(le16(data + i));
+    const float sample = this->vad_bp_.process(static_cast<float>(static_cast<int16_t>(le16(data + i))));
     this->sample_squares_ += sample * sample;
     if (++this->sample_count_ != WINDOW_SAMPLES) {
       continue;
     }
-    const float energy = static_cast<float>(this->sample_squares_) / (WINDOW_SAMPLES * 32768.0f * 32768.0f);
+    const float energy = this->sample_squares_ / (WINDOW_SAMPLES * 32768.0f * 32768.0f);
     const float dbfs = 10.0f * log10f(std::max(energy, 1e-9f));
-    this->sample_squares_ = 0;
+    this->sample_squares_ = 0.0f;
+
     this->sample_count_ = 0;
     if (capture == 0) {
       // Fast attack retains the wake syllable; a slow upward floor rejects it.
@@ -505,8 +508,8 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       this->published_rms_.store(this->speech_rms_, std::memory_order_relaxed);
       this->push_recent_peak_(dbfs);
       continue;
-
     }
+
     ++this->capture_windows_;
     if (dbfs > this->capture_peak_dbfs_) {
       this->capture_peak_dbfs_ = dbfs;
@@ -524,19 +527,21 @@ void ProximityWake::observe_audio_(const uint8_t *data, size_t size, uint32_t ca
       if (this->capture_windows_ > guard_windows && dbfs >= onset_threshold) {
         if (++this->onset_windows_ >= onset_needed) {
           this->heard_speech_ = true;
-          this->quiet_windows_ = 0;
+          this->quiet_windows_ = this->keep_run_ = 0;
         }
       } else {
         this->onset_windows_ = 0;
       }
     } else {
-      // Lower hysteresis threshold keeps softer syllables and trailing words alive.
-      if (dbfs >= keep_alive_threshold) {
+      // Require 2 consecutive windows (40 ms) so isolated single-frame clicks do not reset silence.
+      if (dbfs >= keep_alive_threshold && ++this->keep_run_ >= 2) {
         this->quiet_windows_ = 0;
       } else {
+        if (dbfs < keep_alive_threshold) this->keep_run_ = 0;
         ++this->quiet_windows_;
       }
     }
+
     Vad vad = this->heard_speech_ ? Vad::SPEECH : Vad::QUIET;
     if (this->heard_speech_ && (this->quiet_windows_ >= end_windows ||
                                 this->capture_windows_ >= MAX_CAPTURE_WINDOWS)) {
