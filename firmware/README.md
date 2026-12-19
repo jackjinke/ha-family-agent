@@ -1,15 +1,20 @@
 # ESP32-S3 voice nodes
 
-Two shared board packages are provided (both use 16 MB flash, 8 MB octal PSRAM,
-ESP-IDF 5.5.6, and the same node-manifest substitution contract):
+Three shared board packages are provided (all share 8 MB octal PSRAM and the
+same node-manifest substitution contract):
 
 - **[`boards/waveshare-esp32-s3-audio.yaml`](boards/waveshare-esp32-s3-audio.yaml)**
-  (Waveshare ESP32-S3-AUDIO-Board-EN): single shared I²S bus (half-duplex), so
-  follow-up capture waits 120 ms after playback stops and discards the leading
-  80 ms (2560 bytes of 16 kHz mono PCM16) to drop I²S/codec startup transients
-  (wake re-arming waits 450 ms for reverberation to decay). Key1 starts or
-  cancels a turn (hold to toggle mute); Key2/Key3 adjust speaker volume.
+  (Waveshare ESP32-S3-AUDIO-Board-EN, 16 MB flash, ESPHome `>= 2026.10.1`):
+  single shared I²S bus (half-duplex), so follow-up capture waits 120 ms after
+  playback stops and discards the leading 80 ms (2560 bytes of 16 kHz mono
+  PCM16) to drop I²S/codec startup transients (wake re-arming waits 450 ms for
+  reverberation to decay). Captures stereo ES7210 (`MIC1`/`MIC2`), feeding
+  mono `MIC1` to wake/STT/uploads while comparing inter-mic level difference
+  (ILD) to highlight the woken side on the 7-LED ring (`led_direction_flip`
+  reverses sides if mounted rotated). Key1 starts or cancels a turn (hold to
+  toggle mute); Key2/Key3 adjust speaker volume.
 - **[`boards/home-assistant-voice-pe.yaml`](boards/home-assistant-voice-pe.yaml)**
+  (16 MB flash, ESPHome `>= 2026.10.1`)
   (Home Assistant Voice Preview Edition): XMOS XU316 DSP (pinned `voice_kit`
   component, I²C `0x42`, firmware `1.3.1`) clocking separate TX (48 kHz stereo
   32-bit → TI AIC3204 DAC + internal amp + 3.5 mm jack) and RX (16 kHz stereo
@@ -33,6 +38,28 @@ ESP-IDF 5.5.6, and the same node-manifest substitution contract):
   jack-plug detection, hardware mute slide-switch override, rotary volume dial,
   center button (`double_press`/`triple_press`/`long_press` events), optional
   `XMOS VNR` diagnostic sensor, and a power-gated 12-LED RGB ring (`GPIO45`).
+- **[`boards/respeaker-xvf3800.yaml`](boards/respeaker-xvf3800.yaml)**
+  (Seeed Studio ReSpeaker XVF3800 4-Mic Array with XIAO ESP32-S3, 8 MB flash,
+  ESPHome `>= 2026.12.0`): XMOS XVF3800 4-mic DSP (`respeaker_xvf3800`, I²C
+  `0x2C`, auto-flashing `i2s_master_v1.1.0_48k` plus a `Reflash DSP firmware`
+  button to replace factory `1.0.9` I²S-slave images) driving a single
+  full-duplex 48 kHz 32-bit stereo I²S bus shared with the TI TLV320AIC3104
+  DAC (`aic3104`) and a 1-of-3 `decimator` microphone (`48 kHz → 16 kHz`,
+  avoiding stock resampler 4–7.5 kHz rolloff). Defaults `DSP route` to
+  fixed-gain ASR beam output on both channels (`ASR to STT and wake word`) for
+  a flat noise floor in `proximity_wake` SNR arbitration and VAD, with live HA
+  controls for `DSP route` (switchable to `Comms to STT, ASR to wake word`),
+  `ASR output gain`, `AGC max gain (comms)`, and `Output gain` (`0–6 dB`).
+  Enables `proximity_wake.full_duplex: true` for hardware-AEC wake-word
+  barge-in, 360° hardware DoA (`Voice direction` sensor + smooth directional
+  12-LED spotlight aligned by `doa_led_offset`, falling back to a comet when
+  unavailable), `Beam lock` (pins the fixed beam onto the wake speaker during
+  command capture and releases on capture end for 360° barge-in), a 48 kHz
+  stereo `media_player` with 20 dB ducking, bi-directional hardware Mute
+  button sync (hold 10 s for safe-mode reboot), and automatic LED-ring power
+  gating (`X0D33`) when idle. Flash over the **XIAO ESP32-S3** USB-C port on
+  first provision (the baseboard USB-C port runs I²S firmware and does not
+  enumerate as USB).
 
 ## Private node overlay
 
@@ -47,7 +74,8 @@ ESP-IDF 5.5.6, and the same node-manifest substitution contract):
    microWakeWord manifest and model. `wake_phrase_label` is the phrase label
    sent to the hub and collector, not a speaker identity. There is no
    downloaded or built-in fallback model. Validate with
-   `uv run --with 'esphome==2026.10.1' esphome config node.yaml`.
+   `uv run --with 'esphome==2026.10.1' esphome config node.yaml` (or
+   `esphome>=2026.12.0` for `boards/respeaker-xvf3800.yaml`).
 3. Set `hub_url` (required) and register the node on the hub.
    Authenticate with `hub_token` or with both
    `hub_client_cert_path` and `hub_client_key_path`. For mutual

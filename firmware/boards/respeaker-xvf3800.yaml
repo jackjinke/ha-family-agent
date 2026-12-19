@@ -1,0 +1,999 @@
+# Include this package from a node manifest; do not flash this file on its own.
+# Seeed Studio ReSpeaker XVF3800 4-Mic Array with XIAO ESP32-S3 (XMOS XVF3800 DSP + TI TLV320AIC3104 DAC).
+substitutions:
+  firmware_components_path: ../components
+  board_model: respeaker-xvf3800
+  respeaker_ref: ecbce31aa604f105528ca069cea44140b8e2f1ee
+  project_name: ha_family_agent.satellite
+  firmware_version: '0.1.0'
+  wake_phrase_label: Hey Agent
+  wake_model_path: ''
+  wake_probability_cutoff: ''
+
+  personal_wake_path: ''
+  wake_v8_mode: scalar
+  wake_v8_model_path: ''
+  wake_v8_tensor_arena_size: 98304
+  wake_v8_general_cutoff: 220
+  wake_v8_child_cutoff: 220
+  wake_v8_confusable_cutoff: 180
+  wake_v8_candidate_cutoff: 115
+  nearmiss_model_path: ''
+  wake_upload_enabled: false
+  wake_upload_active: ${wake_upload_enabled and hub_url != ''}
+  wake_upload_url: ${hub_url.split('?')[0].replace('wss://', 'https://', 1).replace('/ws/node', '/upload/wake', 1) if wake_upload_active else ''}
+  stock_wake: ${wake_v8_mode == 'scalar' and personal_wake_path == ''}
+  legacy_near_miss_active: ${stock_wake and nearmiss_model_path != '' and wake_upload_active}
+  near_miss_active: ${(legacy_near_miss_active or not stock_wake) and wake_upload_active}
+  # XVF3800 DSP tuning: default to fixed-gain ASR beam on both channels so room noise floor stays flat
+  # for proximity_wake SNR arbitration and VAD; switchable to Comms AGC on STT at runtime in HA.
+  dsp_route_default: ASR to STT and wake word
+  asr_out_gain: '1.0'
+  agc_max_gain: '32.0'
+  speech_channel_gain: 1
+  wake_channel_gain: 1
+  # Physical LED ring offset aligning XVF3800 azimuth slot 0 with the onboard LED ring index.
+  doa_led_offset: 5
+  hub_wake_probe: false
+  wake_candidate_verify: false
+  hub_url: ''
+  hub_token: ''
+  hub_ca_cert_path: ''
+  hub_client_cert_path: ''
+  hub_client_key_path: ''
+  hub_language: en
+  initial_volume: 0.60
+  volume_max: 0.90
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.0
+  project:
+    name: ${project_name}
+    version: ${firmware_version}
+  on_boot:
+    - priority: 600
+      then:
+        - lambda: |-
+            if (!id(respeaker).is_failed()) {
+              id(dsp_status).publish_state("OK");
+            } else if (!id(dsp_status).has_state()) {
+              id(dsp_status).publish_state("No response");
+            }
+    - priority: -100
+      then:
+        - lambda: |-
+            id(boot_ready) = true;
+            if (!id(respeaker).is_failed()) {
+              const bool asr_both = id(dsp_route).active_index().value_or(0) == 0;
+              id(respeaker).set_asr_route(asr_both);
+              id(respeaker).set_asr_out_gain(id(asr_out_gain_num).state);
+              id(respeaker).set_agc_max_gain(id(agc_max_gain_num).state);
+              id(respeaker).unlock_beam();
+            }
+            id(speaker_dac).set_output_gain(static_cast<uint8_t>(id(output_gain_num).state));
+            const bool muted = id(mic_mute_switch).state;
+            id(board_microphone).set_mute_state(muted);
+            id(wake_uploader).set_suspended(muted);
+            ${'id(nearmiss_model).enable();' if legacy_near_miss_active else ''}
+        - script.execute: control_leds
+        - delay: 500ms
+        - script.execute: resume_wake_detection
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: ESP32S3
+  flash_size: 8MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    version: recommended
+    advanced:
+      enable_ota_rollback: true
+      # XIAO ESP32-S3 ships with GigaDevice flash; linking only that driver saves IRAM.
+      flash_chip: gd
+    sdkconfig_options:
+      CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+
+# 8 MB octal PSRAM fitted on Seeed Studio XIAO ESP32-S3.
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+  logs:
+    sensor: WARN
+    i2s_audio: WARN
+
+api:
+  encryption:
+    key: ${api_encryption_key}
+  reboot_timeout: 0s
+
+wifi:
+  id: satellite_wifi
+  ssid: ${wifi_ssid}
+  password: ${wifi_password}
+  power_save_mode: none
+  reboot_timeout: 15min
+  on_connect:
+    - script.execute: control_leds
+    - script.execute: resume_wake_detection
+  on_disconnect:
+    - lambda: id(proximity).on_cancel("network_disconnected");
+    - lambda: id(wake_uploader).reset_ring(false, false);
+    - script.execute: cancel_turn
+    - script.execute: control_leds
+
+ota:
+  - platform: esphome
+    id: satellite_ota
+    encryption:
+    on_begin:
+      - lambda: |-
+          id(maintenance) = true;
+          id(board_microphone).set_mute_state(true);
+          id(wake_uploader).set_suspended(true);
+          id(proximity).on_cancel("ota");
+      - script.execute: cancel_turn
+      - script.execute: control_leds
+    on_error:
+      - lambda: |-
+          id(maintenance) = false;
+          const bool muted = id(mic_mute_switch).state;
+          id(board_microphone).set_mute_state(muted);
+          id(wake_uploader).set_suspended(muted);
+      - script.execute: show_error
+      - script.execute: resume_wake_detection
+
+safe_mode:
+  num_attempts: 5
+  boot_is_good_after: 1min
+  reboot_timeout: 10min
+
+external_components:
+  - source:
+      type: local
+      path: ${firmware_components_path}
+    components: [wake_audio_upload, proximity_wake, wake_heads]
+  - source:
+      type: git
+      url: https://github.com/formatBCE/Respeaker-ESPHome-integration
+      ref: ${respeaker_ref}
+    components: [respeaker_xvf3800, aic3104, decimator]
+    refresh: 30d
+
+i2c:
+  - id: internal_i2c
+    sda: GPIO5
+    scl: GPIO6
+    frequency: 400kHz
+
+respeaker_xvf3800:
+  id: respeaker
+  i2c_id: internal_i2c
+  address: 0x2C
+  mute_switch:
+    id: mic_mute_switch
+    name: Microphone mute
+    entity_category: config
+    update_interval: 1s
+    on_turn_on:
+      - script.stop: candidate_holdoff
+      - lambda: |-
+          if (id(boot_ready)) {
+            id(board_microphone).set_mute_state(true);
+            id(wake_uploader).set_suspended(true);
+            id(proximity).on_cancel("hardware_mute");
+            id(cancel_turn).execute();
+          }
+      - script.execute: control_leds
+    on_turn_off:
+      - lambda: |-
+          if (id(boot_ready)) {
+            id(board_microphone).set_mute_state(false);
+            id(wake_uploader).set_suspended(id(maintenance));
+            id(resume_wake_detection).execute();
+          }
+      - script.execute: control_leds
+  dfu_version:
+    name: XMOS firmware version
+    entity_category: diagnostic
+    update_interval: 120s
+  led_beam_sensor:
+    id: beam_direction
+    name: Voice beam direction
+    internal: true
+    # Polled at 100 ms only while idle with beam lock enabled or during claiming/listening
+    # to avoid I2C read collisions with active LED animations (XVF3800 issue #115).
+    update_interval: 100ms
+  mute_button:
+    id: mute_button
+    internal: true
+    update_interval: 200ms
+    on_multi_click:
+      # Hold mute button for 10 s to reboot into ESPHome safe mode without leaving mute toggled.
+      - timing:
+          - ON for at least 10s
+        then:
+          - switch.toggle: mic_mute_switch
+          - button.press: safe_mode_restart_button
+  firmware:
+    url: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${respeaker_ref}/respeaker_xvf3800_i2s_master_v1.1.0_48k.bin
+    version: "1.1.0"
+    md5: e0accab3328f26905ec904d448bdd475
+    on_error:
+      - lambda: id(dsp_status).publish_state("Update failed");
+
+audio_dac:
+  - platform: aic3104
+    id: speaker_dac
+    i2c_id: internal_i2c
+
+# Single full-duplex 48 kHz I2S bus clocked by the XMOS XVF3800 (I2S master firmware)
+# so hardware AEC receives sample-aligned playback reference from the AIC3104 output.
+i2s_audio:
+  - id: i2s_bus
+    full_duplex: true
+    i2s_lrclk_pin: GPIO7
+    i2s_bclk_pin: GPIO8
+
+microphone:
+  - platform: i2s_audio
+    id: i2s_mics_raw
+    i2s_audio_id: i2s_bus
+    i2s_din_pin: GPIO43
+    adc_type: external
+    pdm: false
+    i2s_mode: secondary
+    sample_rate: 48000
+    bits_per_sample: 32bit
+    channel: stereo
+
+  # XVF3800 processes at 16 kHz internally and outputs 48 kHz; exact 1-of-3 decimation
+  # avoids the stock resampler's 4-7.5 kHz high-frequency rolloff.
+  - platform: decimator
+    id: board_microphone
+    microphone:
+      microphone: i2s_mics_raw
+      channels: [0, 1]
+      bits_per_sample: 32
+    on_data:
+      - lambda: |-
+          if (id(board_microphone).get_mute_state() || id(mic_mute_switch).state) {
+            return;
+          }
+          // ch0 carries STT/VAD (fixed-gain ASR beam by default, or Comms AGC if selected);
+          // ch1 always carries the fixed-gain ASR beam for wake detection and wake uploads.
+          constexpr int64_t kSpeechGain = ${speech_channel_gain};
+          constexpr int64_t kWakeGain = ${wake_channel_gain};
+          const size_t total_frames = x.size() / 8;
+          const uint8_t *src = x.data();
+          int16_t ch0_buf[128];
+          int16_t ch1_buf[128];
+          for (size_t off = 0; off < total_frames; off += 128) {
+            const size_t n = std::min<size_t>(128, total_frames - off);
+            for (size_t i = 0; i < n; ++i) {
+              int32_t s0, s1;
+              memcpy(&s0, src + (off + i) * 8, 4);
+              memcpy(&s1, src + (off + i) * 8 + 4, 4);
+              ch0_buf[i] = static_cast<int16_t>(std::clamp<int64_t>((int64_t(s0) * kSpeechGain) >> 16, -32768, 32767));
+              ch1_buf[i] = static_cast<int16_t>(std::clamp<int64_t>((int64_t(s1) * kWakeGain) >> 16, -32768, 32767));
+            }
+            const size_t bytes = n * sizeof(int16_t);
+            id(proximity).feed_audio(reinterpret_cast<const uint8_t *>(ch0_buf), bytes);
+            id(wake_uploader).feed_audio(reinterpret_cast<const uint8_t *>(ch1_buf), bytes);
+            id(wake_heads_detector).feed_audio(reinterpret_cast<const uint8_t *>(ch1_buf), bytes);
+          }
+
+speaker:
+  - platform: i2s_audio
+    id: i2s_audio_speaker
+    i2s_audio_id: i2s_bus
+    i2s_dout_pin: GPIO44
+    dac_type: external
+    i2s_mode: secondary
+    sample_rate: 48000
+    bits_per_sample: 32bit
+    channel: stereo
+    timeout: never
+    buffer_duration: 100ms
+    audio_dac: speaker_dac
+
+  - platform: mixer
+    id: mixing_speaker
+    output_speaker: i2s_audio_speaker
+    num_channels: 2
+    task_stack_in_psram: true
+    source_speakers:
+      - id: voice_mixing_input
+        timeout: never
+      - id: media_mixing_input
+        timeout: never
+
+  # Resamples 16 kHz mono nodelink voice audio to 48 kHz for AIC3104 + XVF3800 hardware AEC.
+  - platform: resampler
+    id: board_speaker
+    output_speaker: voice_mixing_input
+    sample_rate: 48000
+    bits_per_sample: 16
+    buffer_duration: 250ms
+    task_stack_in_psram: true
+
+  - platform: resampler
+    id: media_resampling_speaker
+    output_speaker: media_mixing_input
+    sample_rate: 48000
+    bits_per_sample: 16
+    task_stack_in_psram: true
+
+media_source:
+  - platform: audio_http
+    id: http_media_source
+    buffer_size: 250000
+
+media_player:
+  - platform: speaker_source
+    id: external_media_player
+    name: Media player
+    media_pipeline:
+      format: FLAC
+      num_channels: 2
+      sample_rate: 48000
+      speaker: media_resampling_speaker
+      sources:
+        - http_media_source
+    volume_initial: ${initial_volume}
+    volume_increment: 0.05
+    volume_min: 0.0
+    volume_max: ${volume_max}
+    on_mute:
+      - lambda: 'if (id(boot_ready)) id(show_volume_ring).execute();'
+    on_unmute:
+      - lambda: 'if (id(boot_ready)) id(show_volume_ring).execute();'
+    on_volume:
+      - lambda: 'if (id(boot_ready)) id(show_volume_ring).execute();'
+
+wake_audio_upload:
+  id: wake_uploader
+  url: ${wake_upload_url}
+  token: ${hub_token}
+  ca_certificate_path: ${hub_ca_cert_path}
+  client_cert_path: ${hub_client_cert_path}
+  client_key_path: ${hub_client_key_path}
+  device_id: ${node_id}
+  board_model: ${board_model}
+  firmware_version: ${firmware_version}
+  enabled: ${wake_upload_active}
+  near_miss_enabled: ${near_miss_active}
+
+proximity_wake:
+  id: proximity
+  microphone: board_microphone
+  speaker: board_speaker
+  full_duplex: true
+  url: ${hub_url}
+  token: ${hub_token}
+  ca_certificate_path: ${hub_ca_cert_path}
+  client_cert_path: ${hub_client_cert_path}
+  client_key_path: ${hub_client_key_path}
+  node_id: ${node_id}
+  board_model: ${board_model}
+  firmware_version: ${firmware_version}
+  language: ${hub_language}
+  wake_probe: ${hub_wake_probe}
+  on_ready:
+    - script.execute: control_leds
+    - script.execute: resume_wake_detection
+  on_wake_grant:
+    - script.stop: candidate_holdoff
+    - script.stop: resume_wake_detection
+    - script.stop: start_barge_in_detection
+    - script.execute: stop_wake_detection
+    - mixer_speaker.apply_ducking:
+        id: media_mixing_input
+        decibel_reduction: 20
+        duration: 0.0s
+    - lambda: |-
+        if (!id(respeaker).is_failed()) {
+          if (id(beam_lock_enabled).state) {
+            id(respeaker).lock_beam();
+          }
+          const float degrees = id(respeaker).get_azimuth_degrees();
+          if (!std::isnan(degrees)) {
+            id(voice_direction).publish_state(degrees);
+          }
+        }
+        if (id(proximity).was_candidate_wake() && id(pending_candidate_cutoff) >= 0) {
+          const float eff_gain = std::max(0.1f, id(asr_out_gain_num).state * static_cast<float>(${wake_channel_gain}));
+          const float gain_db = 20.0f * log10f(eff_gain);
+          id(wake_uploader).on_wake_detected(${wake_phrase_label | tojson}, gain_db,
+                                            id(pending_candidate_cutoff));
+        }
+        id(pending_candidate_cutoff) = -1;
+        id(node_phase) = 2;
+    - script.execute: control_leds
+  on_wake_yield:
+    - lambda: |-
+        id(pending_candidate_cutoff) = -1;
+        if (!id(respeaker).is_failed()) id(respeaker).unlock_beam();
+        id(resume_wake_detection).execute();
+        id(control_leds).execute();
+  on_capture_end:
+    - lambda: |-
+        id(node_phase) = 3;
+        // Release fixed beam as soon as capture ends so full-duplex barge-in hears 360 deg.
+        if (!id(respeaker).is_failed()) id(respeaker).unlock_beam();
+        id(control_leds).execute();
+        id(start_barge_in_detection).execute();
+  on_announce_start:
+    - mixer_speaker.apply_ducking: {id: media_mixing_input, decibel_reduction: 20, duration: 0.0s}
+    - lambda: |-
+        id(candidate_holdoff).stop();
+        id(resume_wake_detection).stop();
+        id(start_barge_in_detection).stop();
+        id(cancelled) = false;
+        id(node_phase) = 4;
+        if (!id(respeaker).is_failed()) id(respeaker).unlock_beam();
+        id(wake_uploader).reset_ring(true, false);
+        id(control_leds).execute();
+        id(start_barge_in_detection).execute();
+  on_playback_start:
+    - mixer_speaker.apply_ducking: {id: media_mixing_input, decibel_reduction: 20, duration: 0.0s}
+    - lambda: |-
+        id(node_phase) = 4;
+        id(wake_uploader).reset_ring(true, false);
+        id(control_leds).execute();
+  on_playback_stop:
+    - script.execute: control_leds
+  on_turn_idle:
+    - lambda: 'if (!id(respeaker).is_failed()) id(respeaker).unlock_beam();'
+    - if:
+        condition: {lambda: 'return !id(proximity).follow_up_armed();'}
+        then:
+          - mixer_speaker.apply_ducking: {id: media_mixing_input, decibel_reduction: 0, duration: 1.0s}
+    - lambda: 'id(resume_wake_detection).execute(); id(control_leds).execute();'
+
+micro_wake_word:
+  id: wake_detector
+  microphone:
+    microphone: board_microphone
+    channels: 1
+    gain_factor: ${wake_channel_gain}
+  stop_after_detection: false
+  models: >-
+    ${[] if wake_v8_mode == 'active' else
+        [{'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}, 'probability_cutoff': wake_probability_cutoff} if wake_probability_cutoff != '' else {'id': 'wake_model', 'model': {'type': 'local', 'path': wake_model_path}}]
+        + ([{'id': 'nearmiss_model', 'internal': true, 'probability_cutoff': 0.45,
+             'sliding_window_size': 4, 'model': {'type': 'local', 'path': nearmiss_model_path}}]
+           if legacy_near_miss_active else [])}
+  on_wake_word_detected:
+    - lambda: |-
+        ${'const bool candidate = wake_word == "__near_miss__"; id(process_detection).execute(candidate ? 115 : id(wake_model).get_probability_cutoff(), false, candidate);' if wake_v8_mode != 'active' else '(void) wake_word;'}
+
+wake_heads:
+  id: wake_heads_detector
+  microphone: board_microphone
+  scalar_detector: wake_detector
+  mode: ${wake_v8_mode}
+  personal_wake_path: ${personal_wake_path}
+  model: ${wake_v8_model_path}
+  tensor_arena_size: ${wake_v8_tensor_arena_size}
+  general_cutoff: ${wake_v8_general_cutoff}
+  child_cutoff: ${wake_v8_child_cutoff}
+  confusable_cutoff: ${wake_v8_confusable_cutoff}
+  candidate_cutoff: ${wake_v8_candidate_cutoff}
+  on_decision:
+    - lambda: id(process_detection).execute(cutoff, gentle_vad, candidate);
+  on_failure:
+    - script.execute: stop_wake_detection
+    - script.execute: resume_wake_detection
+
+globals:
+  - {id: boot_ready, type: bool, initial_value: 'false'}
+  - {id: maintenance, type: bool, initial_value: 'false'}
+  - {id: cancelled, type: bool, initial_value: 'false'}
+  - {id: error_visible, type: bool, initial_value: 'false'}
+  - {id: node_phase, type: int, initial_value: '0'}
+  - {id: pending_candidate_cutoff, type: int, initial_value: '-1'}
+  - {id: volume_ring_visible, type: bool, initial_value: 'false'}
+  - {id: animated_beam_pos, type: float, initial_value: '-1.0f'}
+  - {id: last_led_tick_ms, type: uint32_t, initial_value: '0'}
+
+# 50 ms LED ring driver over XVF3800 I2C. The C++ driver skips unchanged frames and
+# cuts ring power (X0D33 low) 1 s after going dark so idle draws no I2C traffic or glare.
+interval:
+  - interval: 50ms
+    id: led_animation_interval
+    then:
+      - lambda: |-
+          if (id(respeaker).is_failed() || id(respeaker).is_updating()) {
+            return;
+          }
+          const uint32_t now = millis();
+          const float dt = std::min(0.25f, (now - id(last_led_tick_ms)) / 1000.0f);
+          id(last_led_tick_ms) = now;
+          const uint32_t tick = now / 50;
+
+          const auto cv = id(led_ring).current_values;
+          const float user_bright = std::max(cv.get_brightness(), 0.25f);
+          const float ar = cv.get_red() * 255.0f;
+          const float ag = cv.get_green() * 255.0f;
+          const float ab = cv.get_blue() * 255.0f;
+          auto pack_rgb = [](float r, float g, float b) -> uint32_t {
+            const uint8_t cr = static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f));
+            const uint8_t cg = static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f));
+            const uint8_t cb = static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f));
+            return (uint32_t(cr) << 16) | (uint32_t(cg) << 8) | uint32_t(cb);
+          };
+
+          uint32_t colors[12] = {0};
+          const bool hw_err = id(error_visible) || id(speaker_dac).is_failed()
+              || id(board_microphone).is_failed() || id(i2s_audio_speaker).is_failed()
+              || id(wake_detector).is_failed()
+              || ${'id(wake_heads_detector).is_failed()' if wake_v8_mode == 'active' else 'false'};
+
+          if (id(maintenance)) {
+            if (tick % 16 < 8) {
+              const uint32_t c = pack_rgb(160.0f * user_bright, 70.0f * user_bright, 0.0f);
+              for (int i = 0; i < 12; ++i) colors[i] = c;
+            }
+          } else if (hw_err) {
+            if (tick % 10 < 5) {
+              const uint32_t c = pack_rgb(200.0f * user_bright, 0.0f, 0.0f);
+              for (int i = 0; i < 12; ++i) colors[i] = c;
+            }
+          } else if (id(volume_ring_visible)) {
+            const bool mp_muted = id(external_media_player).is_muted();
+            const float vol = id(external_media_player).volume;
+            if (mp_muted || vol <= 0.0f) {
+              const uint32_t c = pack_rgb(220.0f * user_bright, 0.0f, 0.0f);
+              colors[0] = c;
+              colors[6] = c;
+            } else {
+              const float ratio = 12.0f * vol;
+              for (int i = 0; i < 12; ++i) {
+                const float f = std::clamp(ratio - i, 0.0f, 1.0f) * user_bright;
+                if (f > 0.0f) colors[i] = pack_rgb(ar * f, ag * f, ab * f);
+              }
+            }
+          } else if (!id(satellite_wifi).is_connected() || !id(proximity).ws_connected()) {
+            colors[(tick / 3) % 12] = pack_rgb(140.0f * user_bright, 45.0f * user_bright, 0.0f);
+          } else if (id(node_phase) == 1 || id(node_phase) == 2) {
+            if (id(beam_direction).has_state()) {
+              const float target = static_cast<float>(((int) id(beam_direction).state + ${doa_led_offset} + 12) % 12);
+              float pos = id(animated_beam_pos);
+              if (pos < 0.0f) {
+                pos = target;
+              } else {
+                float diff = target - pos;
+                if (diff > 6.0f) diff -= 12.0f;
+                if (diff < -6.0f) diff += 12.0f;
+                pos += diff * std::min(1.0f, dt * 8.0f);
+                if (pos >= 12.0f) pos -= 12.0f;
+                if (pos < 0.0f) pos += 12.0f;
+              }
+              id(animated_beam_pos) = pos;
+              for (int i = 0; i < 12; ++i) {
+                float dist = fabsf(static_cast<float>(i) - pos);
+                if (dist > 6.0f) dist = 12.0f - dist;
+                // Highlight the speaker's 360 deg direction with a crisp white-tinted core
+                // and a soft ambient halo around the rest of the ring.
+                const float spot = std::max(0.0f, 1.0f - dist / 2.6f);
+                const float halo = 0.08f;
+                const float level = (halo + (1.0f - halo) * spot * spot) * user_bright;
+                const float white_mix = (dist < 0.8f) ? (0.45f * (1.0f - dist / 0.8f)) : 0.0f;
+                const float r = (ar + (255.0f - ar) * white_mix) * level;
+                const float g = (ag + (255.0f - ag) * white_mix) * level;
+                const float b = (ab + (255.0f - ab) * white_mix) * level;
+                colors[i] = pack_rgb(r, g, b);
+              }
+            } else {
+              // Fallback comet when no DoA sample is available yet (e.g. manual HA trigger).
+              const int h = static_cast<int>(tick % 12);
+              for (int k = 0; k < 2; ++k) {
+                const int b = (h + k * 6) % 12;
+                colors[b] = pack_rgb(ar * user_bright, ag * user_bright, ab * user_bright);
+                colors[(b + 11) % 12] = pack_rgb(ar * 0.62f * user_bright, ag * 0.62f * user_bright, ab * 0.62f * user_bright);
+                colors[(b + 10) % 12] = pack_rgb(ar * 0.30f * user_bright, ag * 0.30f * user_bright, ab * 0.30f * user_bright);
+              }
+            }
+          } else if (id(node_phase) == 5) {
+            const float p = (0.24f + 0.07f * ((tick % 14 < 7) ? (tick % 14) : (13 - (tick % 14)))) * user_bright;
+            const uint32_t c = pack_rgb(ar * p, ag * p, ab * p);
+            for (int i = 0; i < 12; ++i) colors[i] = c;
+          } else if (id(node_phase) == 3) {
+            const int h = static_cast<int>((tick / 3) % 12);
+            const uint32_t c = pack_rgb(180.0f * user_bright, 40.0f * user_bright, 255.0f * user_bright);
+            colors[h] = c;
+            colors[(h + 6) % 12] = c;
+          } else if (id(node_phase) == 4) {
+            const int h = static_cast<int>((12 - (tick % 12)) % 12);
+            for (int k = 0; k < 2; ++k) {
+              const int b = (h + k * 6) % 12;
+              colors[b] = pack_rgb(0.0f, 220.0f * user_bright, 90.0f * user_bright);
+              colors[(b + 1) % 12] = pack_rgb(0.0f, 110.0f * user_bright, 45.0f * user_bright);
+            }
+          } else if (id(mic_mute_switch).state) {
+            const uint32_t red = pack_rgb(180.0f * 0.25f, 0.0f, 0.0f);
+            colors[1] = colors[4] = colors[7] = colors[10] = red;
+          } else if (cv.is_on()) {
+            const float b = cv.get_brightness();
+            const uint32_t c = pack_rgb(ar * b, ag * b, ab * b);
+            for (int i = 0; i < 12; ++i) colors[i] = c;
+          }
+
+          id(respeaker).set_led_ring(colors);
+
+script:
+  - id: stop_wake_detection
+    then:
+      - lambda: |-
+          id(wake_heads_detector).stop();
+          id(wake_detector).stop();
+          id(proximity).listen_for_wake_probe(false);
+
+  - id: ensure_wake_running
+    then:
+      - lambda: |-
+          if (${'true' if stock_wake else 'false' if wake_v8_mode == 'active' else 'id(wake_heads_detector).is_failed()'}) {
+            id(proximity).listen_for_wake_probe(true);
+            if (!id(wake_detector).is_running()) {
+              id(wake_detector).start();
+            }
+          } else if (!id(wake_heads_detector).is_failed()) {
+            id(proximity).listen_for_wake_probe(true);
+            if (!id(wake_heads_detector).is_running()) {
+              id(wake_heads_detector).start();
+            }
+          }
+
+  # Re-arms wake detection during playback/thinking so XVF3800 hardware AEC enables instant barge-in.
+  - id: start_barge_in_detection
+    mode: restart
+    then:
+      - delay: 150ms
+      - lambda: |-
+          if (id(boot_ready) && id(satellite_wifi).is_connected()
+              && !id(mic_mute_switch).state && !id(maintenance) && id(proximity).can_barge_in()) {
+            id(ensure_wake_running).execute();
+          }
+
+  - id: process_detection
+    parameters:
+      cutoff: int
+      gentle_vad: bool
+      candidate: bool
+    then:
+      - lambda: |-
+          const bool barge_in = !candidate && id(proximity).can_barge_in();
+          const bool promoting = !candidate && id(proximity).is_candidate_claim();
+          if (id(cancelled) || id(maintenance) || id(mic_mute_switch).state ||
+              (id(proximity).is_active() && !promoting && !barge_in)) {
+            return;
+          }
+          const std::string phrase = ${wake_phrase_label | tojson};
+          const float eff_gain = std::max(0.1f, id(asr_out_gain_num).state * static_cast<float>(${wake_channel_gain}));
+          const float gain_db = 20.0f * log10f(eff_gain);
+          if (candidate) {
+            id(wake_uploader).on_near_miss_detected(phrase, gain_db, cutoff);
+            if (${'true' if wake_candidate_verify else 'false'} &&
+                !id(candidate_holdoff).is_running()) {
+              if (id(proximity).has_recent_voice(gentle_vad)) {
+                id(pending_candidate_cutoff) = cutoff;
+                id(candidate_holdoff).execute(phrase, gentle_vad);
+              } else {
+                ESP_LOGI("nodelink", "Ignoring quiet-room candidate wake (peak=%.1f floor=%.1f)",
+                         id(proximity).recent_peak_dbfs(), id(proximity).noise_floor_dbfs());
+              }
+            }
+          } else {
+            id(candidate_holdoff).stop();
+            if (!id(proximity).has_recent_voice(gentle_vad)) {
+              ESP_LOGI("nodelink", "Ignoring quiet-room wake trigger (peak=%.1f floor=%.1f)",
+                       id(proximity).recent_peak_dbfs(), id(proximity).noise_floor_dbfs());
+              return;
+            }
+            id(wake_uploader).on_wake_detected(phrase, gain_db, cutoff);
+            id(route_wake).execute(phrase, gentle_vad, false);
+          }
+
+  - id: candidate_holdoff
+    mode: single
+    parameters:
+      phrase: string
+      gentle_vad: bool
+    then:
+      - delay: 180ms
+      - lambda: |-
+          if (!id(proximity).is_active() && !id(maintenance) &&
+              !id(mic_mute_switch).state && !id(cancelled)) {
+            id(route_wake).execute(phrase, gentle_vad, true);
+          }
+
+  - id: route_wake
+    parameters:
+      detected_phrase: string
+      gentle_vad: bool
+      candidate: bool
+    then:
+      - lambda: |-
+          const bool barge_in = !candidate && id(proximity).can_barge_in();
+          const bool promoting = !candidate && id(proximity).is_candidate_claim();
+          if (!id(boot_ready) || !id(satellite_wifi).is_connected() || id(mic_mute_switch).state
+              || id(maintenance) || (id(proximity).is_active() && !promoting && !barge_in)) {
+            return;
+          }
+          id(resume_wake_detection).stop();
+          id(start_barge_in_detection).stop();
+          id(cancelled) = false;
+          if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
+            id(node_phase) = candidate ? 5 : 1;
+          } else {
+            ESP_LOGW("nodelink", "Hub wake arbitration unavailable");
+            if (!candidate) id(show_error).execute();
+            id(resume_wake_detection).execute();
+          }
+          id(control_leds).execute();
+
+  - id: cancel_turn
+    mode: restart
+    then:
+      - lambda: |-
+          id(cancelled) = true;
+          if (!id(respeaker).is_failed()) {
+            id(respeaker).unlock_beam();
+          }
+      - script.stop: resume_wake_detection
+      - script.stop: start_barge_in_detection
+      - script.execute: stop_wake_detection
+      - speaker.stop: board_speaker
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 0
+          duration: 0.5s
+      - lambda: id(node_phase) = 0;
+      - script.execute: control_leds
+      - script.execute: resume_wake_detection
+
+  - id: cancel_active_turn
+    then:
+      - script.stop: candidate_holdoff
+      - lambda: id(proximity).on_cancel("button_cancel");
+      - script.execute: cancel_turn
+
+  - id: resume_wake_detection
+    mode: restart
+    then:
+      - wait_until:
+          lambda: return id(proximity).permits_rearm() && id(board_speaker).is_stopped();
+      - if:
+          condition:
+            lambda: return id(proximity).follow_up_armed();
+          then:
+            - lambda: 'id(node_phase) = 1; id(control_leds).execute();'
+            - delay: 30ms
+          else:
+            - delay: 80ms
+      - lambda: |-
+          if (!id(boot_ready) || !id(satellite_wifi).is_connected() || id(mic_mute_switch).state
+              || id(maintenance) || !id(proximity).permits_rearm() || !id(board_speaker).is_stopped()) {
+            return;
+          }
+          id(cancelled) = false;
+          id(node_phase) = 0;
+          if (id(proximity).start_follow_up()) {
+            id(node_phase) = 1;
+          } else {
+            id(wake_uploader).flush_if_idle();
+            id(ensure_wake_running).execute();
+          }
+          id(control_leds).execute();
+
+  - id: show_error
+    mode: restart
+    then:
+      - lambda: 'id(error_visible) = true; id(control_leds).execute();'
+      - delay: 3s
+      - lambda: 'id(error_visible) = false; id(control_leds).execute();'
+
+  - id: show_volume_ring
+    mode: restart
+    then:
+      - lambda: 'id(volume_ring_visible) = true; id(control_leds).execute();'
+      - delay: 1200ms
+      - lambda: 'id(volume_ring_visible) = false; id(control_leds).execute();'
+
+  # Synchronizes the 10 Hz DoA poller with the current phase to avoid I2C contention
+  # during fast non-DoA LED animations (XVF3800 issue #115).
+  - id: control_leds
+    mode: restart
+    then:
+      - lambda: |-
+          static int last_beam_poll = -1;
+          const bool ok = !id(respeaker).is_failed() && !id(maintenance) && !id(mic_mute_switch).state
+              && id(satellite_wifi).is_connected() && id(proximity).ws_connected();
+          const bool want_poll = ok && (
+              (id(node_phase) == 0 && id(beam_lock_enabled).state)
+              || id(node_phase) == 1 || id(node_phase) == 2);
+          if (want_poll != (last_beam_poll == 1)) {
+            if (want_poll) {
+              id(beam_direction).start_poller();
+            } else {
+              id(beam_direction).stop_poller();
+            }
+            last_beam_poll = want_poll ? 1 : 0;
+          }
+          if (id(node_phase) == 0) {
+            id(animated_beam_pos) = -1.0f;
+          }
+
+switch:
+  # Pins the XVF3800 acoustic beam onto the wake speaker's direction during command capture
+  # and releases it immediately on capture end so barge-in still listens 360 deg.
+  - platform: template
+    id: beam_lock_enabled
+    name: Beam lock
+    icon: mdi:target-account
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: 'if (id(boot_ready)) id(control_leds).execute();'
+    on_turn_off:
+      - lambda: |-
+          if (id(boot_ready)) {
+            if (!id(respeaker).is_failed()) id(respeaker).unlock_beam();
+            id(control_leds).execute();
+          }
+
+select:
+  # ch0 -> proximity_wake (STT/VAD), ch1 -> micro_wake_word / wake_heads / wake_uploader.
+  - platform: template
+    id: dsp_route
+    name: DSP route
+    icon: mdi:call-split
+    entity_category: config
+    optimistic: true
+    restore_value: yes
+    initial_option: ${dsp_route_default}
+    options:
+      - ASR to STT and wake word
+      - Comms to STT, ASR to wake word
+    on_value:
+      - lambda: 'if (!id(respeaker).is_failed()) id(respeaker).set_asr_route(i == 0);'
+
+number:
+  - platform: template
+    id: asr_out_gain_num
+    name: ASR output gain
+    icon: mdi:microphone-message
+    entity_category: config
+    optimistic: true
+    restore_value: yes
+    initial_value: ${asr_out_gain}
+    min_value: 1.0
+    max_value: 8.0
+    step: 0.1
+    on_value:
+      - lambda: 'if (!id(respeaker).is_failed()) id(respeaker).set_asr_out_gain(x);'
+
+  - platform: template
+    id: agc_max_gain_num
+    name: AGC max gain (comms)
+    icon: mdi:auto-fix
+    entity_category: config
+    optimistic: true
+    restore_value: yes
+    initial_value: ${agc_max_gain}
+    min_value: 1.0
+    max_value: 125.0
+    step: 1
+    on_value:
+      - lambda: 'if (!id(respeaker).is_failed()) id(respeaker).set_agc_max_gain(x);'
+
+  - platform: template
+    id: output_gain_num
+    name: Output gain
+    icon: mdi:volume-plus
+    entity_category: config
+    unit_of_measurement: dB
+    optimistic: true
+    restore_value: yes
+    initial_value: 0
+    min_value: 0
+    max_value: 6
+    step: 1
+    on_value:
+      - lambda: id(speaker_dac).set_output_gain(static_cast<uint8_t>(x));
+
+text_sensor:
+  - platform: template
+    id: dsp_status
+    name: DSP status
+    icon: mdi:chip
+    entity_category: diagnostic
+    update_interval: never
+
+sensor:
+  - platform: template
+    id: voice_direction
+    name: Voice direction
+    icon: mdi:compass-outline
+    unit_of_measurement: "°"
+    accuracy_decimals: 0
+    force_update: true
+    update_interval: never
+
+  - platform: template
+    name: XMOS VNR
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      if (id(respeaker).is_failed() || id(respeaker).is_updating()
+          || id(respeaker).led_quiet_remaining_ms() > 0) {
+        return NAN;
+      }
+      return static_cast<float>(id(respeaker).read_vnr());
+
+button:
+  - platform: template
+    name: Start or cancel turn
+    on_press:
+      - lambda: |-
+          if (id(node_phase) != 0 || id(proximity).is_active()) {
+            id(cancel_active_turn).execute();
+          } else {
+            id(route_wake).execute("", false, false);
+          }
+  # Forces flashing the embedded I2S master DSP firmware even when the chip reports the
+  # same version number (Seeed ships an I2S slave 1.0.9 image that leaves clocks idle).
+  - platform: template
+    name: Reflash DSP firmware
+    icon: mdi:chip
+    entity_category: diagnostic
+    disabled_by_default: true
+    on_press:
+      - respeaker_xvf3800.flash:
+  - platform: safe_mode
+    id: safe_mode_restart_button
+    name: Restart in safe mode
+    entity_category: diagnostic
+  - platform: restart
+    name: Restart
+    entity_category: diagnostic
+
+# Stub RGB outputs backing the user-facing LED ring color/brightness control;
+# actual hardware writes go through respeaker.set_led_ring() in the 50 ms interval.
+output:
+  - {platform: template, id: led_ring_r_out, type: float, write_action: []}
+  - {platform: template, id: led_ring_g_out, type: float, write_action: []}
+  - {platform: template, id: led_ring_b_out, type: float, write_action: []}
+
+light:
+  - platform: rgb
+    id: led_ring
+    name: LED ring
+    entity_category: config
+    icon: mdi:circle-outline
+    red: led_ring_r_out
+    green: led_ring_g_out
+    blue: led_ring_b_out
+    default_transition_length: 0s
+    restore_mode: RESTORE_DEFAULT_OFF
+    initial_state:
+      brightness: 40%
+      red: 9.4%
+      green: 73.3%
+      blue: 94.9%

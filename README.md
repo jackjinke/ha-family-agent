@@ -46,7 +46,7 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 |---|---|---|---|
 | **Family Agent Hub** | `family_agent/` | Go Home Assistant Local Add-on: 6 deep core modules, declarative `haguard`, SQLite L0–L3 memory, scheduler, Responses API loop, and embedded HA Ingress UI | Prebuilt multi-arch Go container on HAOS (~25–45 MB RAM) |
 | **HA Integration** | `custom_components/ha_family_agent/` | Zero-dependency, non-Assist companion: authenticated HA WebSocket commands (`ws_api.py`) and runtime MCP options flow | Home Assistant Core (Python) |
-| **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (starting with Waveshare ESP32-S3-AUDIO-Board) and C++ external components (`wake_audio_upload`, `proximity_wake`) | ESP32-S3 (`ESPHome`) |
+| **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (Waveshare ESP32-S3-AUDIO-Board, Home Assistant Voice PE, and Seeed ReSpeaker XVF3800 + XIAO ESP32-S3) and C++ external components (`wake_audio_upload`, `proximity_wake`, `wake_heads`) | ESP32-S3 (`ESPHome`) |
 | **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
 
 ## Deployment Model (Public Engine + Private Config)

@@ -40,6 +40,10 @@ substitutions:
 
 
 packages:
+  # Choose the board package matching your hardware:
+  # - ../boards/waveshare-esp32-s3-audio.yaml (Waveshare ESP32-S3-AUDIO-Board)
+  # - ../boards/home-assistant-voice-pe.yaml  (Home Assistant Voice Preview Edition)
+  # - ../boards/respeaker-xvf3800.yaml        (Seeed ReSpeaker XVF3800 + XIAO ESP32-S3; requires ESPHome >= 2026.12.0)
   waveshare_board: !include ../boards/waveshare-esp32-s3-audio.yaml
 
 # Optional: bake local 16-bit PCM WAVs into Flash .rodata (zero network transfer).

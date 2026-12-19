@@ -31,6 +31,8 @@ substitutions:
   hub_client_cert_path: ''
   hub_client_key_path: ''
   hub_language: en
+  # Flip left/right directional wake LED arc on the 7-LED ring if the board is mounted rotated.
+  led_direction_flip: false
 
 esphome:
   name: ${device_name}
@@ -169,7 +171,9 @@ proximity_wake:
         id(pending_candidate_cutoff) = -1;
         id(node_phase) = 2;
   on_wake_yield:
-    - lambda: id(pending_candidate_cutoff) = -1;
+    - lambda: |-
+        id(pending_candidate_cutoff) = -1;
+        id(wake_side) = 0;
     - script.execute: resume_wake_detection
   on_capture_end:
     - lambda: id(node_phase) = 3;
@@ -233,6 +237,9 @@ audio_dac:
     use_microphone: false
 
 microphone:
+  # ES7210 standard 2-channel I2S outputs MIC1 on left (ch0) and MIC2 on right (ch1).
+  # Feed ch0 mono to wake/STT/upload so calibration is unchanged, while comparing ch0 vs ch1
+  # energy (ILD) to indicate which side of the board triggered the wake on the 7-LED ring.
   - platform: i2s_audio
     id: board_microphone
     i2s_audio_id: audio_bus
@@ -242,14 +249,42 @@ microphone:
     i2s_mode: primary
     sample_rate: 16000
     bits_per_sample: 16bit
-    channel: left
+    channel: stereo
     mclk_multiple: 256
     on_data:
       - lambda: |-
-          if (!id(board_microphone).get_mute_state()) {
-            id(proximity).feed_audio(x.data(), x.size());
-            id(wake_uploader).feed_audio(x.data(), x.size());
-            id(wake_heads_detector).feed_audio(x.data(), x.size());
+          if (id(board_microphone).get_mute_state()) {
+            return;
+          }
+          const size_t total_frames = x.size() / 4;
+          if (total_frames == 0) {
+            return;
+          }
+          const uint8_t *src = x.data();
+          int16_t ch0_buf[128];
+          double sum0 = 0.0;
+          double sum1 = 0.0;
+          for (size_t off = 0; off < total_frames; off += 128) {
+            const size_t n = std::min<size_t>(128, total_frames - off);
+            for (size_t i = 0; i < n; ++i) {
+              int16_t s0, s1;
+              memcpy(&s0, src + (off + i) * 4, 2);
+              memcpy(&s1, src + (off + i) * 4 + 2, 2);
+              ch0_buf[i] = s0;
+              sum0 += double(s0) * double(s0);
+              sum1 += double(s1) * double(s1);
+            }
+            const size_t bytes = n * sizeof(int16_t);
+            id(proximity).feed_audio(reinterpret_cast<const uint8_t *>(ch0_buf), bytes);
+            id(wake_uploader).feed_audio(reinterpret_cast<const uint8_t *>(ch0_buf), bytes);
+            id(wake_heads_detector).feed_audio(reinterpret_cast<const uint8_t *>(ch0_buf), bytes);
+          }
+          // Update smoothed inter-microphone level difference (dB) during speech above ~-51 dBFS.
+          if ((sum0 + sum1) / (2.0 * total_frames) > 900.0) {
+            const float ild_db = std::clamp(
+                10.0f * log10f(static_cast<float>((sum1 + 1.0) / (sum0 + 1.0))), -12.0f, 12.0f);
+            id(mic_lr_balance_db) = id(mic_lr_balance_db) * 0.75f + ild_db * 0.25f;
+            id(mic_lr_updated_ms) = millis();
           }
 
 speaker:
@@ -287,7 +322,9 @@ number:
 
 micro_wake_word:
   id: wake_detector
-  microphone: board_microphone
+  microphone:
+    microphone: board_microphone
+    channels: 0
   stop_after_detection: false
   # Active V8 neither embeds nor starts a scalar model.
   models: >-
@@ -343,6 +380,15 @@ globals:
   - id: pending_candidate_cutoff
     type: int
     initial_value: '-1'
+  - id: mic_lr_balance_db
+    type: float
+    initial_value: '0.0f'
+  - id: mic_lr_updated_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: wake_side
+    type: int
+    initial_value: '0'
 
 script:
   - id: enable_speaker_output
@@ -429,6 +475,12 @@ script:
             - script.stop: resume_wake_detection
             - lambda: |-
                 id(cancelled) = false;
+                if (detected_phrase.empty() || millis() - id(mic_lr_updated_ms) > 1500) {
+                  id(wake_side) = 0;
+                } else {
+                  const float bal = id(mic_lr_balance_db) * (${'-1.0f' if led_direction_flip else '1.0f'});
+                  id(wake_side) = (bal > 1.5f) ? 1 : (bal < -1.5f) ? -1 : 0;
+                }
                 if (id(proximity).claim_wake(detected_phrase, gentle_vad, candidate)) {
                   id(node_phase) = candidate ? 5 : 1;
                 } else {
@@ -442,7 +494,9 @@ script:
   - id: cancel_turn
     mode: restart
     then:
-      - lambda: id(cancelled) = true;
+      - lambda: |-
+          id(cancelled) = true;
+          id(wake_side) = 0;
       - script.stop: resume_wake_detection
       - script.stop: enable_speaker_output
       - switch.turn_off: amplifier
@@ -477,6 +531,7 @@ script:
             - lambda: |-
                 id(cancelled) = false;
                 id(node_phase) = 0;
+                id(wake_side) = 0;
                 if (id(proximity).start_follow_up()) {
                   id(node_phase) = 1;
                 } else {
@@ -657,16 +712,25 @@ light:
               it.all() = (tick % 8 < 4) ? Color(200, 0, 0) : Color::BLACK;
             } else if (!id(satellite_wifi).is_connected() || !id(proximity).ws_connected()) {
               it[dot] = Color(160, 60, 0);
-            } else if (id(node_phase) == 1) {
-              it.all() = Color(0, 210, 255);
+            } else if (id(node_phase) == 1 || id(node_phase) == 2) {
+              if (id(wake_side) != 0) {
+                const uint8_t pulse = 185 + 14 * ((tick % 10 < 5) ? tick % 10 : 9 - tick % 10);
+                it.all() = Color(0, 28, 75);
+                const size_t base = (id(wake_side) > 0) ? 0 : 4;
+                it[base] = Color(0, 175, 255);
+                it[base + 1] = Color(pulse, 245, 255);
+                it[base + 2] = Color(0, 175, 255);
+              } else if (id(node_phase) == 1) {
+                it.all() = Color(0, 210, 255);
+              } else {
+                const size_t fast = tick % 7;
+                it.all() = Color(0, 120, 255);
+                it[fast] = Color(220, 250, 255);
+                it[(fast + 6) % 7] = Color(90, 210, 255);
+              }
             } else if (id(node_phase) == 5) {
               const uint8_t p = 60 + 18 * ((tick % 10 < 5) ? tick % 10 : 9 - tick % 10);
               it.all() = Color(p / 2, p, p + 35 > 255 ? 255 : p + 35);
-            } else if (id(node_phase) == 2) {
-              const size_t fast = tick % 7;
-              it.all() = Color(0, 120, 255);
-              it[fast] = Color(220, 250, 255);
-              it[(fast + 6) % 7] = Color(90, 210, 255);
             } else if (id(node_phase) == 3) {
               it.all() = Color(20, 0, 35);
               it[dot] = Color(180, 40, 255);

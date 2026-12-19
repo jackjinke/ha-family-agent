@@ -46,7 +46,7 @@ flowchart LR
 |---|---|---|---|
 | **家庭 Agent 中心** | `family_agent/` | Go Home Assistant Add-on：6 个深模块、声明式 `haguard`、SQLite L0–L3 记忆、定时调度器、Responses API 循环与内嵌 HA Ingress 管理页 | HAOS 预编译多架构容器（~25–45 MB 内存） |
 | **HA 集成** | `custom_components/ha_family_agent/` | 零依赖极薄非 Assist 配套集成：鉴权 HA WebSocket 命令（`ws_api.py`）与运行时 MCP 配置 | Home Assistant Core（Python） |
-| **节点固件** | `firmware/` | 参数化 ESPHome 板级包（首发支持 Waveshare ESP32-S3-AUDIO-Board）与 C++ 外部组件（`wake_audio_upload`、`proximity_wake`） | ESP32-S3（ESPHome） |
+| **节点固件** | `firmware/` | 参数化 ESPHome 板级包（支持 Waveshare ESP32-S3-AUDIO-Board、Home Assistant Voice PE 与 Seeed ReSpeaker XVF3800 + XIAO ESP32-S3）与 C++ 外部组件（`wake_audio_upload`、`proximity_wake`、`wake_heads`） | ESP32-S3（ESPHome） |
 | **唤醒词套件** | `wakeword/` | Recipe 驱动的多人群 TTS 合成、流式 INT8 `microWakeWord` 训练、仅验证集校准与 Fail-closed 物理 HIL 评测/压测平台 | 开发工作站（`uv` Python） |
 
 ## 部署模型（开源引擎 + 私有配置）
