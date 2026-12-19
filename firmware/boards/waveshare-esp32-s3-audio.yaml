@@ -1,6 +1,7 @@
 # Include this package from a node manifest; do not flash this file on its own.
 substitutions:
   firmware_components_path: ../components
+  board_model: waveshare-esp32-s3-audio
   project_name: ha_family_agent.satellite
   firmware_version: '0.1.0'
   wake_phrase_label: Hey Agent
@@ -135,6 +136,7 @@ wake_audio_upload:
   client_cert_path: ${hub_client_cert_path}
   client_key_path: ${hub_client_key_path}
   device_id: ${node_id}
+  board_model: ${board_model}
   firmware_version: ${firmware_version}
   enabled: ${wake_upload_active}
   near_miss_enabled: ${near_miss_active}
@@ -149,6 +151,7 @@ proximity_wake:
   client_cert_path: ${hub_client_cert_path}
   client_key_path: ${hub_client_key_path}
   node_id: ${node_id}
+  board_model: ${board_model}
   firmware_version: ${firmware_version}
   language: ${hub_language}
   wake_probe: ${hub_wake_probe}

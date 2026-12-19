@@ -24,6 +24,7 @@ class WakeAudioUpload : public Component {
     this->client_key_ = key;
   }
   void set_device_id(const std::string &device_id) { this->device_id_ = device_id; }
+  void set_board_model(const std::string &board_model) { this->board_model_ = board_model; }
   void set_firmware_version(const std::string &version) { this->firmware_version_ = version; }
   void set_pre_roll_ms(uint32_t ms) { this->pre_roll_ms_ = ms; }
   void set_tail_ms(uint32_t ms) { this->tail_ms_ = ms; }
@@ -74,6 +75,7 @@ class WakeAudioUpload : public Component {
   const char *client_key_{nullptr};
 
   std::string device_id_;
+  std::string board_model_;
   std::string firmware_version_;
   uint32_t pre_roll_ms_{20000};
   uint32_t tail_ms_{200};

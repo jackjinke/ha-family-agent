@@ -22,6 +22,7 @@ CONF_CLIENT_CERT_PATH = "client_cert_path"
 CONF_CLIENT_KEY_PATH = "client_key_path"
 CONF_TOKEN = "token"
 CONF_NODE_ID = "node_id"
+CONF_BOARD_MODEL = "board_model"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_LANGUAGE = "language"
 CONF_CUES = "cues"
@@ -89,6 +90,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Required(CONF_URL): cv.string_strict,
             cv.Optional(CONF_TOKEN, default=""): cv.string_strict,
             cv.Optional(CONF_NODE_ID, default=""): cv.string_strict,
+            cv.Optional(CONF_BOARD_MODEL, default=""): cv.string_strict,
             cv.Optional(CONF_CA_CERTIFICATE_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
             cv.Optional(CONF_CLIENT_CERT_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
             cv.Optional(CONF_CLIENT_KEY_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
@@ -124,6 +126,7 @@ async def to_code(config):
     cg.add(var.set_url(config[CONF_URL]))
     cg.add(var.set_token(config[CONF_TOKEN]))
     cg.add(var.set_node_id(config[CONF_NODE_ID] or CORE.name))
+    cg.add(var.set_board_model(config[CONF_BOARD_MODEL]))
     cg.add(var.set_ca_certificate(config[CONF_CA_CERTIFICATE_PATH].read_text(encoding="utf-8")))
     if client_cert := config[CONF_CLIENT_CERT_PATH]:
         cg.add(var.set_client_credentials(

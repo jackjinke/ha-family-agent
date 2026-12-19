@@ -2,6 +2,7 @@
 # Home Assistant Voice Preview Edition (ESP32-S3 + XMOS XU316 DSP + TI AIC3204 DAC).
 substitutions:
   firmware_components_path: ../components
+  board_model: home-assistant-voice-pe
   voice_kit_ref: aa3be76bcfa89621873353d24ca6727a41b0d5ea
   project_name: ha_family_agent.satellite
   firmware_version: '0.1.0'
@@ -301,6 +302,7 @@ wake_audio_upload:
   client_cert_path: ${hub_client_cert_path}
   client_key_path: ${hub_client_key_path}
   device_id: ${node_id}
+  board_model: ${board_model}
   firmware_version: ${firmware_version}
   enabled: ${wake_upload_active}
   near_miss_enabled: ${near_miss_active}
@@ -316,6 +318,7 @@ proximity_wake:
   client_cert_path: ${hub_client_cert_path}
   client_key_path: ${hub_client_key_path}
   node_id: ${node_id}
+  board_model: ${board_model}
   firmware_version: ${firmware_version}
   language: ${hub_language}
   wake_probe: ${hub_wake_probe}

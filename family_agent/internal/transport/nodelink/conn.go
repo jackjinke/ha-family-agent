@@ -19,6 +19,7 @@ import (
 type inboundMessage struct {
 	Type                string   `json:"type"`
 	NodeID              string   `json:"node_id"`
+	Board               string   `json:"board"`
 	FirmwareVersion     string   `json:"firmware_version"`
 	LocalCues           []string `json:"local_cues"`
 	ClaimID             uint32   `json:"claim_id"`
@@ -56,6 +57,7 @@ type nodeConn struct {
 
 	mu            sync.Mutex
 	closed        bool
+	board         string
 	localCues     map[string]bool
 	claimCancel   context.CancelFunc
 	turnCancel    context.CancelFunc
@@ -246,15 +248,27 @@ func (c *nodeConn) handleHello(msg inboundMessage) {
 		c.sendError("node_mismatch", "hello node_id does not match authenticated node")
 		return
 	}
+	board := strings.TrimSpace(msg.Board)
+	if !deviceIDPattern.MatchString(board) {
+		board = ""
+	}
+	var cues map[string]bool
 	if len(msg.LocalCues) > 0 {
-		cues := make(map[string]bool, len(msg.LocalCues))
+		cues = make(map[string]bool, len(msg.LocalCues))
 		for _, k := range msg.LocalCues {
 			if k = strings.TrimSpace(k); k != "" {
 				cues[k] = true
 			}
 		}
+	}
+	if board != "" || cues != nil {
 		c.mu.Lock()
-		c.localCues = cues
+		if board != "" {
+			c.board = board
+		}
+		if cues != nil {
+			c.localCues = cues
+		}
 		c.mu.Unlock()
 	}
 	_ = c.writeJSON(map[string]any{
@@ -448,7 +462,7 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		c.activeConvID = ""
 		c.activeFollow = false
 		c.awaitingAudio = true
-		c.capture = c.server.deps.Collector.begin(c.profile, turnID, "")
+		c.capture = c.server.deps.Collector.begin(c.profile, turnID, "", c.board)
 		c.audioOverflow = false
 		c.audioBuf = c.audioBuf[:0]
 		c.priorFollowUpTurnID = ""
@@ -542,7 +556,7 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 	// Keep the completed source turn_id accepted for Key1 turn_cancel until audio_end arrives,
 	// because the satellite still holds that turn_id until it processes follow_up_ack.
 	c.priorFollowUpTurnID = c.armedTurnID
-	c.capture = c.server.deps.Collector.begin(c.profile, turnID, c.armedTurnID)
+	c.capture = c.server.deps.Collector.begin(c.profile, turnID, c.armedTurnID, c.board)
 	vadMS := cmp.Or(c.speaker.vadMS, c.profile.DefaultVADSilenceMS, 1100)
 	c.armedTurnID = ""
 	c.armedConvID = ""

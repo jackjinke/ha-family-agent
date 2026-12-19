@@ -129,7 +129,7 @@ Collection runs directly inside the Go hub (not the HACS integration). On HAOS, 
 2. For command and follow-up capture, set `collect_turns: true` **only on consenting nodes** in `nodes.yaml` (default `false`) and restart the Add-on.
 3. For pre-wake / near-miss uploads, set `wake_upload_enabled: true` in the node's ESPHome manifest; it automatically posts to `POST /upload/wake` on the `hub_url` host (`:8443`), reusing the existing mTLS client cert (or `hub_token`).
 
-Each submitted command produces `_command.wav` (skipped if `> 2 MiB`, check `command_capture_skipped`) and `_interaction.json` under `<node_id>/<UTC date>/`; pre-wake uploads write `_prewake.wav` / `_prewake.json` (and under `nearmiss/` for near misses). Counters and `last_storage_error` appear in the **Family Agent** Ingress UI (and `GET /api/v1/collector/stats`). Disabling `collector.enabled` stops new writes and returns HTTP 404 on `/upload/wake` without deleting existing files.
+Each submitted command produces `_command.wav` (skipped if `> 2 MiB`, check `command_capture_skipped`) and `_interaction.json` under `<node_id>/<UTC date>/`; pre-wake uploads write `_prewake.wav` / `_prewake.json` (and under `nearmiss/` for near misses). Both JSON sidecars record `board` (reported via `hello.board` and `X-Board-Model`) alongside `node_id` so recordings stay attributable to hardware models even if a room's device changes. Counters and `last_storage_error` appear in the **Family Agent** Ingress UI (and `GET /api/v1/collector/stats`). Disabling `collector.enabled` stops new writes and returns HTTP 404 on `/upload/wake` without deleting existing files.
 
 
 ## 5. Flash ESP32-S3 Satellite Firmware (`nodelink`)

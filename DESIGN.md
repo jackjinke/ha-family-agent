@@ -734,7 +734,7 @@ Disabled by default; enabled in `hub.yaml` (`collector.enabled: true` with an ab
 ├── <UTC_TS>_<clip_id>_prewake.wav         # 16 kHz mono PCM16 pre-roll uploaded after idle (or under nearmiss/)
 ├── <UTC_TS>_<clip_id>_prewake.json        # pre-wake/near-miss metadata sidecar
 ├── <UTC_TS>_<run_id>_command.wav          # post-wake command audio streamed to ASR
-└── <UTC_TS>_<run_id>_interaction.json     # schema_version, node_id, room_id, conversation_id,
+└── <UTC_TS>_<run_id>_interaction.json     # schema_version, node_id, board, room_id, conversation_id,
                                            # stt_text, speaker_kind, tools, reply, timings_ms, status
 ```
 

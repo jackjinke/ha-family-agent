@@ -913,6 +913,9 @@ void ProximityWake::loop() {
     if ((connection & 1U) != 0) {
       this->send_("hello", [&](JsonObject root) {
         root["node_id"] = this->node_id_;
+        if (!this->board_model_.empty()) {
+          root["board"] = this->board_model_;
+        }
         root["firmware_version"] = this->firmware_version_;
         if (!this->local_cues_.empty()) {
           auto arr = root["local_cues"].to<JsonArray>();

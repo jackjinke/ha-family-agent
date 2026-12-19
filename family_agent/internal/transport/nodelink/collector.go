@@ -163,6 +163,7 @@ type interaction struct {
 	SchemaVersion  int                    `json:"schema_version"`
 	Transport      string                 `json:"transport"`
 	NodeID         string                 `json:"node_id"`
+	Board          string                 `json:"board,omitempty"`
 	RoomID         string                 `json:"room_id"`
 	RunID          string                 `json:"run_id"`
 	TurnID         string                 `json:"hub_turn_id"`
@@ -186,13 +187,16 @@ type interaction struct {
 	CommandAudio   *commandAudioMeta      `json:"command_audio"`
 }
 
-func (c *Collector) begin(node domain.NodeProfile, id, parent string) *interaction {
+func (c *Collector) begin(node domain.NodeProfile, id, parent, board string) *interaction {
 	if !c.Enabled() || !c.nodes[node.NodeID] || !deviceIDPattern.MatchString(id) {
 		return nil
 	}
+	if !deviceIDPattern.MatchString(board) {
+		board = ""
+	}
 	return &interaction{
 		owner: c, SchemaVersion: 1, Transport: "nodelink",
-		NodeID: node.NodeID, RoomID: node.RoomID, RunID: id, TurnID: id,
+		NodeID: node.NodeID, Board: board, RoomID: node.RoomID, RunID: id, TurnID: id,
 		ParentTurnID: parent, FollowUp: parent != "", Started: c.clock().UTC(),
 		Timings: make(map[string]int64), Tools: []toolDecision{},
 	}
@@ -553,6 +557,9 @@ func extractUploadMetadata(h http.Header) map[string]any {
 			raw = dec
 		}
 		out["wake_word"] = truncateRunes(raw, 128)
+	}
+	if raw := strings.TrimSpace(h.Get("X-Board-Model")); deviceIDPattern.MatchString(raw) {
+		out["board"] = raw
 	}
 	if raw := h.Get("X-Firmware-Version"); raw != "" {
 		out["firmware_version"] = truncateRunes(raw, 128)

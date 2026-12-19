@@ -44,6 +44,7 @@ class ProximityWake : public Component {
   void set_url(const std::string &url) { this->url_ = url; }
   void set_token(const std::string &token) { this->token_ = token; }
   void set_node_id(const std::string &node_id) { this->node_id_ = node_id; }
+  void set_board_model(const std::string &board_model) { this->board_model_ = board_model; }
   void set_ca_certificate(const char *ca) { this->ca_certificate_ = ca; }
   void set_client_credentials(const char *certificate, const char *key) {
     this->client_certificate_ = certificate;
@@ -143,6 +144,7 @@ class ProximityWake : public Component {
   std::string url_;
   std::string token_;
   std::string node_id_;
+  std::string board_model_;
   std::string firmware_version_;
   std::string language_;
   const char *ca_certificate_{nullptr};

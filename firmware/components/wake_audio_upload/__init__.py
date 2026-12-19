@@ -15,6 +15,7 @@ CONF_CA_CERTIFICATE_PATH = "ca_certificate_path"
 CONF_CLIENT_CERT_PATH = "client_cert_path"
 CONF_CLIENT_KEY_PATH = "client_key_path"
 CONF_DEVICE_ID = "device_id"
+CONF_BOARD_MODEL = "board_model"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_PRE_ROLL_MS = "pre_roll_ms"
 CONF_TAIL_MS = "tail_ms"
@@ -44,6 +45,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_CLIENT_CERT_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
             cv.Optional(CONF_CLIENT_KEY_PATH, default=""): cv.Any(cv.one_of(""), cv.file_),
             cv.Optional(CONF_DEVICE_ID, default=""): cv.string,
+            cv.Optional(CONF_BOARD_MODEL, default=""): cv.string,
             cv.Optional(CONF_FIRMWARE_VERSION, default=""): cv.string,
             cv.Optional(CONF_PRE_ROLL_MS, default=20000): cv.int_range(min=1000, max=30000),
             cv.Optional(CONF_TAIL_MS, default=200): cv.int_range(min=0, max=2000),
@@ -83,6 +85,7 @@ async def to_code(config):
     esp32.request_http_client()
 
     cg.add(var.set_device_id(device_id))
+    cg.add(var.set_board_model(config[CONF_BOARD_MODEL]))
     cg.add(var.set_firmware_version(config[CONF_FIRMWARE_VERSION]))
     cg.add(var.set_pre_roll_ms(config[CONF_PRE_ROLL_MS]))
     cg.add(var.set_tail_ms(config[CONF_TAIL_MS]))

@@ -511,6 +511,9 @@ bool WakeAudioUpload::upload_snapshot_(
 
   esp_http_client_set_header(client, "Content-Type", "audio/wav");
   esp_http_client_set_header(client, "X-Device-Id", this->device_id_.c_str());
+  if (!this->board_model_.empty()) {
+    esp_http_client_set_header(client, "X-Board-Model", this->board_model_.c_str());
+  }
   esp_http_client_set_header(client, "X-Trigger-Kind", meta.trigger_kind.c_str());
   esp_http_client_set_header(client, "X-Wake-Word", encoded_phrase.c_str());
   esp_http_client_set_header(client, "X-Firmware-Version", fw_version.c_str());

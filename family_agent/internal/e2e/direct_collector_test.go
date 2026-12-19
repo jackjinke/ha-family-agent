@@ -59,6 +59,8 @@ func TestDirectCollectorTurnBoundariesAndWakeUploads(t *testing.T) {
 	ws, _, err := dialDirectWS(t, lan.URL, sofa, "living")
 	must(t, err)
 	defer ws.Close()
+	must(t, ws.WriteJSON(map[string]any{"type": "hello", "node_id": sofa, "board": "home-assistant-voice-pe"}))
+	_ = readWSMsgOfType(t, ws, "hello_ack")
 	other, _, err := dialDirectWS(t, lan.URL, study, "study")
 	must(t, err)
 	defer other.Close()
@@ -110,7 +112,7 @@ func TestDirectCollectorTurnBoundariesAndWakeUploads(t *testing.T) {
 		}
 		var meta map[string]any
 		must(t, json.Unmarshal(raw, &meta))
-		if meta["run_id"] != tid || meta["hub_turn_id"] != tid || meta["node_id"] != sofa || meta["transport"] != "nodelink" {
+		if meta["run_id"] != tid || meta["hub_turn_id"] != tid || meta["node_id"] != sofa || meta["board"] != "home-assistant-voice-pe" || meta["transport"] != "nodelink" {
 			t.Fatalf("wrong interaction header: %s", raw)
 		}
 		if _, hasPCMBytes := meta["pcm_bytes"]; hasPCMBytes {
@@ -228,6 +230,7 @@ func TestDirectCollectorTurnBoundariesAndWakeUploads(t *testing.T) {
 
 	wakeRespRaw := readBody(t, postWake("living", validWAV, map[string]string{
 		"X-Device-Id":        sofa,
+		"X-Board-Model":      "home-assistant-voice-pe",
 		"X-Trigger-Kind":     "wake",
 		"X-Wake-Word":        "%E4%BD%A0%E5%A5%BD",
 		"X-Firmware-Version": "1.2.1",
@@ -252,15 +255,25 @@ func TestDirectCollectorTurnBoundariesAndWakeUploads(t *testing.T) {
 	metaRaw, err := os.ReadFile(filepath.Join(dir, jsonRel))
 	must(t, err)
 	must(t, json.Unmarshal(metaRaw, &savedMeta))
-	if savedMeta["wake_word"] != "你好" || savedMeta["mic_gain_db"] != 12.5 || savedMeta["cutoff_u8"] != float64(180) || savedMeta["trigger_kind"] != "wake" {
+	if savedMeta["board"] != "home-assistant-voice-pe" || savedMeta["wake_word"] != "你好" || savedMeta["mic_gain_db"] != 12.5 || savedMeta["cutoff_u8"] != float64(180) || savedMeta["trigger_kind"] != "wake" {
 		t.Fatalf("unexpected wake metadata: %v", savedMeta)
 	}
 
-	nmRaw := readBody(t, postWake("study", validWAV, map[string]string{"X-Trigger-Kind": "near_miss"}), http.StatusCreated)
+	nmRaw := readBody(t, postWake("study", validWAV, map[string]string{
+		"X-Trigger-Kind": "near_miss",
+		"X-Board-Model":  "../invalid/board",
+	}), http.StatusCreated)
 	var nmResp map[string]any
 	must(t, json.Unmarshal(nmRaw, &nmResp))
 	if !strings.HasPrefix(nmResp["wav_path"].(string), study+"/") || !strings.Contains(nmResp["wav_path"].(string), "/nearmiss/") {
 		t.Fatalf("unexpected near_miss wav_path: %v", nmResp["wav_path"])
+	}
+	var nmMeta map[string]any
+	nmMetaRaw, err := os.ReadFile(filepath.Join(dir, nmResp["json_path"].(string)))
+	must(t, err)
+	must(t, json.Unmarshal(nmMetaRaw, &nmMeta))
+	if _, hasBoard := nmMeta["board"]; hasBoard {
+		t.Fatalf("invalid X-Board-Model should be dropped, got %v", nmMeta["board"])
 	}
 
 	// Verify /api/v1/collector/stats reflects all 5 turns, 3 command recordings, 1 wake, 1 near_miss.
