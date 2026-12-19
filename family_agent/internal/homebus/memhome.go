@@ -1,7 +1,9 @@
 package homebus
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -31,10 +33,12 @@ type memSubscription struct {
 // MemHome is a mutable Home Assistant simulation for offline scenarios.
 // Its zero value is ready to use.
 type MemHome struct {
-	mu            sync.RWMutex
-	entities      map[string]memEntity
-	serviceHook   func(context.Context, ServiceCall) error
-	calls         []ServiceCall
+	mu          sync.RWMutex
+	entities    map[string]memEntity
+	serviceHook func(context.Context, ServiceCall) error
+	responses   map[string]json.RawMessage
+	calls       []ServiceCall
+
 	notifications []Notification
 	subs          map[*memSubscription]struct{}
 	snapshot      *HomeSnapshot
@@ -74,6 +78,29 @@ func (m *MemHome) SetServiceHook(hook func(ctx context.Context, call ServiceCall
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.serviceHook = hook
+}
+
+// SetServiceResponse registers a JSON payload returned by CallServiceWithResponse for "domain.service".
+func (m *MemHome) SetServiceResponse(service string, payload json.RawMessage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.responses == nil {
+		m.responses = make(map[string]json.RawMessage)
+	}
+	m.responses[service] = bytes.Clone(payload)
+}
+
+func (m *MemHome) CallServiceWithResponse(ctx context.Context, call ServiceCall) (json.RawMessage, error) {
+	if err := m.CallService(ctx, call); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	resp := bytes.Clone(m.responses[call.Domain+"."+call.Service])
+	m.mu.RUnlock()
+	if len(resp) == 0 {
+		return json.RawMessage("null"), nil
+	}
+	return resp, nil
 }
 
 func (m *MemHome) GetState(ctx context.Context, entityID string) (EntityState, bool, error) {
@@ -119,8 +146,6 @@ func (m *MemHome) listStates(ctx context.Context, areaID string, filterArea bool
 	slices.SortFunc(states, func(a, b EntityState) int { return strings.Compare(a.EntityID, b.EntityID) })
 	return states, nil
 }
-
-
 
 func (m *MemHome) CallService(ctx context.Context, call ServiceCall) error {
 	m.mu.Lock()
@@ -214,8 +239,6 @@ func (m *MemHome) applyService(call ServiceCall) {
 	}
 }
 
-
-
 func (m *MemHome) Notify(ctx context.Context, service, title, message string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -242,15 +265,11 @@ func (m *MemHome) RecordedCalls() []ServiceCall {
 	return calls
 }
 
-
-
 func (m *MemHome) RecordedNotifications() []Notification {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return slices.Clone(m.notifications)
 }
-
-
 
 func (m *MemHome) EmitEvent(ev Event) {
 	if ev.ReceivedAt.IsZero() {

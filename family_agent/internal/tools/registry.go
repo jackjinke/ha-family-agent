@@ -39,6 +39,7 @@ const (
 	toolScheduleCreate = "schedule_create"
 	toolScheduleList   = "schedule_list"
 	toolScheduleCancel = "schedule_cancel"
+	toolAnnounceNow    = "announce_now"
 )
 
 var builtinDefs = [...]ToolDef{
@@ -68,6 +69,9 @@ var builtinDefs = [...]ToolDef{
 	}`),
 	builtinDef(toolScheduleCancel, "Cancel the speaker's active schedules by ID or a literal title fragment.", "thinking", LatencyFast, `[]`, `{
 		"id":{"type":"integer","minimum":1}, "title_contains":{"type":"string","minLength":1}
+	}`),
+	builtinDef(toolAnnounceNow, "Immediately speak a short announcement on the online speaker(s) in another room or across the rest of the household (for example, 'tell the bedroom dinner is ready' or 'broadcast to everyone'). Dispatches asynchronously and honors quiet hours unless priority is urgent. Do not use for future reminders, phone reminders, or the room you are already in.", "thinking", LatencyFast, `["target_scope","message"]`, `{
+		"target_scope":{"enum":["room","household"]}, "room":{"type":"string"}, "message":{"type":"string","minLength":1}, "priority":{"enum":["normal","urgent"]}
 	}`),
 }
 
@@ -221,7 +225,16 @@ func (r *DefaultRegistry) Definitions(node domain.NodeProfile, policy domain.Pol
 			if r.sched == nil || !policy.ToolRole.Valid() {
 				continue
 			}
+		case toolAnnounceNow:
+			if r.sched == nil || r.guard == nil || !unrestrictedRole(policy.ToolRole) {
+				continue
+			}
+			override, dec := r.guard.roomRole(node, policy.ToolRole)
+			if dec.RuleID != "" || override.Scope == "current_room_only" {
+				continue
+			}
 		}
+
 		def.Parameters = bytes.Clone(def.Parameters)
 		defs = append(defs, def)
 	}
@@ -307,6 +320,27 @@ func (r *DefaultRegistry) executeActuation(ctx context.Context, node domain.Node
 	if err := ctx.Err(); err != nil {
 		result.IsError, result.Output = true, err.Error()
 		return result
+	}
+	if decision.ReturnResponse {
+		type serviceResponseCaller interface {
+			CallServiceWithResponse(context.Context, homebus.ServiceCall) (json.RawMessage, error)
+		}
+		caller, ok := r.bus.(serviceResponseCaller)
+		if !ok {
+			result.IsError, result.Output = true, "Home Assistant adapter does not support service responses."
+			return result
+		}
+		resp, err := caller.CallServiceWithResponse(ctx, decision.Call)
+		if err != nil {
+			result.IsError, result.Output = true, fmt.Sprintf("Home Assistant service call failed: %v", err)
+			return result
+		}
+		out := jsonResult(decision.RuleID, struct {
+			OK       bool            `json:"ok"`
+			Response json.RawMessage `json:"response"`
+		}{OK: true, Response: resp})
+		out.CallID = call.CallID
+		return out
 	}
 	if err := r.bus.CallService(ctx, decision.Call); err != nil {
 		if len(decision.Call.EntityIDs) > 1 {
@@ -482,6 +516,8 @@ func (r *DefaultRegistry) executeBuiltin(ctx context.Context, node domain.NodePr
 		default:
 			return r.cancelSchedules(ctx, node, speaker, call.Arguments)
 		}
+	case toolAnnounceNow:
+		return r.announceNow(ctx, node, speaker, call.Arguments)
 	default:
 		return r.executeMCP(ctx, speaker.Policy.ToolRole, call)
 	}
@@ -671,4 +707,3 @@ func (r *DefaultRegistry) forgetMemory(ctx context.Context, auth domain.WriteAut
 	result.TouchedPrivate = touchedPrivate
 	return result
 }
-

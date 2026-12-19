@@ -79,6 +79,7 @@ approved_scripts:
   operate_interlocked_cover:
     ha_service: "script.interlock_execute"
     description: "Move an approved interlocked window or curtain through HA safety automation."
+    return_response: true
     allowed_roles: ["adult", "senior"]
     parameters:
       type: "object"

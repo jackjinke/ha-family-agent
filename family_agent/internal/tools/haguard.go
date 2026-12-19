@@ -56,20 +56,22 @@ type entityRule struct {
 type numericBounds struct{ min, max *big.Rat }
 
 type approvedScript struct {
-	service      string
-	description  string
-	parameters   json.RawMessage
-	roles        []domain.Role
-	allowedRooms []string
-	allowedNodes []string
-	schema       *jsonschema.Schema
+	service        string
+	description    string
+	returnResponse bool
+	parameters     json.RawMessage
+	roles          []domain.Role
+	allowedRooms   []string
+	allowedNodes   []string
+	schema         *jsonschema.Schema
 }
 
 type GuardDecision struct {
-	Call    homebus.ServiceCall
-	Allowed bool
-	RuleID  string
-	Reason  string
+	Call           homebus.ServiceCall
+	ReturnResponse bool
+	Allowed        bool
+	RuleID         string
+	Reason         string
 }
 
 func parseRequiredParams(prefix string, rawParams map[string]any) (map[string]any, error) {
@@ -282,10 +284,11 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 			return nil, err
 		}
 		g.scripts[name] = approvedScript{
-			service: service, description: script.Description, parameters: raw,
-			roles: slices.Clone(script.AllowedRoles), allowedRooms: allowedRooms,
+			service: service, description: script.Description, returnResponse: script.ReturnResponse,
+			parameters: raw, roles: slices.Clone(script.AllowedRoles), allowedRooms: allowedRooms,
 			allowedNodes: allowedNodes, schema: schema,
 		}
+
 	}
 	return g, nil
 }
@@ -729,7 +732,9 @@ func (g *HAGuard) EvaluateApprovedScript(_ context.Context, node domain.NodeProf
 	if err := script.schema.Validate(args); err != nil {
 		return deny("deny.script_schema_invalid", fmt.Sprintf("Script arguments do not match its approved schema: %v", err))
 	}
-	return allow("allow.approved_script", homebus.ServiceCall{Domain: "script", Service: script.service, Data: args})
+	decision = allow("allow.approved_script", homebus.ServiceCall{Domain: "script", Service: script.service, Data: args})
+	decision.ReturnResponse = script.returnResponse
+	return decision
 }
 
 func decodeObject(raw json.RawMessage, dst any) error {

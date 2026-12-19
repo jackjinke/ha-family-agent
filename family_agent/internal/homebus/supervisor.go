@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	defaultSupervisorURL = "http://supervisor/core"
-	wsRequestTimeout     = 15 * time.Second
-	serviceCallTimeout   = 12 * time.Second
+	defaultSupervisorURL    = "http://supervisor/core"
+	wsRequestTimeout        = 15 * time.Second
+	serviceCallTimeout      = 12 * time.Second
+	maxServiceResponseBytes = 16 * 1024
 )
 
 var _ Bus = (*SupervisorBus)(nil)
@@ -73,9 +74,9 @@ func (b *SupervisorBus) ListStates(ctx context.Context) ([]EntityState, error) {
 	return states, nil
 }
 
-func (b *SupervisorBus) CallService(ctx context.Context, call ServiceCall) error {
+func serviceCallData(call ServiceCall) (map[string]any, error) {
 	if !validSlug(call.Domain) || !validSlug(call.Service) {
-		return fmt.Errorf("invalid Home Assistant service %q.%q", call.Domain, call.Service)
+		return nil, fmt.Errorf("invalid Home Assistant service %q.%q", call.Domain, call.Service)
 	}
 	data := call.Data
 	if len(call.EntityIDs) != 0 {
@@ -88,13 +89,44 @@ func (b *SupervisorBus) CallService(ctx context.Context, call ServiceCall) error
 	if data == nil {
 		data = map[string]any{}
 	}
+	return data, nil
+}
+
+func (b *SupervisorBus) CallService(ctx context.Context, call ServiceCall) error {
+	data, err := serviceCallData(call)
+	if err != nil {
+		return err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, serviceCallTimeout)
 	defer cancel()
-	_, err := b.rest(callCtx, http.MethodPost, "/services/"+call.Domain+"/"+call.Service, data, nil)
+	_, err = b.rest(callCtx, http.MethodPost, "/services/"+call.Domain+"/"+call.Service, data, nil)
 	return err
 }
 
-
+// CallServiceWithResponse invokes a Home Assistant service with ?return_response
+// and returns the bounded service_response payload.
+func (b *SupervisorBus) CallServiceWithResponse(ctx context.Context, call ServiceCall) (json.RawMessage, error) {
+	data, err := serviceCallData(call)
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, serviceCallTimeout)
+	defer cancel()
+	var envelope struct {
+		ServiceResponse json.RawMessage `json:"service_response"`
+	}
+	if _, err := b.rest(callCtx, http.MethodPost, "/services/"+call.Domain+"/"+call.Service+"?return_response", data, &envelope); err != nil {
+		return nil, err
+	}
+	resp := bytes.TrimSpace(envelope.ServiceResponse)
+	if len(resp) > maxServiceResponseBytes {
+		return nil, fmt.Errorf("Home Assistant service response exceeded %d bytes", maxServiceResponseBytes)
+	}
+	if len(resp) == 0 {
+		return json.RawMessage("null"), nil
+	}
+	return resp, nil
+}
 
 func (b *SupervisorBus) Notify(ctx context.Context, service, title, message string) error {
 	return b.CallService(ctx, ServiceCall{
@@ -238,8 +270,6 @@ func (b *SupervisorBus) EntitiesInArea(ctx context.Context, areaQuery string) ([
 	}
 	return out, nil
 }
-
-
 
 func (b *SupervisorBus) SubscribeEvents(ctx context.Context) (<-chan Event, error) {
 	socket, err := b.openSocket(ctx)

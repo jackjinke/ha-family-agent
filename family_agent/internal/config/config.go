@@ -261,12 +261,13 @@ type ParamBoundsConfig struct {
 }
 
 type ApprovedScriptConfig struct {
-	HAService    string         `yaml:"ha_service"`
-	Description  string         `yaml:"description"`
-	AllowedRoles []domain.Role  `yaml:"allowed_roles"`
-	AllowedRooms []string       `yaml:"allowed_rooms"`
-	AllowedNodes []string       `yaml:"allowed_nodes"`
-	Parameters   map[string]any `yaml:"parameters"`
+	HAService      string         `yaml:"ha_service"`
+	Description    string         `yaml:"description"`
+	ReturnResponse bool           `yaml:"return_response,omitempty"`
+	AllowedRoles   []domain.Role  `yaml:"allowed_roles"`
+	AllowedRooms   []string       `yaml:"allowed_rooms"`
+	AllowedNodes   []string       `yaml:"allowed_nodes"`
+	Parameters     map[string]any `yaml:"parameters"`
 }
 
 // ParametersJSON preserves the configured schema for compilation by the guard.

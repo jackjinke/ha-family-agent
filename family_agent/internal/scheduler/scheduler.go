@@ -128,6 +128,13 @@ type Announcer interface {
 	Announce(ctx context.Context, nodeID, message string, volumePct int) error
 }
 
+// AnnounceReport summarizes an immediate cross-room or household announcement dispatch.
+type AnnounceReport struct {
+	DispatchedRooms []string `json:"dispatched_rooms,omitempty"`
+	DispatchedNodes []string `json:"dispatched_nodes,omitempty"`
+	Deferred        bool     `json:"deferred,omitempty"`
+}
+
 type SQLiteEngine struct {
 	db    *store.DB
 	nodes node.Manager
@@ -538,6 +545,65 @@ func quietEnd(window domain.QuietWindow, localNow time.Time) time.Time {
 			return localNow
 		}
 	}
+}
+
+// AnnounceNow resolves target speakers synchronously (honoring quiet hours and
+// excluding excludeNodeID) and dispatches TTS announcements asynchronously so the
+// calling turn does not stall waiting for remote playback.
+func (e *SQLiteEngine) AnnounceNow(ctx context.Context, target domain.TargetSpec, message, excludeNodeID string) (AnnounceReport, error) {
+	route, err := e.nodes.RouteAnnouncement(ctx, target)
+	if err != nil {
+		return AnnounceReport{}, err
+	}
+	e.settingsMu.RLock()
+	nowFn := e.now
+	announcer := e.announcer
+	e.settingsMu.RUnlock()
+	localNow := nowFn().In(e.tz)
+	urgent := target.Priority == "urgent"
+
+	type pending struct {
+		node   domain.NodeProfile
+		volume int
+	}
+	var dispatch []pending
+	quietMuted := false
+	for _, n := range route.Nodes {
+		if excludeNodeID != "" && n.NodeID == excludeNodeID {
+			continue
+		}
+		volume := 100
+		if !urgent && n.QuietHours.IsActive(localNow) {
+			volume = n.QuietHours.VolumePct
+		}
+		if (!route.Deferred || urgent) && volume != 0 {
+			dispatch = append(dispatch, pending{node: n, volume: volume})
+		} else {
+			quietMuted = true
+		}
+	}
+	if len(dispatch) == 0 {
+		return AnnounceReport{Deferred: route.Deferred || quietMuted}, nil
+	}
+	if announcer == nil {
+		return AnnounceReport{}, errors.New("node announcer is not configured")
+	}
+	report := AnnounceReport{
+		DispatchedRooms: make([]string, 0, len(dispatch)),
+		DispatchedNodes: make([]string, 0, len(dispatch)),
+	}
+	for _, item := range dispatch {
+		report.DispatchedRooms = append(report.DispatchedRooms, item.node.RoomID)
+		report.DispatchedNodes = append(report.DispatchedNodes, item.node.NodeID)
+		go func(nodeID string, vol int) {
+			dispatchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := announcer.Announce(dispatchCtx, nodeID, message, vol); err != nil {
+				slog.Warn("immediate announcement failed", "node_id", nodeID, "error", err)
+			}
+		}(item.node.NodeID, item.volume)
+	}
+	return report, nil
 }
 
 func (e *SQLiteEngine) handleEvent(ctx context.Context, event homebus.Event) error {
