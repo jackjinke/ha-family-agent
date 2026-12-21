@@ -115,6 +115,9 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	if closer, ok := emb.(io.Closer); ok {
 		defer func() { _ = closer.Close() }()
 	}
+	if warmer, ok := emb.(interface{ Warmup() }); ok {
+		warmer.Warmup()
+	}
 	var wakeVerifier nodelink.WakeVerifier
 	if hub.WakeVerify.Enabled {
 		tr, ok := emb.(nodelink.WakeTranscriber)

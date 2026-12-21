@@ -114,11 +114,13 @@ same node-manifest substitution contract):
      (extending up to `960 ms` near the voice threshold) and gentle VAD waits
      `1000 ms` (extending up to `1300 ms`; `min_end_silence` remains
      `1600 ms`) before declaring `WAKE_ONLY`.
-   - On `WAKE_ONLY`, a `confident` wake queues its local Flash `wake_ack` cue
-     immediately and sends `local_ack_played: true` in `audio_end`, so the hub
-     omits a duplicate `local_cue("wake_ack")` and returns `turn_done`
-     (`continue_conversation: true`). A `candidate` `WAKE_ONLY` sends
-     `silent_ack: true` and closes silently without `wake_ack` audio.
+   - On `WAKE_ONLY`, a `confident` wake—or a `candidate` wake whose
+     `wake_grant` carries `verified: true` (Stage 2 accepted)—queues its local
+     Flash `wake_ack` cue immediately and sends `local_ack_played: true` in
+     `audio_end`, so the hub omits a duplicate `local_cue("wake_ack")` and
+     returns `turn_done` (`continue_conversation: true`). An unverified
+     `candidate` `WAKE_ONLY` sends `silent_ack: true` and closes silently
+     without `wake_ack` audio.
    - When a spoken command ends (`Vad::END`), the node immediately queues its
      local Flash `thinking` earcon as an end-of-recording indicator and sends
      `local_thinking_played: true` in `audio_end` so the hub skips emitting a
@@ -219,11 +221,10 @@ verification. Candidate detections wait through a 180 ms holdoff before
 claiming and are promoted or superseded if a `confident` detection arrives.
 The ring stays completely off (`Color::BLACK`) while idle. During candidate
 verification (`node_phase=5`), the node gives no audio feedback and shows a
-soft breathing ice-cyan LED ring, silently turning off if unverified. If a
-verified candidate wake yields no speech (`WAKE_ONLY`), the node skips
-`wake_ack` audio and sends `silent_ack: true` so the hub closes the turn
-silently without arming follow-up; `confident` wakes still speak `wake_ack`
-when no command follows. Once listening (`node_phase=2`), the ring shows a
+soft breathing ice-cyan LED ring, silently turning off if unverified. When the hub confirms a candidate wake via Stage 2 (`wake_grant` includes
+`verified: true`), a wake-only pause (`WAKE_ONLY`) speaks `wake_ack` and arms
+follow-up just like a `confident` wake; unverified candidate wakes still skip
+`wake_ack` audio and send `silent_ack: true` to close silently. Once listening (`node_phase=2`), the ring shows a
 bright sky-blue ring with a 2-LED white-cyan comet.
 
 ## Encrypted ESPHome OTA

@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -226,6 +228,74 @@ done
 	}
 	if _, err := emb.Transcribe(h_ctx(t), pcm, "wrong-asr-v1"); err == nil {
 		t.Fatalf("expected version mismatch error from daemon transcribe")
+	}
+}
+
+func TestVoiceprintCommandDaemonSurvivesColdStartAndShortTimeout(t *testing.T) {
+	const model = "daemon-test-v1"
+	const asrModel = "asr-test-v1"
+	startCountFile := filepath.Join(t.TempDir(), "starts")
+	// Simulate slow model initialization (220ms before answering ping), then one slow
+	// transcribe (200ms) followed by a fast transcribe (0ms). Short caller deadlines
+	// must fail promptly without killing the daemon or desynchronizing subsequent reads.
+	script := `
+printf 'x' >> "$3"
+sleep 0.22
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"ping"'*)
+      printf '{"ok":true,"model_version":"%s"}\n' "$1"
+      ;;
+    *'"op":"transcribe"'*)
+      count=$((count + 1))
+      if [ "$count" -eq 1 ]; then
+        sleep 0.20
+        printf '{"text":"first slow","model_version":"%s"}\n' "$2"
+      else
+        printf '{"text":"second fast","model_version":"%s"}\n' "$2"
+      fi
+      ;;
+    *)
+      printf '{"embedding":[1,0],"model_version":"%s"}\n' "$1"
+      ;;
+  esac
+done
+`
+	emb := identity.NewCommandONNXEmbedder(model, "/bin/sh", "-c", script, "daemon-fixture", model, asrModel, startCountFile, "--daemon")
+	defer emb.Close()
+	emb.Warmup()
+
+	pcm := synthHarmonicPCM16(16000, 1200, []float64{220, 440})
+
+	// 1. Short caller timeout during cold startup must return DeadlineExceeded without killing startup.
+	shortCtx, cancel1 := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	_, err := emb.Transcribe(shortCtx, pcm, asrModel)
+	cancel1()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded during cold startup, got %v", err)
+	}
+
+	// Wait for initial warm-up to finish, then trigger a brief inference overrun (200ms > 60ms caller timeout).
+	time.Sleep(240 * time.Millisecond)
+	overrunCtx, cancel2 := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	_, err = emb.Transcribe(overrunCtx, pcm, asrModel)
+	cancel2()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on slow inference, got %v", err)
+	}
+
+	// 2. Subsequent call must reuse the same live daemon and receive its own response (no stale "first slow").
+	txt, err := emb.Transcribe(h_ctx(t), pcm, asrModel)
+	must(t, err)
+	if txt != "second fast" {
+		t.Fatalf("expected synchronized second response, got %q", txt)
+	}
+
+	starts, err := os.ReadFile(startCountFile)
+	must(t, err)
+	if len(starts) != 1 {
+		t.Fatalf("expected daemon to start exactly once across short caller timeouts, started %d times", len(starts))
 	}
 }
 

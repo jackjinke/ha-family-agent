@@ -19,8 +19,20 @@ import (
 
 const (
 	voiceprintCommandTimeout = 5 * time.Second
+	daemonStartupTimeout     = 15 * time.Second
 	maxVoiceprintOutput      = 128 * 1024
 )
+
+type daemonResponse struct {
+	line []byte
+	err  error
+}
+
+type daemonRequest struct {
+	ctx     context.Context
+	payload []byte
+	resp    chan daemonResponse
+}
 
 // CommandONNXEmbedder delegates embedding extraction to a local executable.
 // Its stdin receives {"pcm16_b64":"...","sample_rate":16000}; stdout must return
@@ -28,113 +40,241 @@ const (
 // When args includes "--daemon", one persistent worker is kept alive and queried
 // with newline-delimited JSON to avoid per-call ONNX runtime initialization.
 type CommandONNXEmbedder struct {
-	modelVersion string
-	command      string
-	args         []string
-	daemonMode   bool
+	modelVersion   string
+	command        string
+	args           []string
+	daemonMode     bool
+	startupTimeout time.Duration
+	hardTimeout    time.Duration
 
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	mu      sync.Mutex
+	closed  bool
+	started bool
+	reqCh   chan daemonRequest
+	stopCh  chan struct{}
+	doneCh  chan struct{}
 }
 
 func NewCommandONNXEmbedder(modelVersion, command string, args ...string) *CommandONNXEmbedder {
 	cloned := slices.Clone(args)
 	return &CommandONNXEmbedder{
-		modelVersion: strings.TrimSpace(modelVersion),
-		command:      strings.TrimSpace(command),
-		args:         cloned,
-		daemonMode:   slices.Contains(cloned, "--daemon"),
+		modelVersion:   strings.TrimSpace(modelVersion),
+		command:        strings.TrimSpace(command),
+		args:           cloned,
+		daemonMode:     slices.Contains(cloned, "--daemon"),
+		startupTimeout: daemonStartupTimeout,
+		hardTimeout:    voiceprintCommandTimeout,
 	}
 }
 
 func (e *CommandONNXEmbedder) ModelVersion() string { return e.modelVersion }
 
+// Warmup starts the persistent --daemon worker asynchronously so ONNX model
+// verification and initialization finish before the first latency-sensitive wake.
+func (e *CommandONNXEmbedder) Warmup() {
+	if !e.daemonMode || e.command == "" {
+		return
+	}
+	_, _, _ = e.ensureWorker()
+}
+
 func (e *CommandONNXEmbedder) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.resetDaemonLocked()
-	return nil
-}
-
-func (e *CommandONNXEmbedder) resetDaemonLocked() {
-	if e.stdin != nil {
-		_ = e.stdin.Close()
-		e.stdin = nil
-	}
-	if e.cmd != nil {
-		if e.cmd.Process != nil {
-			_ = e.cmd.Process.Kill()
-		}
-		_ = e.cmd.Wait()
-		e.cmd = nil
-	}
-	e.stdout = nil
-}
-
-func (e *CommandONNXEmbedder) ensureDaemonLocked() error {
-	if e.cmd != nil {
+	if e.closed {
+		e.mu.Unlock()
 		return nil
 	}
-	cmd := exec.Command(e.command, e.args...)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
+	e.closed = true
+	started := e.started
+	stopCh := e.stopCh
+	doneCh := e.doneCh
+	e.mu.Unlock()
+	if started {
+		close(stopCh)
+		<-doneCh
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return err
-	}
-	e.cmd = cmd
-	e.stdin = stdin
-	e.stdout = bufio.NewReaderSize(stdout, maxVoiceprintOutput)
 	return nil
 }
 
-func (e *CommandONNXEmbedder) callDaemon(ctx context.Context, payload []byte) ([]byte, error) {
+func (e *CommandONNXEmbedder) ensureWorker() (chan daemonRequest, chan struct{}, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if e.closed {
+		return nil, nil, errors.New("ONNX daemon closed")
 	}
-	if err := e.ensureDaemonLocked(); err != nil {
-		return nil, err
+	if !e.started {
+		e.reqCh = make(chan daemonRequest)
+		e.stopCh = make(chan struct{})
+		e.doneCh = make(chan struct{})
+		e.started = true
+		go e.daemonLoop(e.reqCh, e.stopCh, e.doneCh)
 	}
-	type readResult struct {
-		line []byte
-		err  error
+	return e.reqCh, e.stopCh, nil
+}
+
+type daemonProc struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+}
+
+func (p *daemonProc) kill() {
+	if p == nil {
+		return
 	}
-	done := make(chan readResult, 1)
-	stdin, stdout := e.stdin, e.stdout
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+		p.stdin = nil
+	}
+	if p.cmd != nil {
+		if p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		_ = p.cmd.Wait()
+		p.cmd = nil
+	}
+	p.stdout = nil
+}
+
+func (p *daemonProc) roundTrip(payload []byte, timeout time.Duration, stopCh <-chan struct{}) ([]byte, error) {
+	done := make(chan daemonResponse, 1)
+	stdin, stdout := p.stdin, p.stdout
 	go func() {
-		if _, err := stdin.Write(append(payload, '\n')); err != nil {
-			done <- readResult{err: err}
+		wire := make([]byte, len(payload)+1)
+		copy(wire, payload)
+		wire[len(payload)] = '\n'
+		if _, err := stdin.Write(wire); err != nil {
+			done <- daemonResponse{err: err}
 			return
 		}
 		line, err := stdout.ReadBytes('\n')
 		if len(line) > maxVoiceprintOutput {
-			done <- readResult{err: errors.New("ONNX helper output exceeds size limit")}
+			done <- daemonResponse{err: errors.New("ONNX helper output exceeds size limit")}
 			return
 		}
-		done <- readResult{line: line, err: err}
+		done <- daemonResponse{line: line, err: err}
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
-	case <-ctx.Done():
-		e.resetDaemonLocked()
-		return nil, ctx.Err()
 	case res := <-done:
 		if res.err != nil {
-			e.resetDaemonLocked()
 			return nil, res.err
 		}
 		return bytes.TrimSpace(res.line), nil
+	case <-timer.C:
+		p.kill()
+		<-done
+		return nil, context.DeadlineExceeded
+	case <-stopCh:
+		p.kill()
+		<-done
+		return nil, errors.New("ONNX daemon closed")
+	}
+}
+
+func (e *CommandONNXEmbedder) startDaemonProc(stopCh <-chan struct{}) (*daemonProc, error) {
+	cmd := exec.Command(e.command, e.args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	proc := &daemonProc{
+		cmd:    cmd,
+		stdin:  stdin,
+		stdout: bufio.NewReaderSize(stdout, maxVoiceprintOutput),
+	}
+	// Ping completes model SHA-256 verification and ONNX runtime startup once,
+	// decoupled from short per-call deadlines (e.g. 800ms Stage-2 wake checks).
+	if _, err := proc.roundTrip([]byte(`{"op":"ping"}`), e.startupTimeout, stopCh); err != nil {
+		proc.kill()
+		return nil, err
+	}
+	return proc, nil
+}
+
+func (e *CommandONNXEmbedder) daemonLoop(reqCh <-chan daemonRequest, stopCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
+	var proc *daemonProc
+	defer func() {
+		proc.kill()
+	}()
+	// Best-effort initial warm-up; if startup fails, keep serving requests so each
+	// caller receives the startup error and can retry once files/models are ready.
+	if p, err := e.startDaemonProc(stopCh); err == nil {
+		proc = p
+	}
+	for {
+		select {
+		case <-stopCh:
+			return
+		case req := <-reqCh:
+			if err := req.ctx.Err(); err != nil {
+				req.resp <- daemonResponse{err: err}
+				continue
+			}
+			if proc == nil {
+				p, err := e.startDaemonProc(stopCh)
+				if err != nil {
+					req.resp <- daemonResponse{err: err}
+					continue
+				}
+				proc = p
+				if err := req.ctx.Err(); err != nil {
+					req.resp <- daemonResponse{err: err}
+					continue
+				}
+			}
+			line, err := proc.roundTrip(req.payload, e.hardTimeout, stopCh)
+			if err != nil {
+				proc.kill()
+				proc = nil
+			}
+			req.resp <- daemonResponse{line: line, err: err}
+		}
+	}
+}
+
+func (e *CommandONNXEmbedder) callDaemon(ctx context.Context, payload []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reqCh, stopCh, err := e.ensureWorker()
+	if err != nil {
+		return nil, err
+	}
+	req := daemonRequest{
+		ctx:     ctx,
+		payload: payload,
+		resp:    make(chan daemonResponse, 1),
+	}
+	select {
+	case reqCh <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-stopCh:
+		return nil, errors.New("ONNX daemon closed")
+	}
+	select {
+	case res := <-req.resp:
+		return res.line, res.err
+	case <-ctx.Done():
+		// Caller deadline expired (e.g. short Stage-2 wake verify). Keep the
+		// worker alive to finish draining this single line within hardTimeout
+		// rather than killing and forcing a multi-second ONNX cold restart.
+		return nil, ctx.Err()
+	case <-stopCh:
+		return nil, errors.New("ONNX daemon closed")
 	}
 }
 

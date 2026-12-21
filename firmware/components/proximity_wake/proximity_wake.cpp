@@ -127,6 +127,7 @@ bool ProximityWake::claim_wake(const std::string &phrase, bool gentle_vad, bool 
   this->claim_sent_at_ = millis();
   this->gentle_vad_for_claim_ = gentle_vad;
   this->claim_is_candidate_ = candidate;
+  this->claim_verified_ = false;
   this->claim_sent_probe_ = false;
   this->claim_phrase_ = phrase;
   if (!promoting) {
@@ -237,7 +238,7 @@ void ProximityWake::clear_turn_(bool preserve_probe) {
   this->phase_ = Phase::IDLE;
   this->claim_id_ = 0;
   this->gentle_vad_for_claim_ = false;
-  this->claim_is_candidate_ = this->claim_sent_probe_ = false;
+  this->claim_is_candidate_ = this->claim_verified_ = this->claim_sent_probe_ = false;
   this->claim_phrase_.clear();
   this->claim_buf_active_.store(false, std::memory_order_release);
   this->stop_capture_();
@@ -393,8 +394,9 @@ void ProximityWake::finish_capture_(bool wake_only) {
   this->playback_queued_at_ = 0;
   bool local_ack = false;
   bool local_thinking = false;
-  // Low-confidence candidate wakes that yield no speech close silently without wake_ack audio.
-  const bool silent_ack = wake_only && this->claim_is_candidate_;
+  // Unverified candidate wakes that yield no speech close silently without wake_ack audio.
+  // Stage-2 verified candidates acknowledge normally so a pause after the wake word still works.
+  const bool silent_ack = wake_only && this->claim_is_candidate_ && !this->claim_verified_;
   if (wake_only && !silent_ack) {
     const size_t before = this->playback_.size();
     this->queue_local_cue_("wake_ack", this->active_generation_);
@@ -619,6 +621,7 @@ void ProximityWake::handle_message_(JsonObject root) {
     this->group_generation_ = generation;
     this->active_generation_ = generation;
     this->lease_id_ = lease;
+    this->claim_verified_ = root["verified"].is<bool>() && root["verified"].as<bool>();
     if (this->renew_lease_(this->claim_sent_at_, root["ttl_ms"] | this->lease_ttl_ms_)) {
       this->start_capture_(root["turn_id"] | "", false, root["vad_silence_ms"] | 1100U,
                            root["wake_probe"].is<bool>() && root["wake_probe"].as<bool>());

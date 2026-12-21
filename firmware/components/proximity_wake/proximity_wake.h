@@ -92,7 +92,7 @@ class ProximityWake : public Component {
     // does not miss the wake syllable when a hardware NS stage slams silence quickly.
     const float peak = this->published_recent_peak_.load(std::memory_order_relaxed);
     const float floor = this->published_noise_.load(std::memory_order_relaxed);
-    return peak >= (gentle_vad ? std::max(floor + 3.0f, -64.0f) : std::max(floor + 4.5f, -58.0f));
+    return peak >= (gentle_vad ? std::max(floor + 3.5f, -58.0f) : std::max(floor + 4.5f, -58.0f));
   }
 
 
@@ -172,6 +172,7 @@ class ProximityWake : public Component {
   uint32_t claim_sent_at_{0};
   bool gentle_vad_for_claim_{false};
   bool claim_is_candidate_{false};
+  bool claim_verified_{false};
   bool claim_sent_probe_{false};
   std::string claim_phrase_;
   static constexpr size_t CLAIM_BUF_CAPACITY = 32000;  // 1 s of 16 kHz mono PCM16.

@@ -281,6 +281,45 @@ int main() {
     assert(has_ack(h.tx(), "a6", "confirmed_completed"));
   }
 
-  std::puts("Firmware announce recovery tests passed (6/6)");
+  // 7. Candidate wake with wake_grant.verified=true plays wake_ack on WAKE_ONLY; unverified candidate stays silent_ack.
+  {
+    const uint8_t cue_pcm[320]{};
+    const uint8_t silence[640]{};  // 20 ms of 16 kHz mono PCM16 silence.
+    auto run_candidate_wake_only = [&](bool verified) -> std::string {
+      Harness h;
+      h.init(1000, 0.6f);
+      h.pw.add_local_cue("wake_ack", cue_pcm, sizeof(cue_pcm));
+      assert(h.pw.claim_wake("Hey Agent", false, true));
+      std::string grant = R"({"type":"wake_grant","claim_id":1,"lease_id":"L1","generation":2,"ttl_ms":30000,"turn_id":"T1")";
+      if (verified) grant += R"(,"verified":true)";
+      grant += "}";
+      h.push(grant);
+      h.pw.loop();
+      assert(h.pw.was_candidate_wake());
+      // Feed 40 x 20ms = 800ms of silence to trigger normal WAKE_ONLY (700ms).
+      for (int i = 0; i < 40; ++i) {
+        h.pw.feed_audio(silence, sizeof(silence));
+      }
+      h.pw.loop();
+      for (const auto &msg : h.tx()) {
+        if (msg.find(R"("type":"audio_end")") != std::string::npos) return msg;
+      }
+      return "";
+    };
+
+    const std::string verified_end = run_candidate_wake_only(true);
+    assert(!verified_end.empty());
+    assert(verified_end.find(R"("wake_only":true)") != std::string::npos);
+    assert(verified_end.find(R"("local_ack_played":true)") != std::string::npos);
+    assert(verified_end.find(R"("silent_ack":true)") == std::string::npos);
+
+    const std::string unverified_end = run_candidate_wake_only(false);
+    assert(!unverified_end.empty());
+    assert(unverified_end.find(R"("wake_only":true)") != std::string::npos);
+    assert(unverified_end.find(R"("silent_ack":true)") != std::string::npos);
+    assert(unverified_end.find(R"("local_ack_played":true)") == std::string::npos);
+  }
+
+  std::puts("Firmware announce recovery tests passed (7/7)");
   return 0;
 }

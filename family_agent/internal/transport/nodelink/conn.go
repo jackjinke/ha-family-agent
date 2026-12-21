@@ -488,6 +488,9 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		} else if c.profile.VerifyWakeSpeaker {
 			c.startWakeProbeCheck(parentCtx, turnID, res.Generation, probePCM)
 		}
+		if verifyReason == "stage2_accepted" {
+			resp["verified"] = true
+		}
 		if msg.ClaimID != 0 {
 			resp["claim_id"] = msg.ClaimID
 		}
