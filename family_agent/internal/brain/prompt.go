@@ -222,7 +222,7 @@ func formatLiveSensors(snap *homebus.HomeSnapshot) string {
 func buildPromptData(household config.HouseholdConfig, node domain.NodeProfile, role domain.Role, packet memory.MemoryPacket, snap *homebus.HomeSnapshot, canFollowUp, canWriteMemory bool) PromptTemplateData {
 	curArea := homebus.AreaInfo{AreaID: node.HAAreaID, Name: node.RoomID}
 	if snap != nil {
-		curArea = snap.ResolveNodeArea(node.NodeID, node.HAAreaID)
+		curArea = snap.ResolveNodeArea(node.NodeID, node.HAAreaID, node.HAMAC, node.HADeviceName)
 	}
 	return PromptTemplateData{
 		Household:           household,

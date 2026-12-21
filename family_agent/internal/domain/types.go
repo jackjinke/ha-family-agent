@@ -126,6 +126,8 @@ func (w QuietWindow) IsActive(localNow time.Time) bool {
 type NodeProfile struct {
 	VerifyWakeSpeaker            bool
 	NodeID                       string
+	HAMAC                        string // Optional Wi-Fi/Ethernet MAC for collision-free HA device area sync.
+	HADeviceName                 string // Optional HA device name/slug hint for area sync.
 	RoomID                       string
 	HAAreaID                     string
 	AcousticGroupID              string

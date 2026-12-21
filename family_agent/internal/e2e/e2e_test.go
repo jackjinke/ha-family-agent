@@ -1025,6 +1025,18 @@ func TestDynamicSatelliteAreaPersistedToAuditAndMemory(t *testing.T) {
 	if !slices.ContainsFunc(profiles, func(p domain.NodeProfile) bool { return p.NodeID == sofa && p.RoomID == "study" }) {
 		t.Fatalf("expected /api/v1/nodes to overlay live HA area study for %s: %+v", sofa, profiles)
 	}
+	// Verify MAC hint resolves distinct areas even when device display names differ from node_id.
+	macSnap := &homebus.HomeSnapshot{
+		CapturedAt: time.Now(),
+		Areas:      []homebus.AreaInfo{{AreaID: "living_room", Name: "Living Room"}, {AreaID: "study", Name: "Study"}},
+		SatelliteAreas: map[string]homebus.AreaInfo{
+			"02:00:00:00:00:01": {AreaID: "living_room", Name: "Living Room"},
+			"02:00:00:00:00:02": {AreaID: "study", Name: "Study"},
+		},
+	}
+	if got := macSnap.ResolveNodeArea("sat-waveshare-1", "study", "02:00:00:00:00:01", "Voice Satellite Waveshare 1"); got.AreaID != "living_room" {
+		t.Fatalf("expected MAC hint to resolve living_room, got %+v", got)
+	}
 }
 
 func TestThinkingPlaceholderAfterASRGraceAndToolCancellation(t *testing.T) {

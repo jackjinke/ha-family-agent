@@ -62,14 +62,21 @@ type HomeSnapshot struct {
 	RawStates      map[string]EntityState
 }
 
-// ResolveNodeArea resolves a node's live HA area from the snapshot, falling back
-// to configured area/room IDs when Home Assistant has not assigned the device.
-func (s *HomeSnapshot) ResolveNodeArea(nodeID, fallbackAreaID string) AreaInfo {
+// ResolveNodeArea resolves a node's live HA area from the snapshot, checking optional
+// device hints (such as normalized MAC or HA device name) before nodeID and falling
+// back to configured area/room IDs when Home Assistant has not assigned the device.
+func (s *HomeSnapshot) ResolveNodeArea(nodeID, fallbackAreaID string, hints ...string) AreaInfo {
 	if s != nil {
-		for _, key := range []string{
-			strings.TrimSpace(nodeID),
-			normalizeDeviceKey(nodeID),
-		} {
+		candidates := make([]string, 0, len(hints)*2+2)
+		for _, h := range hints {
+			if h = strings.TrimSpace(h); h != "" {
+				candidates = append(candidates, strings.ToLower(h), h, normalizeDeviceKey(h))
+			}
+		}
+		if id := strings.TrimSpace(nodeID); id != "" {
+			candidates = append(candidates, id, normalizeDeviceKey(id))
+		}
+		for _, key := range candidates {
 			if key == "" {
 				continue
 			}
@@ -199,12 +206,13 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 	_ = socket.request("config/area_registry/list", "", &rawAreas)
 
 	var rawDevices []struct {
-		ID          string  `json:"id"`
-		AreaID      string  `json:"area_id"`
-		Name        string  `json:"name"`
-		NameByUser  string  `json:"name_by_user"`
-		Model       string  `json:"model"`
-		Identifiers [][]any `json:"identifiers"`
+		ID          string     `json:"id"`
+		AreaID      string     `json:"area_id"`
+		Name        string     `json:"name"`
+		NameByUser  string     `json:"name_by_user"`
+		Model       string     `json:"model"`
+		Identifiers [][]any    `json:"identifiers"`
+		Connections [][]string `json:"connections"`
 	}
 	if err := socket.request("config/device_registry/list", "", &rawDevices); err != nil {
 		return nil, err
@@ -247,6 +255,19 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 	}
 	devices := make(map[string]devMeta, len(rawDevices))
 	satAreas := make(map[string]AreaInfo)
+	ambiguousKeys := make(map[string]bool)
+	indexAreaKey := func(k string, area AreaInfo) {
+		k = strings.TrimSpace(k)
+		if k == "" || ambiguousKeys[k] {
+			return
+		}
+		if prev, exists := satAreas[k]; exists && prev.AreaID != area.AreaID {
+			delete(satAreas, k)
+			ambiguousKeys[k] = true
+			return
+		}
+		satAreas[k] = area
+	}
 	for _, d := range rawDevices {
 		dname := strings.TrimSpace(d.NameByUser)
 		if dname == "" {
@@ -256,10 +277,16 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		if d.AreaID != "" {
 			if area, ok := areaByID[d.AreaID]; ok {
 				for _, k := range []string{dname, d.Name, d.Model} {
-					k = strings.TrimSpace(k)
-					if k != "" {
-						satAreas[k] = area
-						satAreas[normalizeDeviceKey(k)] = area
+					if k = strings.TrimSpace(k); k != "" {
+						indexAreaKey(k, area)
+						indexAreaKey(normalizeDeviceKey(k), area)
+					}
+				}
+				for _, conn := range d.Connections {
+					if len(conn) >= 2 && strings.EqualFold(strings.TrimSpace(conn[0]), "mac") {
+						if mac := strings.ToLower(strings.TrimSpace(conn[1])); mac != "" {
+							indexAreaKey(mac, area)
+						}
 					}
 				}
 			}

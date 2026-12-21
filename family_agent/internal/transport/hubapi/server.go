@@ -332,7 +332,7 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	if sb, ok := s.deps.Bus.(snapshotBus); ok {
 		if snap, err := sb.HomeSnapshot(r.Context(), 15*time.Second); err == nil && snap != nil {
 			for i := range profiles {
-				if area := snap.ResolveNodeArea(profiles[i].NodeID, profiles[i].HAAreaID); area.AreaID != "" {
+				if area := snap.ResolveNodeArea(profiles[i].NodeID, profiles[i].HAAreaID, profiles[i].HAMAC, profiles[i].HADeviceName); area.AreaID != "" {
 
 					profiles[i].HAAreaID = area.AreaID
 					profiles[i].RoomID = area.AreaID

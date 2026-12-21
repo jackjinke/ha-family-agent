@@ -22,6 +22,10 @@ acoustic_groups:
 
 nodes:
   - node_id: "node_living_sofa"
+    # Optional MAC or HA device display name for collision-free dynamic HA Area sync
+    # when multiple satellites share project_name (ha_family_agent.satellite).
+    # ha_mac: "02:00:00:00:00:01"
+    # ha_device_name: "Voice Satellite Waveshare 1"
     # Also enable the integration collector. Includes post-wake and follow-up audio.
     collect_turns: false
     # Requires mTLS, a configured voiceprint provider and a probe-capable Node.

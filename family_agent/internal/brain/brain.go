@@ -575,7 +575,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 		snap = sp.HomeSnapshot(ctx, 15*time.Second)
 	}
 	if snap != nil && r.in.Node.NodeID != "" {
-		if area := snap.ResolveNodeArea(r.in.Node.NodeID, r.in.Node.HAAreaID); area.AreaID != "" {
+		if area := snap.ResolveNodeArea(r.in.Node.NodeID, r.in.Node.HAAreaID, r.in.Node.HAMAC, r.in.Node.HADeviceName); area.AreaID != "" {
 
 			prevRoom := r.in.Node.RoomID
 			r.in.Node.HAAreaID = area.AreaID

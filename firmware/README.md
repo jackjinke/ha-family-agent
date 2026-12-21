@@ -1,7 +1,9 @@
 # ESP32-S3 voice nodes
 
-Three shared board packages are provided (all share 8 MB octal PSRAM and the
-same node-manifest substitution contract):
+Three shared board packages are provided (all share 8 MB octal PSRAM, the same
+node-manifest substitution contract, and a single shared project name + version
+in [`boards/common.yaml`](boards/common.yaml) tracking the Add-on version in
+`family_agent/config.yaml` with a `-fw.N` revision suffix):
 
 - **[`boards/waveshare-esp32-s3-audio.yaml`](boards/waveshare-esp32-s3-audio.yaml)**
   (Waveshare ESP32-S3-AUDIO-Board-EN, 16 MB flash, ESPHome `>= 2026.10.1`):

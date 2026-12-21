@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/domain"
 )
@@ -152,6 +153,8 @@ type AcousticGroupConfig struct {
 
 type NodeConfig struct {
 	NodeID                       string              `yaml:"node_id"`
+	HAMAC                        string              `yaml:"ha_mac"`
+	HADeviceName                 string              `yaml:"ha_device_name"`
 	CollectTurns                 bool                `yaml:"collect_turns"`
 	VerifyWakeSpeaker            bool                `yaml:"verify_wake_speaker"`
 	RoomID                       string              `yaml:"room_id"`
@@ -175,6 +178,8 @@ type QuietWindowConfig struct {
 func (n NodeConfig) ToDomain() domain.NodeProfile {
 	return domain.NodeProfile{
 		NodeID:              n.NodeID,
+		HAMAC:               strings.ToLower(strings.TrimSpace(n.HAMAC)),
+		HADeviceName:        strings.TrimSpace(n.HADeviceName),
 		VerifyWakeSpeaker:   n.VerifyWakeSpeaker,
 		RoomID:              n.RoomID,
 		HAAreaID:            n.HAAreaID,

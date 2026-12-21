@@ -1,0 +1,6 @@
+# Shared project metadata included by every Family Agent satellite board package.
+# firmware_version tracks family_agent/config.yaml's Add-on version with a -fw.N
+# revision suffix so all hardware targets ship one unified software version.
+substitutions:
+  project_name: ha_family_agent.satellite
+  firmware_version: '0.1.0-fw.1'

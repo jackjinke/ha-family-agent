@@ -1,10 +1,12 @@
 # Copy to a private overlay and replace all neutral placeholders (`living_room_satellite`, `Hey Agent`, `192.0.2.10`, `example.invalid`). Keep credentials, models, and cue WAVs private.
 substitutions:
-  device_name: living-room-satellite
-  friendly_name: Living Room Satellite
-  node_id: living_room_satellite
-  project_name: ha_family_agent.satellite
-  firmware_version: '0.1.0'
+  # Keep node_id / device_name tied to the hardware instance rather than a room so
+  # moving a satellite between rooms only requires changing its Area in Home Assistant.
+  device_name: sat-waveshare-1
+  friendly_name: Voice Satellite Waveshare 1
+  node_id: sat-waveshare-1
+  # project_name (ha_family_agent.satellite) and firmware_version (matching Add-on
+  # version with a -fw.N suffix) are inherited from boards/common.yaml by default.
   wifi_ssid: !secret wifi_ssid
   wifi_password: !secret wifi_password
   # The board's native OTA encryption reuses this API key.

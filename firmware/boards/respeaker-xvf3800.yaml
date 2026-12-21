@@ -1,11 +1,12 @@
 # Include this package from a node manifest; do not flash this file on its own.
 # Seeed Studio ReSpeaker XVF3800 4-Mic Array with XIAO ESP32-S3 (XMOS XVF3800 DSP + TI TLV320AIC3104 DAC).
+packages:
+  satellite_common: !include common.yaml
+
 substitutions:
   firmware_components_path: ../components
   board_model: respeaker-xvf3800
   respeaker_ref: ecbce31aa604f105528ca069cea44140b8e2f1ee
-  project_name: ha_family_agent.satellite
-  firmware_version: '0.1.0'
   wake_phrase_label: Hey Agent
   wake_model_path: ''
   wake_probability_cutoff: ''
