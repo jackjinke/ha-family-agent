@@ -227,13 +227,14 @@ func (c *nodeConn) runTurn(
 		return
 	}
 
-	var speaker domain.SpeakerContext
+	var identified identifiedTurn
 	select {
-	case speaker = <-identification:
+	case identified = <-identification:
 	case <-ctx.Done():
 		c.cancelActiveTurnIfOwned(turnID, gen)
 		return
 	}
+	speaker, wakeSpeaker := identified.speaker, identified.wakeSpeaker
 	if ctx.Err() != nil || !c.isCurrentTurn(turnID, gen) || !c.isLeaseValidForGeneration(leaseID, gen) {
 		c.cancelActiveTurnIfOwned(turnID, gen)
 		return
@@ -249,6 +250,7 @@ func (c *nodeConn) runTurn(
 		LeaseID:              leaseID,
 		Node:                 c.profile,
 		Speaker:              speaker,
+		WakeSpeaker:          wakeSpeaker,
 		Transcript:           transcript,
 		ReceivedAt:           c.server.deps.Clock(),
 		TransportMode:        "nodelink",
@@ -517,6 +519,7 @@ func (c *nodeConn) runTurn(
 	c.pendingContinue = wantContinue && finalConvID != ""
 	if c.pendingContinue {
 		c.speaker.prior = &identity.VoicePrincipal{Kind: speaker.Kind, MemberID: speaker.MemberID}
+		c.speaker.wake = wakeSpeaker
 		c.speaker.vadMS = speaker.Policy.VADSilenceMS
 	}
 	c.pendingAckWakeOnly = false

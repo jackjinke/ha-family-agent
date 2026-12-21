@@ -174,6 +174,15 @@ func (p Policy) HasReadScope(scope MemoryScope, ownerID string) bool {
 	return slices.Contains(p.AllowedReadScopes, ScopeTarget{Scope: scope, OwnerID: ownerID})
 }
 
+// SpeakerSummary carries informational identity metadata (such as who spoke the
+// wake word) for conversational persona only; it never confers policy authority.
+type SpeakerSummary struct {
+	Kind        IdentityKind
+	MemberID    string
+	DisplayName string
+	Role        Role
+}
+
 type SpeakerContext struct {
 	Kind        IdentityKind
 	MemberID    string // Non-empty only for identified speakers.

@@ -41,7 +41,7 @@ Copy the four example files from `family_agent/examples/` into your private over
 ```
 
 Key settings in `hub.yaml`:
-- **`household.prompt_template_file` / `state_template_file`** (optional): Go `text/template` files relative to `config_dir` with helper funcs `state`, `state_attr`, `is_state`, `join`, `has_prefix`. System `instructions` stay static for LLM KV-cache reuse; live device states are injected on Turn 1 and compact `[状态变化]` deltas on Turn 2+.
+- **`household.prompt_template_file` / `state_template_file`** (optional): Go `text/template` files relative to `config_dir` with helper funcs `state`, `state_attr`, `is_state`, `join`, `has_prefix`. Templates receive `.Speaker` (`Kind`, `MemberID`, `DisplayName`, `Role`) and `.WakeSpeaker` (informational wake-probe speaker summary for persona branching without affecting policy authority); see [`family_agent/examples/prompt.example.tmpl`](../family_agent/examples/prompt.example.tmpl). When a custom prompt template is used, it owns persona and tone as the single source of truth while the hub appends only runtime protocol flags (`!CanFollowUp`, `[[SILENT]]` if absent) and memory facts. System `instructions` stay static for LLM KV-cache reuse; live device states are injected on Turn 1 and compact `[状态变化]` deltas on Turn 2+.
 - **`speech.placeholder`**:
   - `thinking_grace_ms: 1000` triggers the `thinking` cue if ASR completes and 1 s passes without text or a tool call (cancelled immediately once text or a tool call arrives).
   - `grace_ms: 800` triggers spoken `checking_device` / `checking_info` only when a tool call itself runs slower than 800 ms.

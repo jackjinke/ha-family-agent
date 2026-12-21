@@ -3,6 +3,8 @@ package e2e
 import (
 	"encoding/base64"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -366,4 +368,98 @@ func TestDirectWSTrustEnrolledPairMode(t *testing.T) {
 	runCase(unknown, a, "Where are the keys?", adult)
 	// Weak wake + weak command -> remains unenrolled.
 	runCase(unknown, unknown, "Turn on the lamp.", "")
+}
+
+func TestPromptTemplateReceivesSpeakerAndWakeSpeakerPersonalities(t *testing.T) {
+	type msg = map[string]any
+	tmplPath := filepath.Join(t.TempDir(), "prompt.tmpl")
+	const tmplSrc = `{{- if eq .Speaker.Role "child" -}}
+CHILD_PERSONA:{{ .Speaker.DisplayName }}|[[SILENT]]
+{{- else -}}
+ADULT_PERSONA:{{ .Speaker.DisplayName }}|WAKE:{{ .WakeSpeaker.Role }}:{{ .WakeSpeaker.DisplayName }}|[[SILENT]]
+{{- end -}}`
+	must(t, os.WriteFile(tmplPath, []byte(tmplSrc), 0o600))
+
+	h := newTestHub(t, hubOptions{
+		configure: func(cfg *config.Bundle) {
+			cfg.Hub.Household.PromptTemplateFile = tmplPath
+			for i := range cfg.Nodes.Nodes {
+				if cfg.Nodes.Nodes[i].NodeID == study {
+					cfg.Nodes.Nodes[i].VerifyWakeSpeaker = true
+				}
+			}
+			for i := range cfg.Nodes.AcousticGroups {
+				cfg.Nodes.AcousticGroups[i].ElectionWindowMS = 50
+				cfg.Nodes.AcousticGroups[i].CooldownMS = 0
+			}
+		},
+		rounds: []llm.ScriptedRound{textRound("Yay!"), textRound("Lights are off.")},
+	})
+	h.identity.ConfigureVoiceprint(config.VoiceprintConfig{
+		Enabled:   true,
+		Adapter:   "spectral",
+		Threshold: 0.95,
+		Margin:    0.08,
+		PairMode:  "trust_enrolled",
+	})
+	childRec, ok, err := h.identity.GetMember(h.ctx, child)
+	must(t, err)
+	if !ok {
+		t.Fatalf("missing child fixture %q", child)
+	}
+	adultRec, ok, err := h.identity.GetMember(h.ctx, adult)
+	must(t, err)
+	if !ok {
+		t.Fatalf("missing adult fixture %q", adult)
+	}
+	childPCM := synthHarmonicPCM16(16000, 650, []float64{2100, 4300, 6100})
+	adultPCM := synthHarmonicPCM16(16000, 650, []float64{160, 480, 1100})
+	must(t, h.identity.EnrollSample(h.ctx, child, childPCM))
+	must(t, h.identity.EnrollSample(h.ctx, adult, adultPCM))
+
+	srv := httptest.NewServer(nodelink.NewServer(nodelink.Deps{
+		Nodes: h.nodes, Identity: h.identity, Brain: h.brain, Speech: h.voice,
+		Language: "en", NodeTokens: map[string]string{study: "test"},
+	}).Handler())
+	defer srv.Close()
+	ws, _, err := dialDirectWS(t, srv.URL, study, "test")
+	must(t, err)
+	defer ws.Close()
+
+	run := func(claimID int, wakePCM, cmdPCM []byte, text string) string {
+		t.Helper()
+		must(t, ws.WriteJSON(msg{"type": "wake_claim", "claim_id": claimID, "snr_db": 26.0, "pcm16_b64": base64.StdEncoding.EncodeToString(wakePCM)}))
+		g := readWSMsgOfType(t, ws, "wake_grant")
+		h.voice.SetBehavior(speech.FakeBehavior{Transcript: text})
+		must(t, ws.WriteMessage(websocket.BinaryMessage, cmdPCM))
+		must(t, ws.WriteJSON(msg{"type": "audio_end", "turn_id": g["turn_id"]}))
+		_, done := readAudioFramesUntilTurnDone(t, ws)
+		must(t, ws.WriteJSON(msg{"type": "playback_ack", "turn_id": g["turn_id"], "lease_id": g["lease_id"], "generation": g["generation"], "status": "confirmed_completed"}))
+		return sqlValue[string](t, h, `SELECT COALESCE(member_id,'') FROM turn_audit WHERE turn_id=?`, done["turn_id"])
+	}
+
+	// 1. Child wakes + child speaks -> child persona only, zero appended English boilerplate.
+	if got := run(1, childPCM, childPCM, "I can jump!"); got != child {
+		t.Fatalf("expected child speaker audit, got %q", got)
+	}
+	// 2. Child wakes + adult commands -> adult keeps full authority while prompt sees WakeSpeaker=child.
+	if got := run(2, childPCM, adultPCM, "Turn off the study light."); got != adult {
+		t.Fatalf("expected adult speaker audit after child wake, got %q", got)
+	}
+
+	reqs := h.model.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 LLM requests, got %d", len(reqs))
+	}
+	wantChild := "CHILD_PERSONA:" + childRec.DisplayName + "|[[SILENT]]"
+	if !strings.HasPrefix(reqs[0].Instructions, wantChild) {
+		t.Fatalf("expected clean child persona prompt %q, got %q", wantChild, reqs[0].Instructions)
+	}
+	if strings.Contains(reqs[0].Instructions, "Long-term memory saving") || strings.Contains(reqs[0].Instructions, "A personal reminder goes") {
+		t.Fatalf("unexpected appended English boilerplate in custom template: %q", reqs[0].Instructions)
+	}
+	wantAdult := "ADULT_PERSONA:" + adultRec.DisplayName + "|WAKE:child:" + childRec.DisplayName + "|[[SILENT]]"
+	if !strings.HasPrefix(reqs[1].Instructions, wantAdult) {
+		t.Fatalf("expected adult persona %q with child wake speaker metadata, got %q", wantAdult, reqs[1].Instructions)
+	}
 }

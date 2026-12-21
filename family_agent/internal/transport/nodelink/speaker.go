@@ -13,12 +13,23 @@ import (
 	"github.com/jackjinke/ha-family-agent/family_agent/internal/speech"
 )
 
+type wakeProbeOutcome struct {
+	principal identity.VoicePrincipal
+	summary   domain.SpeakerSummary
+}
+
+type identifiedTurn struct {
+	speaker     domain.SpeakerContext
+	wakeSpeaker domain.SpeakerSummary
+}
+
 // Kept only for the current wake lease. A wake-only cue does not consume the
 // probe: the answer to that cue is the first spoken command.
 type speakerCheck struct {
-	probe  <-chan identity.VoicePrincipal
+	probe  <-chan wakeProbeOutcome
 	cancel context.CancelFunc
 	prior  *identity.VoicePrincipal
+	wake   domain.SpeakerSummary
 	vadMS  int
 }
 
@@ -72,7 +83,7 @@ func (c *nodeConn) startWakeProbeCheck(ctx context.Context, turnID string, gen u
 		c.mu.Unlock()
 		return
 	}
-	result := make(chan identity.VoicePrincipal, 1)
+	result := make(chan wakeProbeOutcome, 1)
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	c.speaker.probe, c.speaker.cancel = result, cancel
 	c.mu.Unlock()
@@ -80,19 +91,30 @@ func (c *nodeConn) startWakeProbeCheck(ctx context.Context, turnID string, gen u
 		defer cancel()
 		s := c.server.deps.Identity.Resolve(probeCtx, identity.IdentityInput{Node: c.profile, AudioPCM16: pcm, TurnID: turnID})
 		c.logSpeaker(probeCtx, turnID, "wake_probe", s, false)
-		result <- identity.VoicePrincipal{Kind: s.Kind, MemberID: s.MemberID}
+		result <- wakeProbeOutcome{
+			principal: identity.VoicePrincipal{Kind: s.Kind, MemberID: s.MemberID},
+			summary: domain.SpeakerSummary{
+				Kind:        s.Kind,
+				MemberID:    s.MemberID,
+				DisplayName: s.DisplayName,
+				Role:        s.Role,
+			},
+		}
 	}()
 }
 
-func (c *nodeConn) identify(ctx context.Context, turnID string, pcm []byte, check speakerCheck) <-chan domain.SpeakerContext {
-	result := make(chan domain.SpeakerContext, 1)
+func (c *nodeConn) identify(ctx context.Context, turnID string, pcm []byte, check speakerCheck) <-chan identifiedTurn {
+	result := make(chan identifiedTurn, 1)
 	go func() {
 		defer check.reset()
+		wakeSpeaker := check.wake
 		if check.prior == nil && c.profile.VerifyWakeSpeaker {
 			prior := identity.VoicePrincipal{Kind: domain.IdentityUnenrolled}
 			if check.probe != nil {
 				select {
-				case prior = <-check.probe:
+				case out := <-check.probe:
+					prior = out.principal
+					wakeSpeaker = out.summary
 				case <-ctx.Done():
 					return
 				}
@@ -103,7 +125,7 @@ func (c *nodeConn) identify(ctx context.Context, turnID string, pcm []byte, chec
 			Node: c.profile, TurnID: turnID, AudioPCM16: pcm, Prior: check.prior,
 		})
 		c.logSpeaker(ctx, turnID, "command", s, check.prior != nil)
-		result <- s
+		result <- identifiedTurn{speaker: s, wakeSpeaker: wakeSpeaker}
 	}()
 	return result
 }

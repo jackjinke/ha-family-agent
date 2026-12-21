@@ -83,6 +83,7 @@ type TurnInput struct {
 	LeaseID                                               string
 	Node                                                  domain.NodeProfile
 	Speaker                                               domain.SpeakerContext
+	WakeSpeaker                                           domain.SpeakerSummary
 	Transcript                                            string
 	ReceivedAt                                            time.Time
 	TransportMode                                         string
@@ -601,7 +602,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 	}
 	r.touchedPrivate = packet.ReadPrivate || explicitPrivateRequest(in.Transcript)
 
-	data := buildPromptData(e.household, in.Node, in.Speaker.Role, packet, snap, r.canFollowUp(), in.Speaker.Policy.WriteAuthority.HasWriteScopes())
+	data := buildPromptData(e.household, in.Node, in.Speaker, in.WakeSpeaker, packet, snap, r.canFollowUp(), in.Speaker.Policy.WriteAuthority.HasWriteScopes())
 	if data.CurrentArea.AreaID != "" && r.in.Node.NodeID != "" {
 		r.audit.RoomID = data.CurrentArea.AreaID
 	}
