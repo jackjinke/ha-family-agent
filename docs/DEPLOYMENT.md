@@ -151,6 +151,12 @@ uv run --with "esphome>=2026.12.0" esphome run /path/to/private/node.yaml
 
 ---
 
+## 5b. Deploy a Linux / Sonos Beam Gen2 Satellite (`linux_satellite/`, optional)
+
+See [`linux_satellite/README.md`](../linux_satellite/README.md) for cross-compilation (`build/build-arm64.sh` targeting glibc 2.35) and JFFS-only deployment without modifying stock dm-verity rootfs or `anacapad`. Pair with the optional `bootstrap:` block in `nodes.yaml` (using a pinned `ssh_host_key_sha256` fingerprint and restricted `authorized_keys` `command=` key) so the Go hub automatically recovers the satellite after reboots.
+
+---
+
 ## 6. Optional Custom Wake Word (`wakeword/`)
 
 Follow [`wakeword/README.md`](../wakeword/README.md) starting from `wakeword/recipe.example.yaml` (replace `"Hey Agent"` and its confusables with your own wake phrase in a private workspace) to calibrate thresholds, evaluate a sealed held-out test split, export `manifest.json` + `model.tflite`, and score physical HIL bench/soak runs.

@@ -1,0 +1,81 @@
+# Example Linux satellite configuration for a rooted Sonos Beam Gen2 (S31).
+# Keep all files on /jffs (read-write, noexec); the launcher copies the binary
+# to /dev at runtime with GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536.
+# Replace RFC 5737 addresses and placeholder paths for your household deployment.
+
+node:
+  node_id: "sat-sonos-beam-1"
+  board: "sonos-beam-gen2"
+  firmware_version: "0.1.0-linux.1"
+  language: "en-US"
+  full_duplex: true
+
+hub:
+  url: "wss://192.0.2.10:8443/ws/node"
+  token_env: "FAMILY_AGENT_NODE_TOKEN"
+  ca_cert_file: "/jffs/family-agent/certs/ca.crt"
+  client_cert_file: "/jffs/family-agent/certs/sat-sonos-beam-1.crt"
+  client_key_file: "/jffs/family-agent/certs/sat-sonos-beam-1.key"
+
+wake:
+  phrase: "Hey Agent"
+  model_path: "/jffs/family-agent/models/hey_agent.tflite"
+  tensor_arena_bytes: 65536
+  # 0..1 float probability or 1..255 quantized uint8 cutoff (0.981 -> 250).
+  probability_cutoff: 0.981
+  # Optional Stage-2 candidate cutoff (0 disables candidate claims).
+  candidate_cutoff: 145
+  sliding_window_size: 4
+  # Optional reviewed frame-cosine-v1 pronunciation bank:
+  # personal_bank_path: "/jffs/family-agent/models/personal.bin"
+  wake_probe: true
+  candidate_verify: true
+
+audio:
+  backend: "sonos_beam_gen2"
+  alsa_config_path: "/dev/shm/family_agent_asound.conf"
+  alsa_library_path: "/usr/lib/libasound.so.2"
+  # Stock sonos_mic_rx runs 4ch 48 kHz S32_LE and is decimated 3:1 to 16 kHz.
+  mic_device: "sonos_mic_rx"
+  mic_rate: 48000
+  mic_channels: 4
+  mic_period_frames: 768
+  mic_buffer_frames: 3072
+  # 8-ch UL2 capture (hw:0,5) carrying the 5 active drivers on channels 0,2,3,4,5.
+  ref_device: "family_agent_ref"
+  ref_rate: 16000
+  ref_channels: 8
+  ref_channel_map: [0, 2, 3, 4, 5]
+  afe_library_path: "/lib/libsveafe.so"
+  afe_model_path: "/opt/conf/afe-35-1.nnef.tgz"
+  # Streams 0..2 are selected MCWF voice beams; streams 3..4 are AEC-only (used for SNR).
+  afe_voice_channels: [0, 1, 2]
+  afe_snr_channels: [3, 4]
+  afe_output_scale: 1.0
+  # Optional fixed calibration offset (dB) when co-located in a multi-node acoustic group.
+  snr_offset_db: 0.0
+  micctl_device: "/dev/micctl"
+  micctl_proc_path: "/proc/driver/micctl"
+  auto_unmute_on_start: false
+
+playback:
+  backend: "sonos_audioclip"
+  info_url: "http://127.0.0.1:1400/info"
+  api_base_url: "https://127.0.0.1:1443/api/v1"
+  api_key: "family-agent-satellite"
+  app_id: "org.ha_family_agent.satellite"
+  stream_bind_addr: "127.0.0.1:0"
+  stream_public_host: "127.0.0.1"
+  cue_priority: "HIGH"
+  tts_priority: "HIGH"
+  announce_priority: "HIGH"
+  duck_during_capture: true
+  tts_gain: 1.0
+  cue_gain: 1.0
+  cues:
+    wake_ack: "/jffs/family-agent/cues/wake_ack.wav"
+    checking_device: "/jffs/family-agent/cues/checking_device.wav"
+    checking_info: "/jffs/family-agent/cues/checking_info.wav"
+
+led:
+  backend: "sonos_ledmgr_readonly"

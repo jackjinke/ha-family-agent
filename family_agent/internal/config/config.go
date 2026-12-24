@@ -167,6 +167,21 @@ type NodeConfig struct {
 	OccupancyEntity              string              `yaml:"occupancy_entity"`
 	AmbientMediaEntities         []string            `yaml:"ambient_media_entities"`
 	AmbientMediaInactiveSwitches []string            `yaml:"ambient_media_inactive_switches"`
+	Bootstrap                    *BootstrapConfig    `yaml:"bootstrap,omitempty"`
+}
+
+// BootstrapConfig configures optional hub-initiated SSH recovery for Linux satellites
+// whose OS lacks an ungated boot-time autostart hook.
+type BootstrapConfig struct {
+	SSHHost             string `yaml:"ssh_host"`
+	SSHPort             int    `yaml:"ssh_port"`
+	SSHUser             string `yaml:"ssh_user"`
+	SSHKeyFile          string `yaml:"ssh_key_file"`
+	SSHHostKeySHA256    string `yaml:"ssh_host_key_sha256"`
+	Command             string `yaml:"command"`
+	OfflineGraceSeconds int    `yaml:"offline_grace_seconds"`
+	MinRetrySeconds     int    `yaml:"min_retry_seconds"`
+	MaxRetrySeconds     int    `yaml:"max_retry_seconds"`
 }
 
 type QuietWindowConfig struct {

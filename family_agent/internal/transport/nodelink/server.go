@@ -42,8 +42,9 @@ type Server struct {
 	deps     Deps
 	upgrader websocket.Upgrader
 
-	mu    sync.Mutex
-	conns map[string]*nodeConn // node_id -> active connection
+	mu           sync.Mutex
+	conns        map[string]*nodeConn // node_id -> active connection
+	connWatchers map[string][]chan struct{}
 }
 
 func NewServer(deps Deps) *Server {
@@ -63,7 +64,48 @@ func NewServer(deps Deps) *Server {
 			WriteBufferSize: 16384,
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
-		conns: make(map[string]*nodeConn),
+		conns:        make(map[string]*nodeConn),
+		connWatchers: make(map[string][]chan struct{}),
+	}
+}
+
+// IsConnected reports whether nodeID currently holds an active nodelink WebSocket.
+func (s *Server) IsConnected(nodeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.conns[nodeID]
+	return c != nil
+}
+
+// SubscribeConnChanges returns a buffered channel notified whenever nodeID connects or disconnects.
+func (s *Server) SubscribeConnChanges(nodeID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.connWatchers[nodeID] = append(s.connWatchers[nodeID], ch)
+	s.mu.Unlock()
+	unsubscribe := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		list := s.connWatchers[nodeID]
+		for i, w := range list {
+			if w == ch {
+				s.connWatchers[nodeID] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(s.connWatchers[nodeID]) == 0 {
+			delete(s.connWatchers, nodeID)
+		}
+	}
+	return ch, unsubscribe
+}
+
+func (s *Server) notifyConnWatchersLocked(nodeID string) {
+	for _, ch := range s.connWatchers[nodeID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -169,6 +211,7 @@ func (s *Server) registerConn(c *nodeConn) {
 	prev := s.conns[c.profile.NodeID]
 	s.conns[c.profile.NodeID] = c
 	s.deps.Nodes.SetNodeOnline(c.profile.NodeID, true)
+	s.notifyConnWatchersLocked(c.profile.NodeID)
 	s.mu.Unlock()
 	if prev != nil {
 		prev.shutdown()
@@ -187,6 +230,7 @@ func (s *Server) unregisterConn(c *nodeConn) {
 		wentOffline = true
 		groupID = c.profile.AcousticGroupID
 		groupGen = s.deps.Nodes.GroupGeneration(groupID)
+		s.notifyConnWatchersLocked(c.profile.NodeID)
 	}
 	s.mu.Unlock()
 	if wentOffline && groupGen > 0 {

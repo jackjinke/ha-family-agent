@@ -47,6 +47,7 @@ One repository simultaneously serves **HAOS Supervisor** (`repository.yaml`), **
 | **Family Agent Hub** | `family_agent/` | Go Home Assistant Local Add-on: 6 deep core modules, declarative `haguard`, SQLite L0–L3 memory, scheduler, Responses API loop, and embedded HA Ingress UI | Prebuilt multi-arch Go container on HAOS (~25–45 MB RAM) |
 | **HA Integration** | `custom_components/ha_family_agent/` | Zero-dependency, non-Assist companion: authenticated HA WebSocket commands (`ws_api.py`) and runtime MCP options flow | Home Assistant Core (Python) |
 | **Satellite Firmware** | `firmware/` | Parameterized ESPHome board packages (Waveshare ESP32-S3-AUDIO-Board, Home Assistant Voice PE, and Seeed ReSpeaker XVF3800 + XIAO ESP32-S3) and C++ external components (`wake_audio_upload`, `proximity_wake`, `wake_heads`) | ESP32-S3 (`ESPHome`) |
+| **Linux Satellite** | `linux_satellite/` | Native Go + TFLite Micro `nodelink` voice satellite for Linux hosts and rooted smart speakers (Sonos Beam Gen2 S31 stock-OS coexistence with 5-driver `libsveafe` AEC/MCWF, chunked WAV `AudioClip` streaming/ducking/barge-in, and hub SSH recovery) | Linux (`aarch64` / `amd64`) |
 | **Wake-Word Toolkit** | `wakeword/` | Recipe-driven multi-persona TTS synthesis, streaming INT8 `microWakeWord` training, validation-only calibration, and fail-closed physical HIL evaluation/soak bench | Dev workstation (`uv` Python) |
 
 ## Deployment Model (Public Engine + Private Config)
@@ -82,6 +83,7 @@ Run all verification gates from the repository root:
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
 (cd family_agent && go vet ./... && go test -race ./...)
+(cd linux_satellite && go vet ./... && go test -race ./...)
 uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
 (cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
 ```

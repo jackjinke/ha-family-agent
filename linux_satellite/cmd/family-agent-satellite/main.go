@@ -1,0 +1,381 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/config"
+	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/hardware"
+	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/nodelink"
+	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
+	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/wake"
+)
+
+func main() {
+	cfgPath := flag.String("config", "", "Path to satellite YAML configuration file")
+	checkOnly := flag.Bool("check-config", false, "Validate configuration and exit")
+	probeAFE := flag.Duration("probe-afe", 0, "Run non-destructive live AFE/wake diagnostic for this duration (e.g. 5s) and exit")
+	probeClip := flag.String("probe-audioclip", "", "Play a local 16 kHz mono WAV through Sonos AudioClip and exit")
+	logLevel := flag.String("log-level", "info", "Log level: debug, info, warn, error")
+	flag.Parse()
+
+	configureLogging(*logLevel)
+	if *cfgPath == "" {
+		slog.Error("-config is required")
+		os.Exit(2)
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		slog.Error("load config failed", "error", err)
+		os.Exit(1)
+	}
+	if *checkOnly {
+		fmt.Printf("OK: node=%s board=%s audio=%s playback=%s\n",
+			cfg.Node.NodeID, cfg.Node.Board, cfg.Audio.Backend, cfg.Playback.Backend)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *probeClip != "" {
+		if err := runProbeAudioClip(ctx, cfg, *probeClip); err != nil {
+			slog.Error("probe-audioclip failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *probeAFE > 0 {
+		if err := runProbeAFE(ctx, cfg, *probeAFE); err != nil {
+			slog.Error("probe-afe failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if err := runDaemon(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("satellite exited with error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func configureLogging(level string) {
+	lvl := slog.LevelInfo
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
+}
+
+func openAudioSource(cfg config.AudioConfig) (hardware.AudioSource, error) {
+	switch cfg.Backend {
+	case "sonos_beam_gen2":
+		return hardware.NewSonosBeamSource(cfg)
+	case "wav":
+		return hardware.NewWAVSource(cfg.WAVPath, 256, true)
+	default:
+		return nil, fmt.Errorf("audio backend %q not implemented in this build", cfg.Backend)
+	}
+}
+
+func openPlaybackSink(cfg config.PlaybackConfig) (playback.Sink, error) {
+	cues, err := playback.LoadCues(cfg.Cues)
+	if err != nil {
+		return nil, err
+	}
+	switch cfg.Backend {
+	case "sonos_audioclip":
+		return playback.NewSonosAudioClipSink(playback.SonosAudioClipConfig{
+			InfoURL:          cfg.InfoURL,
+			APIBaseURL:       cfg.APIBaseURL,
+			APIKey:           cfg.APIKey,
+			AppID:            cfg.AppID,
+			PlayerID:         cfg.PlayerID,
+			StreamBindAddr:   cfg.StreamBindAddr,
+			StreamPublicHost: cfg.StreamPublicHost,
+			TTSGain:          cfg.TTSGain,
+			CueGain:          cfg.CueGain,
+			Cues:             cues,
+		})
+	case "noop":
+		return playback.NewNoopSink(cues), nil
+	default:
+		return nil, fmt.Errorf("unsupported playback backend %q", cfg.Backend)
+	}
+}
+
+func openWakeDetector(cfg config.WakeConfig, beams int) (*wake.MultiBeamDetector, error) {
+	if cfg.ModelPath == "" {
+		return nil, errors.New("wake.model_path is required")
+	}
+	var bank []byte
+	if cfg.PersonalBankPath != "" {
+		var err error
+		bank, err = os.ReadFile(cfg.PersonalBankPath)
+		if err != nil {
+			return nil, fmt.Errorf("read personal_bank_path %q: %w", cfg.PersonalBankPath, err)
+		}
+	}
+	backends := make([]wake.Backend, beams)
+	for i := range beams {
+		b, err := wake.NewTFLMBackendFromFile(cfg.ModelPath, cfg.TensorArenaBytes)
+		if err != nil {
+			for j := range i {
+				_ = backends[j].Close()
+			}
+			return nil, err
+		}
+		backends[i] = b
+	}
+	det, err := wake.NewMultiBeamDetector(
+		backends,
+		cfg.QuantizedCutoff(),
+		uint8(cfg.CandidateCutoff),
+		cfg.SlidingWindowSize,
+		bank,
+	)
+	if err != nil {
+		for _, b := range backends {
+			_ = b.Close()
+		}
+		return nil, err
+	}
+	return det, nil
+}
+
+func runProbeAudioClip(ctx context.Context, cfg config.Config, wavPath string) error {
+	raw, err := os.ReadFile(wavPath)
+	if err != nil {
+		return err
+	}
+	pcm, err := playback.ParsePCM16WAV(raw)
+	if err != nil {
+		return err
+	}
+	sink, err := openPlaybackSink(cfg.Playback)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sink.Close() }()
+
+	t0 := time.Now()
+	st, err := sink.StartStream(ctx, cfg.Playback.CuePriority, 100)
+	if err != nil {
+		return err
+	}
+	for off := 0; off < len(pcm); off += 3200 {
+		end := min(len(pcm), off+3200)
+		if err := st.WritePCM16(pcm[off:end]); err != nil {
+			return err
+		}
+	}
+	if err := st.Finish(ctx); err != nil {
+		return err
+	}
+	fmt.Printf("OK: played %d PCM bytes (%.2fs) via AudioClip in %dms\n",
+		len(pcm), float64(len(pcm))/float64(playback.BytesPerSec), time.Since(t0).Milliseconds())
+	return nil
+}
+
+func runProbeAFE(ctx context.Context, cfg config.Config, dur time.Duration) error {
+	src, err := openAudioSource(cfg.Audio)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	var det *wake.MultiBeamDetector
+	if cfg.Wake.ModelPath != "" {
+		det, err = openWakeDetector(cfg.Wake, src.BeamCount())
+		if err != nil {
+			return fmt.Errorf("open wake detector: %w", err)
+		}
+		defer func() { _ = det.Close() }()
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, dur)
+	defer cancel()
+
+	var (
+		frames        int
+		sumProcUS     uint64
+		maxProcUS     uint64
+		sumMic        [4]float64
+		sumRef        [5]float64
+		sumOut        [5]float64
+		peakOut       [5]float32
+		mutedFrames   int
+		wakeEvents    int
+		maxWakeProb   uint8
+		lastXruns     uint64
+	)
+	type statsProvider interface{ LastStats() hardware.BeamFrameStats }
+	sp, hasStats := src.(statsProvider)
+
+	for {
+		frame, err := src.ReadFrame(probeCtx)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+		frames++
+		if frame.Muted {
+			mutedFrames++
+		}
+		if hasStats {
+			st := sp.LastStats()
+			sumProcUS += st.AFEProcUS
+			if st.AFEProcUS > maxProcUS {
+				maxProcUS = st.AFEProcUS
+			}
+			lastXruns = st.Xruns
+			for i := range 4 {
+				sumMic[i] += float64(st.RawMicRMS[i])
+			}
+			for i := range 5 {
+				sumRef[i] += float64(st.RefRMS[i])
+				sumOut[i] += float64(st.AFEOutRMS[i])
+				if st.AFEOutPeak[i] > peakOut[i] {
+					peakOut[i] = st.AFEOutPeak[i]
+				}
+			}
+		}
+		if det != nil {
+			ev, hit, err := det.ProcessBeams(frame.VoiceBeams)
+			if err != nil {
+				return err
+			}
+			if hit {
+				wakeEvents++
+				if ev.Probability > maxWakeProb {
+					maxWakeProb = ev.Probability
+				}
+				slog.Info("probe wake event", "frame", frames, "beam", ev.BeamIndex,
+					"prob", ev.Probability, "candidate", ev.Candidate, "personal", ev.PersonalMatch)
+			}
+		}
+	}
+	if frames == 0 {
+		return errors.New("no frames captured")
+	}
+	fmt.Printf("PROBE_AFE frames=%d muted=%d xruns=%d avg_afe_us=%d max_afe_us=%d rtf=%.3f wake_events=%d max_wake_prob=%d\n",
+		frames, mutedFrames, lastXruns, sumProcUS/uint64(frames), maxProcUS,
+		float64(sumProcUS)/float64(uint64(frames)*16000), wakeEvents, maxWakeProb)
+	if hasStats {
+		fmt.Printf("  raw_mic_rms = [%.5f, %.5f, %.5f, %.5f]\n",
+			sumMic[0]/float64(frames), sumMic[1]/float64(frames), sumMic[2]/float64(frames), sumMic[3]/float64(frames))
+		fmt.Printf("  ref_drv_rms = [%.5f, %.5f, %.5f, %.5f, %.5f]\n",
+			sumRef[0]/float64(frames), sumRef[1]/float64(frames), sumRef[2]/float64(frames), sumRef[3]/float64(frames), sumRef[4]/float64(frames))
+		fmt.Printf("  afe_out_rms = [%.5f, %.5f, %.5f | aec_only: %.5f, %.5f]\n",
+			sumOut[0]/float64(frames), sumOut[1]/float64(frames), sumOut[2]/float64(frames), sumOut[3]/float64(frames), sumOut[4]/float64(frames))
+		fmt.Printf("  afe_out_pk  = [%.5f, %.5f, %.5f | aec_only: %.5f, %.5f]\n",
+			peakOut[0], peakOut[1], peakOut[2], peakOut[3], peakOut[4])
+	}
+	return nil
+}
+
+func runDaemon(ctx context.Context, cfg config.Config) error {
+	src, err := openAudioSource(cfg.Audio)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	sink, err := openPlaybackSink(cfg.Playback)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sink.Close() }()
+
+	var led hardware.LEDSink = hardware.NoopLEDSink{}
+	if cfg.LED.Backend == "sonos_ledmgr_readonly" {
+		led = hardware.NewSonosReadOnlyLEDSink("")
+	}
+	defer func() { _ = led.Close() }()
+
+	det, err := openWakeDetector(cfg.Wake, src.BeamCount())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = det.Close() }()
+
+	client, err := nodelink.NewClient(cfg, sink, led)
+	if err != nil {
+		return err
+	}
+
+	netCtx, cancelNet := context.WithCancel(ctx)
+	defer cancelNet()
+	netErrCh := make(chan error, 1)
+	go func() {
+		netErrCh <- client.Run(netCtx)
+	}()
+
+	slog.Info("family-agent Linux satellite running",
+		"node_id", cfg.Node.NodeID, "board", cfg.Node.Board,
+		"beams", src.BeamCount(), "local_cues", sink.LocalCues())
+
+	var (
+		wasMuted           bool
+		unmuteSettleFrames int
+	)
+	for {
+		frame, err := src.ReadFrame(ctx)
+		if err != nil {
+			cancelNet()
+			<-netErrCh
+			if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if frame.Muted {
+			client.FeedAudio(frame.VoiceBeams, frame.SNRPCM, true)
+			if !wasMuted {
+				det.Reset()
+				wasMuted = true
+			}
+			continue
+		}
+		if wasMuted {
+			wasMuted = false
+			unmuteSettleFrames = 12 // ~192 ms settle after physical mic unmute
+			det.Reset()
+		}
+		if unmuteSettleFrames > 0 {
+			unmuteSettleFrames--
+			continue
+		}
+		client.FeedAudio(frame.VoiceBeams, frame.SNRPCM, false)
+
+		// Run wake detection while idle, claiming (for candidate->confident promotion),
+		// or during full-duplex barge-in windows (PROCESSING / ANNOUNCING).
+		phase := client.Phase()
+		if phase == nodelink.PhaseIdle || phase == nodelink.PhaseClaiming || client.CanBargeIn() {
+			ev, hit, err := det.ProcessBeams(frame.VoiceBeams)
+			if err != nil {
+				slog.Error("wake detector error", "error", err)
+				det.Reset()
+				continue
+			}
+			if hit {
+				client.OnWake(ev)
+			}
+		}
+	}
+}

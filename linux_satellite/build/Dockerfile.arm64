@@ -1,0 +1,14 @@
+FROM ubuntu:22.04
+
+ARG GO_VERSION=1.26.2
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl git make python3 xz-utils \
+      gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fLsS "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /usr/local -xz
+
+ENV PATH="/usr/local/go/bin:${PATH}"
+WORKDIR /src

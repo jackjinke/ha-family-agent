@@ -319,15 +319,52 @@ func (n NodeConfig) validate() error {
 	if n.QuietHours.VolumePct < 0 || n.QuietHours.VolumePct > 100 {
 		return fmt.Errorf("quiet_hours.volume_pct must be between 0 and 100, got %d", n.QuietHours.VolumePct)
 	}
-	if n.QuietHours.Start == "" && n.QuietHours.End == "" {
+	if n.QuietHours.Start != "" || n.QuietHours.End != "" {
+		for _, clock := range [...]struct{ name, value string }{
+			{"start", n.QuietHours.Start}, {"end", n.QuietHours.End},
+		} {
+			if _, err := time.Parse("15:04", clock.value); err != nil || len(clock.value) != len("15:04") {
+				return fmt.Errorf("quiet_hours.%s must use HH:MM, got %q", clock.name, clock.value)
+			}
+		}
+	}
+	if n.Bootstrap != nil {
+		if err := n.Bootstrap.validate(); err != nil {
+			return fmt.Errorf("bootstrap: %w", err)
+		}
+	}
+	return nil
+}
+
+func (b *BootstrapConfig) validate() error {
+	host := strings.TrimSpace(b.SSHHost)
+	if host == "" {
+		if b.SSHPort != 0 || strings.TrimSpace(b.SSHUser) != "" || strings.TrimSpace(b.SSHKeyFile) != "" ||
+			strings.TrimSpace(b.SSHHostKeySHA256) != "" || strings.TrimSpace(b.Command) != "" {
+			return errors.New("ssh_host is required when bootstrap fields are set")
+		}
 		return nil
 	}
-	for _, clock := range [...]struct{ name, value string }{
-		{"start", n.QuietHours.Start}, {"end", n.QuietHours.End},
-	} {
-		if _, err := time.Parse("15:04", clock.value); err != nil || len(clock.value) != len("15:04") {
-			return fmt.Errorf("quiet_hours.%s must use HH:MM, got %q", clock.name, clock.value)
-		}
+	if b.SSHPort < 0 || b.SSHPort > 65535 {
+		return fmt.Errorf("ssh_port must be between 1 and 65535, got %d", b.SSHPort)
+	}
+	keyFile := strings.TrimSpace(b.SSHKeyFile)
+	if keyFile == "" || !filepath.IsAbs(keyFile) || strings.ContainsRune(keyFile, '\x00') {
+		return errors.New("ssh_key_file must be an absolute path")
+	}
+	fp := strings.TrimSpace(b.SSHHostKeySHA256)
+	if !strings.HasPrefix(fp, "SHA256:") || len(fp) <= len("SHA256:") {
+		return errors.New("ssh_host_key_sha256 must be a pinned SHA256:<base64> host key fingerprint")
+	}
+	if err := nonNegative(
+		numericField{"offline_grace_seconds", b.OfflineGraceSeconds},
+		numericField{"min_retry_seconds", b.MinRetrySeconds},
+		numericField{"max_retry_seconds", b.MaxRetrySeconds},
+	); err != nil {
+		return err
+	}
+	if b.MaxRetrySeconds > 0 && b.MinRetrySeconds > b.MaxRetrySeconds {
+		return fmt.Errorf("min_retry_seconds (%d) must not exceed max_retry_seconds (%d)", b.MinRetrySeconds, b.MaxRetrySeconds)
 	}
 	return nil
 }

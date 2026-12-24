@@ -51,6 +51,19 @@ nodes:
     #   - "media_player.living_tv"
     # ambient_media_inactive_switches:
     #   - "switch.living_tv_art_mode"
+    # Optional hub-initiated SSH bootstrap for rooted Linux satellites (e.g. Sonos Beam Gen2)
+    # whose OS lacks an ungated boot-time autostart hook. Uses a pinned host key fingerprint
+    # and a dedicated restricted authorized_keys command= key:
+    # bootstrap:
+    #   ssh_host: "192.0.2.50"
+    #   ssh_port: 22
+    #   ssh_user: "root"
+    #   ssh_key_file: "/config/certs/node_living_sofa-boot.key"
+    #   ssh_host_key_sha256: "SHA256:REPLACE_WITH_PINNED_HOST_KEY_FINGERPRINT"
+    #   command: "bootstrap"
+    #   offline_grace_seconds: 20
+    #   min_retry_seconds: 30
+    #   max_retry_seconds: 300
 
   - node_id: "node_living_dining"
     room_id: "living_room"

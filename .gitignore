@@ -16,6 +16,12 @@ __pycache__/
 .esphome/
 firmware/build/
 firmware/output/
+
+# Linux satellite native build caches & outputs
+linux_satellite/build/.tflm-build/
+linux_satellite/build/out/
+linux_satellite/internal/wake/native/lib/
+*.a
 # SQLite runtime state and sidecars
 *.db
 *.db-wal

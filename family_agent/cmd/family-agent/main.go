@@ -248,6 +248,11 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       2 * time.Minute,
 		}
+		if bs := nodelink.NewBootstrapper(nlServer, cfg.Nodes.Nodes); bs != nil {
+			workers.Go(func() {
+				bs.Run(workersCtx)
+			})
+		}
 	}
 
 	// Let requests finish during Shutdown; cancel them only if the grace period expires.
