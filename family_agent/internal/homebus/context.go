@@ -49,6 +49,26 @@ type SensorSnapshot struct {
 	Signature  string
 }
 
+// SnapshotEntity holds registry and state metadata for any live Home Assistant
+// entity, enabling zero-RPC filtered queries and HA UI entity validation.
+type SnapshotEntity struct {
+	EntityID       string
+	Domain         string
+	AreaID         string
+	AreaName       string
+	DeviceName     string
+	Name           string
+	Aliases        []string
+	DeviceClass    string
+	EntityCategory string
+	Platform       string
+	Hidden         bool
+	Disabled       bool
+	Unit           string
+	State          string
+	LastChanged    time.Time
+}
+
 // HomeSnapshot holds a point-in-time view of Home Assistant areas, node
 // placements, entities, and raw states (for household prompt templates).
 // Entity visibility and authorization are filtered downstream by HAGuard
@@ -60,6 +80,8 @@ type HomeSnapshot struct {
 	Controllable   []EntitySnapshot
 	Sensors        []SensorSnapshot
 	RawStates      map[string]EntityState
+	AllEntities    []SnapshotEntity
+	EntitiesByID   map[string]SnapshotEntity
 }
 
 // ResolveNodeArea resolves a node's live HA area from the snapshot, checking optional
@@ -219,12 +241,15 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 	}
 
 	var rawEntities []struct {
-		EntityID string   `json:"entity_id"`
-		DeviceID string   `json:"device_id"`
-		AreaID   string   `json:"area_id"`
-		Name     string   `json:"name"`
-		Aliases  []string `json:"aliases"`
-		Platform string   `json:"platform"`
+		EntityID       string   `json:"entity_id"`
+		DeviceID       string   `json:"device_id"`
+		AreaID         string   `json:"area_id"`
+		Name           string   `json:"name"`
+		Aliases        []string `json:"aliases"`
+		Platform       string   `json:"platform"`
+		EntityCategory string   `json:"entity_category"`
+		DisabledBy     *string  `json:"disabled_by"`
+		HiddenBy       *string  `json:"hidden_by"`
 	}
 	if err := socket.request("config/entity_registry/list", "", &rawEntities); err != nil {
 		return nil, err
@@ -294,10 +319,14 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 	}
 
 	type entMeta struct {
-		areaID     string
-		deviceName string
-		name       string
-		aliases    []string
+		areaID         string
+		deviceName     string
+		name           string
+		aliases        []string
+		platform       string
+		entityCategory string
+		disabled       bool
+		hidden         bool
 	}
 	entByID := make(map[string]entMeta, len(rawEntities))
 	for _, e := range rawEntities {
@@ -307,14 +336,20 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 			aid = dev.areaID
 		}
 		entByID[e.EntityID] = entMeta{
-			areaID:     aid,
-			deviceName: dev.name,
-			name:       strings.TrimSpace(e.Name),
-			aliases:    e.Aliases,
+			areaID:         aid,
+			deviceName:     dev.name,
+			name:           strings.TrimSpace(e.Name),
+			aliases:        e.Aliases,
+			platform:       strings.TrimSpace(e.Platform),
+			entityCategory: strings.TrimSpace(e.EntityCategory),
+			disabled:       e.DisabledBy != nil && strings.TrimSpace(*e.DisabledBy) != "",
+			hidden:         e.HiddenBy != nil && strings.TrimSpace(*e.HiddenBy) != "",
 		}
 	}
 
 	rawStates := make(map[string]EntityState, len(states))
+	allEntities := make([]SnapshotEntity, 0, len(states))
+	entitiesByID := make(map[string]SnapshotEntity, len(states))
 	controllable := make([]EntitySnapshot, 0, len(states))
 	sensors := make([]SensorSnapshot, 0, len(states)/2)
 
@@ -335,6 +370,29 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		if name == "" {
 			name = st.EntityID
 		}
+		dc, _ := st.Attributes["device_class"].(string)
+		unit, _ := st.Attributes["unit_of_measurement"].(string)
+		aliases := slices.Clone(meta.aliases)
+		slices.Sort(aliases)
+		se := SnapshotEntity{
+			EntityID:       st.EntityID,
+			Domain:         dom,
+			AreaID:         area.AreaID,
+			AreaName:       areaName,
+			DeviceName:     cleanSpaces(meta.deviceName),
+			Name:           name,
+			Aliases:        aliases,
+			DeviceClass:    strings.TrimSpace(dc),
+			EntityCategory: meta.entityCategory,
+			Platform:       meta.platform,
+			Hidden:         meta.hidden,
+			Disabled:       meta.disabled,
+			Unit:           unit,
+			State:          st.State,
+			LastChanged:    st.LastChanged,
+		}
+		allEntities = append(allEntities, se)
+		entitiesByID[st.EntityID] = se
 
 		if dom == "sensor" || dom == "binary_sensor" {
 			devName := cleanSpaces(meta.deviceName)
@@ -369,8 +427,6 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		}
 
 		staticMeta, liveExtras := formatEntityAttributes(dom, st)
-		aliases := slices.Clone(meta.aliases)
-		slices.Sort(aliases)
 		sig := st.State
 		if liveExtras != "" {
 			sig += " " + liveExtras
@@ -405,6 +461,13 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		return strings.Compare(a.EntityID, c.EntityID)
 	})
 
+	slices.SortFunc(allEntities, func(a, c SnapshotEntity) int {
+		if a.AreaName != c.AreaName {
+			return strings.Compare(a.AreaName, c.AreaName)
+		}
+		return strings.Compare(a.EntityID, c.EntityID)
+	})
+
 	return &HomeSnapshot{
 		CapturedAt:     time.Now(),
 		Areas:          areas,
@@ -412,6 +475,8 @@ func (b *SupervisorBus) fetchHomeSnapshot(ctx context.Context) (*HomeSnapshot, e
 		Controllable:   controllable,
 		Sensors:        sensors,
 		RawStates:      rawStates,
+		AllEntities:    allEntities,
+		EntitiesByID:   entitiesByID,
 	}, nil
 }
 
@@ -452,6 +517,19 @@ func formatEntityAttributes(dom string, st EntityState) (staticMeta string, live
 	case "select":
 		if opts := stringSliceAttr(st.Attributes["options"]); len(opts) > 0 {
 			stat = append(stat, "opts="+strings.Join(opts, "/"))
+		}
+	case "humidifier":
+		if hum, ok := asFloat(st.Attributes["humidity"]); ok {
+			live = append(live, fmt.Sprintf("set=%g%%", hum))
+		}
+		if cur, ok := asFloat(st.Attributes["current_humidity"]); ok {
+			live = append(live, fmt.Sprintf("cur=%g%%", cur))
+		}
+		if mode, ok := st.Attributes["mode"].(string); ok && mode != "" {
+			live = append(live, "mode="+mode)
+		}
+		if modes := stringSliceAttr(st.Attributes["available_modes"]); len(modes) > 0 {
+			stat = append(stat, "modes="+strings.Join(modes, "/"))
 		}
 	case "number":
 		mn, okMin := asFloat(st.Attributes["min"])

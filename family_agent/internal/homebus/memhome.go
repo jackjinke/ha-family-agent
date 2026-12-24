@@ -42,6 +42,7 @@ type MemHome struct {
 	notifications []Notification
 	subs          map[*memSubscription]struct{}
 	snapshot      *HomeSnapshot
+	history       map[string][]HistoryPoint
 }
 
 func NewMemHome() *MemHome { return &MemHome{} }
@@ -70,6 +71,40 @@ func (m *MemHome) HomeSnapshot(_ context.Context, _ time.Duration) (*HomeSnapsho
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.snapshot, nil
+}
+
+// SetHistory configures synthetic history points returned by GetHistory in offline tests.
+func (m *MemHome) SetHistory(entityID string, points []HistoryPoint) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.history == nil {
+		m.history = make(map[string][]HistoryPoint)
+	}
+	m.history[entityID] = slices.Clone(points)
+}
+
+// GetHistory returns configured test history filtered to [start, end].
+func (m *MemHome) GetHistory(_ context.Context, entityIDs []string, start, end time.Time) (map[string][]HistoryPoint, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string][]HistoryPoint, len(entityIDs))
+	for _, id := range entityIDs {
+		pts := m.history[id]
+		if len(pts) == 0 {
+			continue
+		}
+		var kept []HistoryPoint
+		for _, p := range pts {
+			if (!start.IsZero() && p.LastChanged.Before(start)) || (!end.IsZero() && p.LastChanged.After(end)) {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) > 0 {
+			out[id] = kept
+		}
+	}
+	return out, nil
 }
 
 // SetServiceHook changes the hook for subsequent CallService attempts. Hooks

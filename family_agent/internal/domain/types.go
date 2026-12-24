@@ -23,6 +23,13 @@ func (r Role) Valid() bool {
 	}
 }
 
+type NodeChannel string
+
+const (
+	ChannelSatellite NodeChannel = "satellite"
+	ChannelHAUI      NodeChannel = "ha_ui"
+)
+
 type PrivacyLevel string
 
 const (
@@ -124,6 +131,7 @@ func (w QuietWindow) IsActive(localNow time.Time) bool {
 
 // NodeProfile describes spatial placement, acoustic grouping, privacy ceiling, and pacing defaults, not speaker authority.
 type NodeProfile struct {
+	Channel                      NodeChannel
 	VerifyWakeSpeaker            bool
 	NodeID                       string
 	HAMAC                        string // Optional Wi-Fi/Ethernet MAC for collision-free HA device area sync.
@@ -139,6 +147,12 @@ type NodeProfile struct {
 	AmbientMediaEntities         []string
 
 	AmbientMediaInactiveSwitches []string
+}
+
+// IsHAUI reports whether the turn originates from an authenticated Home Assistant UI session
+// rather than a physical room-bound voice satellite.
+func (n NodeProfile) IsHAUI() bool {
+	return n.Channel == ChannelHAUI
 }
 
 // WriteAuthority is derived by the server from the identity and node and constrains memory mutations.

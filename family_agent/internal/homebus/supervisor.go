@@ -74,6 +74,54 @@ func (b *SupervisorBus) ListStates(ctx context.Context) ([]EntityState, error) {
 	return states, nil
 }
 
+// GetHistory fetches minimal state-change history for the requested entities over [start, end].
+func (b *SupervisorBus) GetHistory(ctx context.Context, entityIDs []string, start, end time.Time) (map[string][]HistoryPoint, error) {
+	if len(entityIDs) == 0 {
+		return map[string][]HistoryPoint{}, nil
+	}
+	q := url.Values{}
+	q.Set("filter_entity_id", strings.Join(entityIDs, ","))
+	if !end.IsZero() {
+		q.Set("end_time", end.UTC().Format(time.RFC3339))
+	}
+	q.Set("minimal_response", "1")
+	q.Set("no_attributes", "1")
+	path := "/history/period/" + url.PathEscape(start.UTC().Format(time.RFC3339)) + "?" + q.Encode()
+
+	callCtx, cancel := context.WithTimeout(ctx, serviceCallTimeout)
+	defer cancel()
+
+	var raw [][]struct {
+		EntityID    string    `json:"entity_id"`
+		State       string    `json:"state"`
+		LastChanged time.Time `json:"last_changed"`
+		LastUpdated time.Time `json:"last_updated"`
+	}
+	if _, err := b.rest(callCtx, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]HistoryPoint, len(raw))
+	for _, series := range raw {
+		if len(series) == 0 {
+			continue
+		}
+		eid := strings.TrimSpace(series[0].EntityID)
+		if eid == "" {
+			continue
+		}
+		pts := make([]HistoryPoint, 0, len(series))
+		for _, item := range series {
+			ts := item.LastChanged
+			if ts.IsZero() {
+				ts = item.LastUpdated
+			}
+			pts = append(pts, HistoryPoint{State: item.State, LastChanged: ts})
+		}
+		out[eid] = pts
+	}
+	return out, nil
+}
+
 func serviceCallData(call ServiceCall) (map[string]any, error) {
 	if !validSlug(call.Domain) || !validSlug(call.Service) {
 		return nil, fmt.Errorf("invalid Home Assistant service %q.%q", call.Domain, call.Service)

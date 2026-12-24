@@ -19,6 +19,7 @@ with pytest.MonkeyPatch.context() as import_path:
     from custom_components.ha_family_agent.hub_client import HubClient, HubError, iter_sse_events
     from custom_components.ha_family_agent.ws_api import (
         async_build_user_profile,
+        async_chat_turn,
         async_enroll_user_voiceprint,
     )
 
@@ -316,5 +317,75 @@ def test_user_scoped_profile_and_voiceprint_isolation():
             assert res["member_id"] == "member_a" and res["id"] == 12
             prof2 = await async_build_user_profile(client, "ha-user-a")
             assert prof2["voiceprints"]["count"] == 2
+
+    asyncio.run(exercise())
+
+
+def test_authenticated_chat_turn_streams_clauses_and_preserves_continuation():
+    async def exercise():
+        seen_payloads = []
+        app = web.Application()
+
+        async def stream(request):
+            payload = await request.json()
+            seen_payloads.append(payload)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            if payload["transcript"] == "trigger-error":
+                await response.write(b'event: error\ndata: {"error":"upstream unavailable"}\n\n')
+                await response.write_eof()
+                return response
+            await response.write(b'event: placeholder\ndata: {"key":"checking","text":"Checking..."}\n\n')
+            await response.write(b'event: tool_started\ndata: {"tool_name":"ha_state"}\n\n')
+            if not payload["continuation_verified"]:
+                await response.write(b'event: text_clause\ndata: {"text":"The living room is 24C."}\n\n')
+                await response.write(b'event: text_clause\ndata: {"text":"Which other room?"}\n\n')
+                await response.write(b'event: continue_conversation\ndata: {"continue":true}\n\n')
+                done = {"turn_id": "turn-1", "hub_conversation_id": "conv-hub-1", "status": "success"}
+            else:
+                await response.write(b'event: text_clause\ndata: {"text":"\xe5\x8d\xa7\xe5\xae\xa4\x32\x33\xe5\xba\xa6\xe3\x80\x82"}\n\n')
+                await response.write(b'event: text_clause\ndata: {"text":"\xe6\xb9\xbf\xe5\xba\xa6\x34\x35\x25\xe3\x80\x82"}\n\n')
+                await response.write(b'event: continue_conversation\ndata: {"continue":false}\n\n')
+                done = {"turn_id": "turn-2", "hub_conversation_id": "conv-hub-1", "status": "success"}
+            await response.write(f"event: generation_done\ndata: {json.dumps(done)}\n\n".encode())
+            await response.write_eof()
+            return response
+
+        app.add_routes([web.post("/api/v1/turn/stream", stream)])
+        async with TestServer(app) as server, ClientSession() as session:
+            client = HubClient(session, str(server.make_url("/")), "fixture-token", request_timeout=5)
+
+            with pytest.raises(HubError, match="Authenticated Home Assistant user"):
+                await async_chat_turn(client, "", "Hello")
+            with pytest.raises(HubError, match="empty"):
+                await async_chat_turn(client, "ha-user-a", "   ")
+            assert seen_payloads == []
+
+            first = await async_chat_turn(client, "ha-user-a", "How warm is it?")
+            assert first["conversation_id"]
+            assert first["hub_conversation_id"] == "conv-hub-1"
+            assert first["turn_id"] == "turn-1"
+            assert first["speech"] == "The living room is 24C. Which other room?"
+            assert first["continue_conversation"] is True
+            assert seen_payloads[0] == {
+                "ha_conversation_id": first["conversation_id"],
+                "ha_user_id": "ha-user-a",
+                "continuation_verified": False,
+                "transcript": "How warm is it?",
+            }
+
+            follow = await async_chat_turn(client, "ha-user-a", "Bedroom", conversation_id=first["conversation_id"])
+            assert follow["conversation_id"] == first["conversation_id"]
+            assert follow["speech"] == "卧室23度。湿度45%。"
+            assert follow["continue_conversation"] is False
+            assert seen_payloads[1] == {
+                "ha_conversation_id": first["conversation_id"],
+                "ha_user_id": "ha-user-a",
+                "continuation_verified": True,
+                "transcript": "Bedroom",
+            }
+
+            with pytest.raises(HubError, match="upstream unavailable"):
+                await async_chat_turn(client, "ha-user-a", "trigger-error", conversation_id=first["conversation_id"])
 
     asyncio.run(exercise())

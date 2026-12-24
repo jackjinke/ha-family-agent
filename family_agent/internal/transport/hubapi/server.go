@@ -222,7 +222,7 @@ func (s *Server) turnStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// An authenticated HA UI chat has no physical room and cannot establish member presence.
-	profile := domain.NodeProfile{PrivacyLevel: domain.PrivacyPublic, DefaultSpeechPace: "normal"}
+	profile := domain.NodeProfile{Channel: domain.ChannelHAUI, PrivacyLevel: domain.PrivacyPublic, DefaultSpeechPace: "normal"}
 	turnCtx, cancelTurn := context.WithCancel(r.Context())
 	defer cancelTurn()
 	speaker := s.deps.Identity.Resolve(turnCtx, identity.IdentityInput{Node: profile, HAUserID: haUserID, TurnID: turnID})

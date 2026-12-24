@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from typing import Any
+import uuid
 
 from .const import DOMAIN
 from .hub_client import HubClient, HubError
@@ -111,6 +112,72 @@ async def async_build_user_profile(client: HubClient, ha_user_id: str) -> dict[s
     }
 
 
+def _join_clauses(clauses: list[str]) -> str:
+    out: list[str] = []
+    for clause in clauses:
+        text = clause.strip()
+        if not text:
+            continue
+        if out and ord(out[-1][-1]) < 128 and ord(text[0]) < 128:
+            out.append(" ")
+        out.append(text)
+    return "".join(out)
+
+
+async def async_chat_turn(
+    client: HubClient,
+    ha_user_id: str,
+    text: str,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """Run an authenticated text chat turn via the hub's streaming turn endpoint."""
+    uid = (ha_user_id or "").strip()
+    if not uid:
+        raise HubError("Authenticated Home Assistant user is required")
+    transcript = (text or "").strip()
+    if not transcript:
+        raise HubError("Chat text must not be empty")
+
+    supplied_conv_id = (conversation_id or "").strip()
+    conv_id = supplied_conv_id or uuid.uuid4().hex
+    payload = {
+        "ha_conversation_id": conv_id,
+        "ha_user_id": uid,
+        "continuation_verified": bool(supplied_conv_id),
+        "transcript": transcript,
+    }
+
+    clauses: list[str] = []
+    turn_id = ""
+    hub_conversation_id = ""
+    continue_conversation = False
+    status = ""
+    async for event, data in client.stream_turn(payload):
+        if event == "text_clause":
+            chunk = data.get("text")
+            if isinstance(chunk, str) and chunk:
+                clauses.append(chunk)
+        elif event == "continue_conversation":
+            continue_conversation = bool(data.get("continue"))
+        elif event == "generation_done":
+            turn_id = str(data.get("turn_id") or "")
+            hub_conversation_id = str(data.get("hub_conversation_id") or "")
+            status = str(data.get("status") or "")
+        elif event == "error":
+            raise HubError(str(data.get("error") or "Hub turn failed"))
+
+    if status and status != "success" and not clauses:
+        raise HubError(f"Hub turn ended with status {status}")
+
+    return {
+        "conversation_id": conv_id,
+        "hub_conversation_id": hub_conversation_id,
+        "turn_id": turn_id,
+        "speech": _join_clauses(clauses),
+        "continue_conversation": continue_conversation,
+    }
+
+
 async def async_enroll_user_voiceprint(
     client: HubClient, ha_user_id: str, wav_bytes: bytes, source_artifact: str = "ha-dashboard"
 ) -> dict[str, Any]:
@@ -170,6 +237,26 @@ def async_register_ws(hass: Any) -> None:
         except (ValueError, HubError) as err:
             connection.send_error(msg["id"], "enroll_failed", str(err))
 
+    @websocket_api.websocket_command({
+        vol.Required("type"): "ha_family_agent/chat",
+        vol.Required("text"): str,
+        vol.Optional("conversation_id"): vol.Any(str, None),
+    })
+    @websocket_api.async_response
+    async def ws_chat(hass_obj: Any, connection: Any, msg: dict[str, Any]) -> None:
+        uid = getattr(connection.user, "id", "") if connection.user else ""
+        try:
+            result = await async_chat_turn(
+                _get_client(hass_obj),
+                uid,
+                msg["text"],
+                msg.get("conversation_id"),
+            )
+            connection.send_result(msg["id"], result)
+        except HubError as err:
+            connection.send_error(msg["id"], "chat_failed", str(err))
+
     websocket_api.async_register_command(hass, ws_profile)
     websocket_api.async_register_command(hass, ws_enroll)
+    websocket_api.async_register_command(hass, ws_chat)
     hass.data[key] = True

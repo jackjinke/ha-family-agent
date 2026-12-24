@@ -239,6 +239,32 @@ type HAPolicyConfig struct {
 	EntityRules                  map[string]EntityRuleConfig        `yaml:"entity_rules"`
 	ApprovedScripts              map[string]ApprovedScriptConfig    `yaml:"approved_scripts"`
 	RoleOverrides                map[domain.Role]RoleOverrideConfig `yaml:"role_overrides"`
+	ExtraCategories              map[string]ExtraCategoryConfig     `yaml:"extra_categories"`
+	HAUIPolicy                   *HAUIPolicyConfig                  `yaml:"ha_ui_policy"`
+}
+
+// ExtraCategoryConfig declares a named on-demand read-only query bucket for
+// ha_query_extra without adding per-turn prompt tokens.
+type ExtraCategoryConfig struct {
+	Description             string   `yaml:"description"`
+	Domains                 []string `yaml:"domains"`
+	DeviceClasses           []string `yaml:"device_classes"`
+	Entities                []string `yaml:"entities"`
+	EntityPatterns          []string `yaml:"entity_patterns"`
+	ExcludePatterns         []string `yaml:"exclude_patterns"`
+	ExcludeEntityCategories []string `yaml:"exclude_entity_categories"`
+	ExcludeStates           []string `yaml:"exclude_states"`
+	IncludeAttributes       []string `yaml:"include_attributes"`
+}
+
+// HAUIPolicyConfig configures expanded permissions for authenticated adult/senior
+// Home Assistant UI sessions (NodeChannel == ha_ui) while preserving hard rails.
+type HAUIPolicyConfig struct {
+	BypassSatelliteRoomScope bool                `yaml:"bypass_satellite_room_scope"`
+	AllowValidEntityControl  bool                `yaml:"allow_valid_entity_control"`
+	DeniedWriteDomains       []string            `yaml:"denied_write_domains"`
+	DeniedWritePatterns      []string            `yaml:"denied_write_patterns"`
+	AllowedServicesByDomain  map[string][]string `yaml:"allowed_services_by_domain"`
 }
 
 type DomainRuleConfig struct {

@@ -32,6 +32,8 @@ func HasPrivateTurnFloor(ctx context.Context) bool {
 
 const (
 	toolGetState       = "ha_get_state"
+	toolQueryExtra     = "ha_query_extra"
+	toolGetHistory     = "ha_get_history"
 	toolCallService    = "ha_call_service"
 	toolRunScript      = "ha_run_approved_script"
 	toolMemorySave     = "memory_save"
@@ -43,10 +45,16 @@ const (
 )
 
 var builtinDefs = [...]ToolDef{
-	builtinDef(toolGetState, "Read the state of an exposed Home Assistant entity, list exposed entities in an area (by area_id or area name such as a room name), or list all exposed household entities with empty arguments.", "checking_device", LatencyNormal, `[]`, `{
+	builtinDef(toolGetState, "Read detailed live attributes of ONE specific entity_id. NEVER call before ha_call_service or for routine status checks — core controllable devices and room sensors are already 100% complete in your context.", "checking_device", LatencyNormal, `[]`, `{
 		"entity_id":{"type":"string"}, "area_id":{"type":"string"}
 	}`),
-	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Put entity IDs in top-level entity_ids (never inside data). Pick entity IDs directly from Exposed Home Entities when listed; call ha_get_state only if missing or checking live state.", "checking_device", LatencyFast, `["domain","service","entity_ids"]`, `{
+	builtinDef(toolQueryExtra, "Query read-only household info intentionally omitted from context. NEVER call for lights, climate, fans/purifiers, humidifiers, fireplace, approved windows/curtains, vacuum basic status, or core room temperature/humidity/air quality — those are ALREADY 100% complete in context. Omit `query` for named read-only categories (they are already compact); only pass a short keyword in `query` for `controllable_other` or when narrowing a truncated list.", "checking_info", LatencyFast, `["category"]`, `{
+		"category":{"type":"string"}, "area":{"type":"string"}, "query":{"type":"string"}
+	}`),
+	builtinDef(toolGetHistory, "Query compressed historical state changes, durations, and min/max values for 1-6 entities over the past N hours (default 24, max 168). ONLY call when the user explicitly asks about past events, trends, or timestamps.", "checking_info", LatencyNormal, `["entity_ids"]`, `{
+		"entity_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6}, "hours":{"type":"number","minimum":0.25,"maximum":168}
+	}`),
+	builtinDef(toolCallService, "Actuate explicitly targeted Home Assistant entities. Put entity IDs in top-level entity_ids (never inside data). Pick entity IDs directly from your controllable catalog in context without calling ha_get_state or ha_query_extra first.", "checking_device", LatencyFast, `["domain","service","entity_ids"]`, `{
 		"domain":{"type":"string"}, "service":{"type":"string"}, "entity_ids":{"type":"array","items":{"type":"string"},"minItems":1}, "data":{"type":"object"}
 	}`),
 	builtinDef(toolRunScript, "Run an approved Home Assistant script after validating its arguments.", "checking_device", LatencyFast, `["script_name","arguments"]`, `{
@@ -171,13 +179,19 @@ func (r *DefaultRegistry) HomeSnapshot(ctx context.Context, maxAge time.Duration
 // FilterHomeSnapshotForNode narrows a HomeSnapshot's controllable catalog to
 // entities permitted for the resolved node location under HAGuard policy.
 func (r *DefaultRegistry) FilterHomeSnapshotForNode(node domain.NodeProfile, snap *homebus.HomeSnapshot) *homebus.HomeSnapshot {
+	return r.FilterHomeSnapshotForRole(node, "", snap)
+}
+
+// FilterHomeSnapshotForRole narrows a HomeSnapshot's controllable catalog to
+// entities permitted for the resolved node and speaker role under HAGuard policy.
+func (r *DefaultRegistry) FilterHomeSnapshotForRole(node domain.NodeProfile, role domain.Role, snap *homebus.HomeSnapshot) *homebus.HomeSnapshot {
 	if snap == nil || r.guard == nil {
 		return snap
 	}
 	filtered := make([]homebus.EntitySnapshot, 0, len(snap.Controllable))
 	changed := false
 	for _, e := range snap.Controllable {
-		if r.guard.AllowsSnapshotEntity(node, e.EntityID, e.AreaID) {
+		if r.guard.AllowsSnapshotEntityForRole(node, role, e.EntityID, e.AreaID) {
 			filtered = append(filtered, e)
 		} else {
 			changed = true
@@ -196,6 +210,43 @@ func (r *DefaultRegistry) Definitions(node domain.NodeProfile, policy domain.Pol
 		switch def.Name {
 		case toolGetState:
 			if r.bus == nil || r.guard == nil {
+				continue
+			}
+		case toolQueryExtra:
+			if r.bus == nil || r.guard == nil || policy.ToolRole == domain.RoleChild {
+				continue
+			}
+			cats := r.guard.extraCategoryNames()
+			allowOther := r.guard.canControlValidEntity(node, policy.ToolRole)
+			if len(cats) == 0 && !allowOther {
+				continue
+			}
+			enumVals := slices.Clone(cats)
+			var desc strings.Builder
+			desc.WriteString(def.Description)
+			desc.WriteString("\nCategories:")
+			for _, c := range cats {
+				if d := r.guard.extraCategoryDescription(c); d != "" {
+					fmt.Fprintf(&desc, "\n- %s: %s", c, d)
+				} else {
+					fmt.Fprintf(&desc, "\n- %s", c)
+				}
+			}
+			if allowOther {
+				enumVals = append(enumVals, extraCategoryControllableOther)
+				desc.WriteString("\n- controllable_other: Discover valid non-catalog controllable entities in HA UI before actuating them with ha_call_service (covers/locks/config entities remain blocked).")
+			}
+			def.Description = desc.String()
+			enumJSON, _ := json.Marshal(enumVals)
+			def.Parameters = json.RawMessage(`{"type":"object","properties":{"category":{"type":"string","enum":` + string(enumJSON) + `},"area":{"type":"string"},"query":{"type":"string"}},"required":["category"],"additionalProperties":false}`)
+		case toolGetHistory:
+			if r.bus == nil || r.guard == nil || !unrestrictedRole(policy.ToolRole) {
+				continue
+			}
+			type historyBus interface {
+				GetHistory(context.Context, []string, time.Time, time.Time) (map[string][]homebus.HistoryPoint, error)
+			}
+			if _, ok := r.bus.(historyBus); !ok {
 				continue
 			}
 		case toolCallService:
@@ -496,7 +547,11 @@ func jsonResult(ruleID string, output any) ToolResult {
 func (r *DefaultRegistry) executeBuiltin(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, call ToolCall) ToolResult {
 	switch call.Name {
 	case toolGetState:
-		return r.getState(ctx, node, call.Arguments)
+		return r.getState(ctx, node, speaker, call.Arguments)
+	case toolQueryExtra:
+		return r.queryExtra(ctx, node, speaker, call.Arguments)
+	case toolGetHistory:
+		return r.getHistory(ctx, node, speaker, call.Arguments)
 	case toolMemorySave:
 		return r.saveMemory(ctx, node, speaker, call.Arguments)
 	case toolMemoryForget:
@@ -550,7 +605,7 @@ func (r *DefaultRegistry) executeMCP(ctx context.Context, role domain.Role, call
 	return deniedResult("deny.tool_unavailable", "This tool is not available to the speaker.")
 }
 
-func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile, raw json.RawMessage) ToolResult {
+func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile, speaker domain.SpeakerContext, raw json.RawMessage) ToolResult {
 	if r.bus == nil || r.guard == nil {
 		return deniedResult("deny.home_assistant_unavailable", "Home Assistant state is unavailable.")
 	}
@@ -561,12 +616,20 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	if err := optionalObject(raw, &args); err != nil {
 		return invalidArgs(err)
 	}
+	role := speaker.Policy.ToolRole
+	bypass := r.guard.bypassesRoomScope(node, role)
 	area := areaMembership{bus: r.bus, id: nodeRoomID(node)}
 	if args.EntityID != "" {
 		if args.AreaID != "" {
 			return invalidArgs(errors.New("specify entity_id or area_id, not both"))
 		}
-		if !r.guard.IsExposed(args.EntityID) {
+		snap := r.rawHomeSnapshot(ctx, 15*time.Second)
+		se, known := lookupSnapshotEntity(snap, args.EntityID)
+		readable := r.guard.IsExposed(args.EntityID)
+		if !readable {
+			readable = r.guard.allowsHistoryRead(ctx, node, role, args.EntityID, se, known)
+		}
+		if !readable {
 			return deniedResult("deny.entity_not_exposed", "This entity is not available.")
 		}
 		state, found, err := r.bus.GetState(ctx, args.EntityID)
@@ -576,7 +639,7 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 		if !found || state.EntityID != args.EntityID {
 			return deniedResult("deny.entity_not_exposed", "This entity is not available.")
 		}
-		if !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
+		if !bypass && r.guard.IsExposed(args.EntityID) && !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
 			return deniedResult("deny.room_not_allowed", "This entity is not available from the current room.")
 		}
 		return jsonResult("allow.ha_get_state", state)
@@ -590,7 +653,7 @@ func (r *DefaultRegistry) getState(ctx context.Context, node domain.NodeProfile,
 	}
 	out := make([]homebus.EntityState, 0, len(states))
 	for _, state := range states {
-		if !r.guard.IsExposed(state.EntityID) || !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area) {
+		if !r.guard.IsExposed(state.EntityID) || (!bypass && !r.guard.allowsStateRead(ctx, node, state.EntityID, state.AreaID, &area)) {
 			continue
 		}
 		out = append(out, compactEntityState(state))

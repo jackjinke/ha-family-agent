@@ -32,6 +32,8 @@ type HAGuard struct {
 	entityRules     map[string]entityRule
 	roleRules       map[domain.Role]config.RoleOverrideConfig
 	scripts         map[string]approvedScript
+	extraCategories map[string]compiledExtraCategory
+	haUI            compiledHAUIPolicy
 }
 
 type domainRule struct {
@@ -132,6 +134,7 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 		entityRules:     make(map[string]entityRule, len(policy.EntityRules)),
 		roleRules:       make(map[domain.Role]config.RoleOverrideConfig, len(policy.RoleOverrides)),
 		scripts:         make(map[string]approvedScript, len(policy.ApprovedScripts)),
+		extraCategories: make(map[string]compiledExtraCategory, len(policy.ExtraCategories)),
 	}
 	for _, d := range [...]string{"lock", "cover", "camera", "alarm_control_panel", "hassio", "update"} {
 		g.denied[d] = struct{}{}
@@ -290,6 +293,23 @@ func NewHAGuard(policy config.HAPolicyConfig, bus homebus.Bus) (*HAGuard, error)
 		}
 
 	}
+	for name, rawCat := range policy.ExtraCategories {
+		if !haSlug(name) || name == extraCategoryControllableOther {
+			return nil, fmt.Errorf("extra_categories[%q]: invalid or reserved category name", name)
+		}
+		compiled, err := compileExtraCategory(name, rawCat)
+		if err != nil {
+			return nil, err
+		}
+		g.extraCategories[name] = compiled
+	}
+	if policy.HAUIPolicy != nil {
+		compiled, err := compileHAUIPolicy(policy.HAUIPolicy, g.denied)
+		if err != nil {
+			return nil, err
+		}
+		g.haUI = compiled
+	}
 	return g, nil
 }
 
@@ -445,12 +465,16 @@ func (g *HAGuard) hasServiceCalls(node domain.NodeProfile, role domain.Role) boo
 			return false
 		}
 	}
+	if g.canControlValidEntity(node, role) && len(g.haUI.allowedServicesByDomain) > 0 {
+		return true
+	}
+	bypass := g.bypassesRoomScope(node, role)
 	inherit := unrestrictedRole(role)
 	for d, rule := range g.domainRules {
 		if d == "script" || g.deniesDomain(d) {
 			continue
 		}
-		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
+		if !bypass && checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
 			continue
 		}
 		for _, service := range rule.services {
@@ -465,27 +489,34 @@ func (g *HAGuard) hasServiceCalls(node domain.NodeProfile, role domain.Role) boo
 // AllowsSnapshotEntity reports whether a policy-exposed controllable entity should be
 // visible to the given node in HomeSnapshot prompt assembly.
 func (g *HAGuard) AllowsSnapshotEntity(node domain.NodeProfile, entityID, entityAreaID string) bool {
+	return g.AllowsSnapshotEntityForRole(node, "", entityID, entityAreaID)
+}
+
+// AllowsSnapshotEntityForRole evaluates HomeSnapshot visibility taking the speaker's
+// resolved role into account (so authenticated adult HA UI sessions can see room-scoped devices).
+func (g *HAGuard) AllowsSnapshotEntityForRole(node domain.NodeProfile, role domain.Role, entityID, entityAreaID string) bool {
 	if !g.IsExposed(entityID) {
 		return false
 	}
+	bypass := g.bypassesRoomScope(node, role)
 	dom, _, _ := strings.Cut(entityID, ".")
 	room := nodeRoomID(node)
 	if rule, exists := g.domainRules[dom]; exists {
 		if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, entityID) {
 			return false
 		}
-		if checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
+		if !bypass && checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes).RuleID != "" {
 			return false
 		}
-		if rule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
+		if !bypass && rule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
 			return false
 		}
 	}
 	if entRule, exists := g.entityRules[entityID]; exists {
-		if checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes).RuleID != "" {
+		if !bypass && checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes).RuleID != "" {
 			return false
 		}
-		if entRule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
+		if !bypass && entRule.scope == "current_room_only" && (room == "" || entityAreaID == "" || entityAreaID != room) {
 			return false
 		}
 	}
@@ -579,8 +610,7 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 	if g.deniesDomain(req.Domain) {
 		return deny("deny.global_denied_domain", "This Home Assistant domain is blocked.")
 	}
-	rule, exists := g.domainRules[req.Domain]
-	if !exists || req.Domain == "script" || !slices.Contains(rule.services, req.Service) {
+	if req.Domain == "script" {
 		return deny("deny.domain_or_service_not_allowed", "This Home Assistant service is not allowed.")
 	}
 	role := speaker.Policy.ToolRole
@@ -588,38 +618,86 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 	if decision.RuleID != "" {
 		return decision
 	}
-	if !serviceAllowed(override.AllowedServices, unrestrictedRole(role), req.Domain, req.Service) {
-		return deny("deny.role_service_not_allowed", "This role cannot use that Home Assistant service.")
+
+	bypassRoom := g.bypassesRoomScope(node, role)
+	canValidUI := g.canControlValidEntity(node, role)
+	rule, hasDomainRule := g.domainRules[req.Domain]
+
+	// Determine whether the entire call falls within standard satellite domain_rules + exposed entities,
+	// or uses the expanded authenticated HA UI valid-entity path.
+	usedHAUIValidPath := false
+	standardDomainServiceOK := hasDomainRule && slices.Contains(rule.services, req.Service)
+	if standardDomainServiceOK {
+		if !serviceAllowed(override.AllowedServices, unrestrictedRole(role), req.Domain, req.Service) {
+			return deny("deny.role_service_not_allowed", "This role cannot use that Home Assistant service.")
+		}
+		if !bypassRoom {
+			if dec := checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes); dec.RuleID != "" {
+				return dec
+			}
+		}
+	} else {
+		if !canValidUI {
+			return deny("deny.domain_or_service_not_allowed", "This Home Assistant service is not allowed.")
+		}
+		if _, blocked := g.haUI.deniedWriteDomains[req.Domain]; blocked {
+			return deny("deny.ha_ui_denied_domain", "This Home Assistant domain cannot be actuated.")
+		}
+		if !slices.Contains(g.haUI.allowedServicesByDomain[req.Domain], req.Service) {
+			return deny("deny.domain_or_service_not_allowed", "This Home Assistant service is not allowed.")
+		}
+		usedHAUIValidPath = true
 	}
-	if dec := checkNodeLocation(node, rule.allowedRooms, rule.allowedNodes); dec.RuleID != "" {
-		return dec
-	}
+
 	area := areaMembership{bus: g.bus, id: nodeRoomID(node)}
 	for _, id := range req.EntityIDs {
 		d, name, ok := strings.Cut(id, ".")
 		if !ok || d != req.Domain || !haSlug(name) {
 			return deny("deny.entity_not_exposed", "A target entity is not valid for that service domain.")
 		}
-		if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, id) {
-			return deny("deny.entity_not_allowlisted", "A target entity is outside the explicit domain allowlist.")
-		}
-		if !g.IsExposed(id) {
-			return deny("deny.entity_not_exposed", "A target entity is not exposed by the guard policy.")
+		if g.deniesEntity(id) {
+			return deny("deny.entity_not_exposed", "A target entity is blocked by the guard policy.")
 		}
 
-		entRule, hasEntRule := g.entityRules[id]
-		if hasEntRule {
-			if entRule.services != nil && !slices.Contains(entRule.services, req.Service) {
-				return deny("deny.entity_service_not_allowed", "This service is not allowed for the target entity.")
+		inStandardAllowlist := standardDomainServiceOK && g.IsExposed(id) && (rule.allowedEntities == nil || slices.Contains(rule.allowedEntities, id))
+		if inStandardAllowlist {
+			entRule, hasEntRule := g.entityRules[id]
+			if hasEntRule {
+				if entRule.services != nil && !slices.Contains(entRule.services, req.Service) {
+					return deny("deny.entity_service_not_allowed", "This service is not allowed for the target entity.")
+				}
+				if !bypassRoom {
+					if dec := checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes); dec.RuleID != "" {
+						return dec
+					}
+				}
 			}
-			if dec := checkNodeLocation(node, entRule.allowedRooms, entRule.allowedNodes); dec.RuleID != "" {
-				return dec
+			requireCurrentRoom := override.Scope == "current_room_only" || (!bypassRoom && (rule.scope == "current_room_only" || (hasEntRule && entRule.scope == "current_room_only")))
+			if requireCurrentRoom && !area.contains(ctx, id) {
+				return deny("deny.outside_current_room", "A target entity is not confirmed to be in the current room.")
 			}
+			continue
 		}
-		requireCurrentRoom := override.Scope == "current_room_only" || rule.scope == "current_room_only" || (hasEntRule && entRule.scope == "current_room_only")
-		if requireCurrentRoom && !area.contains(ctx, id) {
-			return deny("deny.outside_current_room", "A target entity is not confirmed to be in the current room.")
+
+		if !canValidUI {
+			if rule.allowedEntities != nil && !slices.Contains(rule.allowedEntities, id) {
+				return deny("deny.entity_not_allowlisted", "A target entity is outside the explicit domain allowlist.")
+			}
+			return deny("deny.entity_not_exposed", "A target entity is not exposed by the guard policy.")
 		}
+		if _, blocked := g.haUI.deniedWriteDomains[req.Domain]; blocked {
+			return deny("deny.ha_ui_denied_domain", "This Home Assistant domain cannot be actuated.")
+		}
+		if !slices.Contains(g.haUI.allowedServicesByDomain[req.Domain], req.Service) {
+			return deny("deny.domain_or_service_not_allowed", "This Home Assistant service is not allowed.")
+		}
+		if matchAnyGlob(g.haUI.deniedWritePatterns, id) {
+			return deny("deny.ha_ui_denied_pattern", "This Home Assistant entity is protected from actuation.")
+		}
+		if dec := g.validateHAUIEntityLive(ctx, id); dec.RuleID != "" {
+			return dec
+		}
+		usedHAUIValidPath = true
 	}
 	copied := false
 	applyRequired := func(requiredMap map[string]any) GuardDecision {
@@ -669,6 +747,9 @@ func (g *HAGuard) EvaluateServiceCall(ctx context.Context, node domain.NodeProfi
 			}
 		}
 	}
+	if usedHAUIValidPath {
+		return allow("allow.ha_ui_valid_entity", req)
+	}
 	return allow("allow.service_call", req)
 }
 
@@ -685,12 +766,13 @@ func (g *HAGuard) availableScripts(node domain.NodeProfile, role domain.Role) []
 			return nil
 		}
 	}
+	bypass := g.bypassesRoomScope(node, role)
 	var names []string
 	for name, script := range g.scripts {
 		if !slices.Contains(script.roles, role) || !serviceAllowed(override.AllowedServices, true, "script", script.service) {
 			continue
 		}
-		if checkNodeLocation(node, script.allowedRooms, script.allowedNodes).RuleID != "" {
+		if !bypass && checkNodeLocation(node, script.allowedRooms, script.allowedNodes).RuleID != "" {
 			continue
 		}
 		names = append(names, name)
@@ -722,8 +804,10 @@ func (g *HAGuard) EvaluateApprovedScript(_ context.Context, node domain.NodeProf
 	if override.Scope == "current_room_only" {
 		return deny("deny.outside_current_room", "The script's targets cannot be confirmed to be in the current room.")
 	}
-	if dec := checkNodeLocation(node, script.allowedRooms, script.allowedNodes); dec.RuleID != "" {
-		return dec
+	if !g.bypassesRoomScope(node, role) {
+		if dec := checkNodeLocation(node, script.allowedRooms, script.allowedNodes); dec.RuleID != "" {
+			return dec
+		}
 	}
 	var args map[string]any
 	if err := decodeObject(rawArgs, &args); err != nil {

@@ -20,6 +20,11 @@ type ServiceCall struct {
 	Data      map[string]any
 }
 
+type HistoryPoint struct {
+	State       string    `json:"state"`
+	LastChanged time.Time `json:"last_changed"`
+}
+
 type Event struct {
 	EventType      string
 	EntityID       string

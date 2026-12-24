@@ -589,7 +589,11 @@ func (r *turnRun) generate(ctx context.Context) error {
 		}
 	}
 	if snap != nil {
-		if nf, ok := e.reg.(interface {
+		if rf, ok := e.reg.(interface {
+			FilterHomeSnapshotForRole(domain.NodeProfile, domain.Role, *homebus.HomeSnapshot) *homebus.HomeSnapshot
+		}); ok {
+			snap = rf.FilterHomeSnapshotForRole(r.in.Node, r.in.Speaker.Policy.ToolRole, snap)
+		} else if nf, ok := e.reg.(interface {
 			FilterHomeSnapshotForNode(domain.NodeProfile, *homebus.HomeSnapshot) *homebus.HomeSnapshot
 		}); ok {
 			snap = nf.FilterHomeSnapshotForNode(r.in.Node, snap)
