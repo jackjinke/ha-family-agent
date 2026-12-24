@@ -40,21 +40,18 @@ if [ -f "$ENV_FILE" ]; then
   . "$ENV_FILE"
 fi
 
-# Cap /dev/shm log size across restarts.
-if [ -f "$LOG_FILE" ] && [ "$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
-  mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || : >"$LOG_FILE"
-fi
-
 export GLIBC_TUNABLES="glibc.rtld.optional_static_tls=65536"
 export ALSA_CONFIG_PATH="$ALSA_CFG"
 
-# Detach stdin/stdout/stderr so SSH command= sessions close immediately without waiting for the daemon.
+# Route Go structured logs to a size-capped rotating log file (-log-file, <=1 MiB total)
+# and discard raw C library stdout/stderr (libsveafe.so emits verbose periodic AFE RTF lines)
+# while fully detaching fds so SSH command= sessions close immediately.
 if command -v setsid >/dev/null 2>&1; then
-  setsid "$RUN_BIN" -config "$CFG_FILE" </dev/null >>"$LOG_FILE" 2>&1 &
+  setsid "$RUN_BIN" -config "$CFG_FILE" -log-file "$LOG_FILE" </dev/null >/dev/null 2>&1 &
 elif command -v nohup >/dev/null 2>&1; then
-  nohup "$RUN_BIN" -config "$CFG_FILE" </dev/null >>"$LOG_FILE" 2>&1 &
+  nohup "$RUN_BIN" -config "$CFG_FILE" -log-file "$LOG_FILE" </dev/null >/dev/null 2>&1 &
 else
-  "$RUN_BIN" -config "$CFG_FILE" </dev/null >>"$LOG_FILE" 2>&1 &
+  "$RUN_BIN" -config "$CFG_FILE" -log-file "$LOG_FILE" </dev/null >/dev/null 2>&1 &
 fi
 NEW_PID=$!
 echo "$NEW_PID" >"$PID_FILE"

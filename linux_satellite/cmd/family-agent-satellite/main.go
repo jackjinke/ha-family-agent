@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,9 +27,12 @@ func main() {
 	probeAFE := flag.Duration("probe-afe", 0, "Run non-destructive live AFE/wake diagnostic for this duration (e.g. 5s) and exit")
 	probeClip := flag.String("probe-audioclip", "", "Play a local 16 kHz mono WAV through Sonos AudioClip and exit")
 	logLevel := flag.String("log-level", "info", "Log level: debug, info, warn, error")
+	logFile := flag.String("log-file", "", "Optional size-capped rotating log file path for Go logs (separates from C library stdout/stderr)")
+	logMaxBytes := flag.Int64("log-max-bytes", 512*1024, "Max bytes per log file before rotating to <log-file>.1")
 	flag.Parse()
 
-	configureLogging(*logLevel)
+	closeLog := configureLogging(*logLevel, *logFile, *logMaxBytes)
+	defer closeLog()
 	if *cfgPath == "" {
 		slog.Error("-config is required")
 		os.Exit(2)
@@ -67,7 +71,63 @@ func main() {
 	}
 }
 
-func configureLogging(level string) {
+type rotatingFileWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	f        *os.File
+	size     int64
+}
+
+func newRotatingFileWriter(path string, maxBytes int64) (*rotatingFileWriter, error) {
+	if maxBytes <= 0 {
+		maxBytes = 512 * 1024
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	var sz int64
+	if st, err := f.Stat(); err == nil {
+		sz = st.Size()
+	}
+	return &rotatingFileWriter{path: path, maxBytes: maxBytes, f: f, size: sz}, nil
+}
+
+func (w *rotatingFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return 0, os.ErrClosed
+	}
+	if w.size+int64(len(p)) > w.maxBytes && w.size > 0 {
+		_ = w.f.Close()
+		_ = os.Rename(w.path, w.path+".1")
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			w.f = nil
+			return 0, err
+		}
+		w.f = f
+		w.size = 0
+	}
+	n, err := w.f.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingFileWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return err
+}
+
+func configureLogging(level, logFile string, maxBytes int64) func() {
 	lvl := slog.LevelInfo
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
@@ -77,7 +137,16 @@ func configureLogging(level string) {
 	case "error":
 		lvl = slog.LevelError
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
+	var out io.Writer = os.Stderr
+	cleanup := func() {}
+	if path := strings.TrimSpace(logFile); path != "" {
+		if rw, err := newRotatingFileWriter(path, maxBytes); err == nil {
+			out = rw
+			cleanup = func() { _ = rw.Close() }
+		}
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: lvl})))
+	return cleanup
 }
 
 func openAudioSource(cfg config.AudioConfig) (hardware.AudioSource, error) {
