@@ -244,7 +244,8 @@ func TestSatelliteFullTurnStreamingAudioClipAndBargeIn(t *testing.T) {
 		},
 	}
 
-	client, err := nodelink.NewClient(cfg, sink, hardware.NoopLEDSink{})
+	ledRec := &recordingLEDSink{}
+	client, err := nodelink.NewClient(cfg, sink, ledRec)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -424,6 +425,53 @@ func TestSatelliteFullTurnStreamingAudioClipAndBargeIn(t *testing.T) {
 		t.Fatal("expected DELETE /audioClip/{id} on barge-in cancel")
 	}
 	sonos.mu.Unlock()
+
+	for _, want := range []hardware.LEDState{
+		hardware.LEDOffline, hardware.LEDIdle, hardware.LEDListening, hardware.LEDThinking, hardware.LEDResponding,
+	} {
+		if !ledRec.seen(want) {
+			t.Fatalf("expected LED state %s during turn lifecycle, got %v", want, ledRec.snapshot())
+		}
+	}
+	for _, st := range []hardware.LEDState{
+		hardware.LEDIdle, hardware.LEDListening, hardware.LEDThinking, hardware.LEDResponding,
+		hardware.LEDWarn, hardware.LEDMuted, hardware.LEDOffline,
+	} {
+		p := hardware.SonosPatternForState(st, "off")
+		if len(p.Steps) == 0 || len(p.Steps) > 8 {
+			t.Fatalf("invalid Sonos LED pattern for %s: %d steps", st, len(p.Steps))
+		}
+	}
+}
+
+type recordingLEDSink struct {
+	mu     sync.Mutex
+	states []hardware.LEDState
+}
+
+func (r *recordingLEDSink) SetState(s hardware.LEDState) {
+	r.mu.Lock()
+	r.states = append(r.states, s)
+	r.mu.Unlock()
+}
+
+func (r *recordingLEDSink) Close() error { return nil }
+
+func (r *recordingLEDSink) seen(want hardware.LEDState) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.states {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *recordingLEDSink) snapshot() []hardware.LEDState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]hardware.LEDState(nil), r.states...)
 }
 
 func TestAnnounceVolumeScalingAndALSAConfig(t *testing.T) {

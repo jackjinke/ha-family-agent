@@ -280,8 +280,10 @@ func (c *Client) handleHubError(ctx context.Context, msg inboundMsg) {
 		c.mu.Unlock()
 		return
 	}
-	if c.phase == PhaseProcessing && !c.turnPlayedTTS && !c.turnDone && msg.Code != "empty_transcript" {
+	showErr := msg.Code != "empty_transcript"
+	if c.phase == PhaseProcessing && !c.turnPlayedTTS && !c.turnDone && showErr {
 		if c.startLocalCueLocked(ctx, "turn_error", false) {
+			c.led.SetState(hardware.LEDWarn)
 			c.turnDone = true
 			c.wantContinue = false
 			c.mu.Unlock()
@@ -290,6 +292,37 @@ func (c *Client) handleHubError(ctx context.Context, msg inboundMsg) {
 	}
 	c.mu.Unlock()
 	c.failTurn(msg.Code)
+	if showErr {
+		c.flashErrorLED(3 * time.Second)
+	}
+}
+
+func (c *Client) flashErrorLED(dur time.Duration) {
+	c.mu.Lock()
+	if c.phase != PhaseIdle {
+		c.mu.Unlock()
+		return
+	}
+	c.led.SetState(hardware.LEDWarn)
+	c.mu.Unlock()
+
+	time.AfterFunc(dur, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.phase == PhaseIdle {
+			c.led.SetState(c.idleLEDStateLocked())
+		}
+	})
+}
+
+func (c *Client) idleLEDStateLocked() hardware.LEDState {
+	if !c.helloAcked {
+		return hardware.LEDOffline
+	}
+	if c.muted {
+		return hardware.LEDMuted
+	}
+	return hardware.LEDIdle
 }
 
 func (c *Client) handleAnnounceMessage(ctx context.Context, msg inboundMsg) {
@@ -594,11 +627,7 @@ func (c *Client) clearTurnLocked(preserveProbe bool) {
 			_ = c.sink.Unduck(ctx)
 		}()
 	}
-	if c.muted {
-		c.led.SetState(hardware.LEDMuted)
-	} else {
-		c.led.SetState(hardware.LEDIdle)
-	}
+	c.led.SetState(c.idleLEDStateLocked())
 	c.updateProbeListenLocked()
 }
 

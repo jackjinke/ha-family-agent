@@ -78,4 +78,8 @@ playback:
     checking_info: "/jffs/family-agent/cues/checking_info.wav"
 
 led:
-  backend: "sonos_ledmgr_readonly"
+  # Drives the front RGBW status LED (IS31FL3195) via runtime-loaded
+  # /lib/libsonos_dsmf_sonos-led-manager_c.so.1; restores stock dim-white on exit.
+  # idle_mode: "off" (dark when idle, lit on wake/working/error) or "stock" (dim white).
+  backend: "sonos_ledmgr"
+  idle_mode: "off"

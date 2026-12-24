@@ -151,7 +151,7 @@ func NewClient(cfg config.Config, sink playback.Sink, led hardware.LEDSink) (*Cl
 	if err != nil {
 		return nil, err
 	}
-	return &Client{
+	c := &Client{
 		cfg:       cfg,
 		sink:      sink,
 		led:       led,
@@ -162,7 +162,9 @@ func NewClient(cfg config.Config, sink playback.Sink, led hardware.LEDSink) (*Cl
 		pendingHB: make(map[uint32]time.Time, 8),
 		audioCh:   make(chan []byte, 64),
 		stopCh:    make(chan struct{}),
-	}, nil
+	}
+	c.led.SetState(hardware.LEDOffline)
+	return c, nil
 }
 
 func buildTLSConfig(h config.HubConfig) (*tls.Config, error) {
@@ -253,8 +255,8 @@ func (c *Client) runSession(ctx context.Context) error {
 
 	defer func() {
 		c.mu.Lock()
-		c.clearTurnLocked(false)
 		c.helloAcked = false
+		c.clearTurnLocked(false)
 		if c.conn == ws {
 			c.conn = nil
 		}
@@ -402,10 +404,16 @@ func (c *Client) FeedAudio(beams [][]int16, snrPCM []int16, muted bool) {
 	c.muted = muted
 	if muted != wasMuted {
 		if muted {
-			c.led.SetState(hardware.LEDMuted)
-			c.probe.Listen(false)
+			if c.phase != PhaseIdle {
+				c.cancelInFlightLocked("microphone_muted", false)
+			} else {
+				c.led.SetState(c.idleLEDStateLocked())
+				c.probe.Listen(false)
+			}
 		} else {
-			c.led.SetState(hardware.LEDIdle)
+			if c.phase == PhaseIdle {
+				c.led.SetState(c.idleLEDStateLocked())
+			}
 			c.updateProbeListenLocked()
 		}
 	}
@@ -547,6 +555,9 @@ func (c *Client) OnWake(ev wake.Event) bool {
 		c.claimBufActive = true
 		c.probe.Freeze(c.claimPhrase != "" && !c.muted)
 	}
+	if !ev.Candidate {
+		c.led.SetState(hardware.LEDListening)
+	}
 
 	fields := c.claimFieldsLocked()
 	if ev.Candidate && c.cfg.Wake.IsWakeProbeEnabled() {
@@ -604,6 +615,9 @@ func (c *Client) handleMessage(ctx context.Context, msg inboundMsg) {
 		c.mu.Lock()
 		c.groupGen = msg.Generation
 		c.helloAcked = true
+		if c.phase == PhaseIdle {
+			c.led.SetState(c.idleLEDStateLocked())
+		}
 		c.updateProbeListenLocked()
 		c.mu.Unlock()
 		slog.Info("nodelink connected", "node_id", c.cfg.Node.NodeID, "group_id", msg.GroupID, "generation", msg.Generation)

@@ -124,7 +124,9 @@ type PlaybackConfig struct {
 }
 
 type LEDConfig struct {
-	Backend string `yaml:"backend"` // "noop" | "sonos_ledmgr_readonly"
+	Backend     string `yaml:"backend"`      // "noop" | "sonos_ledmgr_readonly" | "sonos_ledmgr"
+	LibraryPath string `yaml:"library_path"` // default "/lib/libsonos_dsmf_sonos-led-manager_c.so.1"
+	IdleMode    string `yaml:"idle_mode"`    // "off" (default) | "stock"
 }
 
 // Load reads, applies defaults to, and validates a satellite YAML file.
@@ -266,6 +268,8 @@ func (c *Config) applyDefaults(baseDir string) {
 	}
 
 	c.LED.Backend = cmp.Or(strings.TrimSpace(c.LED.Backend), "noop")
+	c.LED.LibraryPath = cmp.Or(strings.TrimSpace(c.LED.LibraryPath), "/lib/libsonos_dsmf_sonos-led-manager_c.so.1")
+	c.LED.IdleMode = cmp.Or(strings.ToLower(strings.TrimSpace(c.LED.IdleMode)), "off")
 }
 
 func (c Config) Validate() error {
@@ -308,6 +312,16 @@ func (c Config) Validate() error {
 	case "noop":
 	default:
 		return fmt.Errorf("unsupported playback.backend %q", c.Playback.Backend)
+	}
+	switch c.LED.Backend {
+	case "noop", "sonos_ledmgr_readonly", "sonos_ledmgr":
+	default:
+		return fmt.Errorf("unsupported led.backend %q", c.LED.Backend)
+	}
+	switch c.LED.IdleMode {
+	case "off", "stock":
+	default:
+		return fmt.Errorf("unsupported led.idle_mode %q (want off or stock)", c.LED.IdleMode)
 	}
 	return nil
 }

@@ -26,6 +26,7 @@ func main() {
 	checkOnly := flag.Bool("check-config", false, "Validate configuration and exit")
 	probeAFE := flag.Duration("probe-afe", 0, "Run non-destructive live AFE/wake diagnostic for this duration (e.g. 5s) and exit")
 	probeClip := flag.String("probe-audioclip", "", "Play a local 16 kHz mono WAV through Sonos AudioClip and exit")
+	probeLED := flag.Bool("probe-led", false, "Cycle Sonos status LED patterns (listening/thinking/responding/warn/offline/idle) and restore stock baseline")
 	logLevel := flag.String("log-level", "info", "Log level: debug, info, warn, error")
 	logFile := flag.String("log-file", "", "Optional size-capped rotating log file path for Go logs (separates from C library stdout/stderr)")
 	logMaxBytes := flag.Int64("log-max-bytes", 512*1024, "Max bytes per log file before rotating to <log-file>.1")
@@ -54,6 +55,13 @@ func main() {
 	if *probeClip != "" {
 		if err := runProbeAudioClip(ctx, cfg, *probeClip); err != nil {
 			slog.Error("probe-audioclip failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *probeLED {
+		if err := runProbeLED(ctx, cfg); err != nil {
+			slog.Error("probe-led failed", "error", err)
 			os.Exit(1)
 		}
 		return
@@ -158,6 +166,55 @@ func openAudioSource(cfg config.AudioConfig) (hardware.AudioSource, error) {
 	default:
 		return nil, fmt.Errorf("audio backend %q not implemented in this build", cfg.Backend)
 	}
+}
+
+func openLEDSink(cfg config.LEDConfig) hardware.LEDSink {
+	switch cfg.Backend {
+	case "sonos_ledmgr":
+		led, err := hardware.NewSonosLedmgrSink(cfg.LibraryPath, cfg.IdleMode)
+		if err != nil {
+			slog.Warn("sonos_ledmgr LED open failed; falling back to read-only LED sink", "error", err)
+			return hardware.NewSonosReadOnlyLEDSink("")
+		}
+		slog.Info("opened Sonos sonosledmgrd LED sink", "idle_mode", cfg.IdleMode)
+		return led
+	case "sonos_ledmgr_readonly":
+		return hardware.NewSonosReadOnlyLEDSink("")
+	default:
+		return hardware.NoopLEDSink{}
+	}
+}
+
+func runProbeLED(ctx context.Context, cfg config.Config) error {
+	led, err := hardware.NewSonosLedmgrSink(cfg.LED.LibraryPath, cfg.LED.IdleMode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = led.Close()
+		ro := hardware.NewSonosReadOnlyLEDSink("")
+		fmt.Printf("PROBE_LED restored:\n%s\n", ro.ReadStatus())
+	}()
+
+	ro := hardware.NewSonosReadOnlyLEDSink("")
+	states := []hardware.LEDState{
+		hardware.LEDListening,
+		hardware.LEDThinking,
+		hardware.LEDResponding,
+		hardware.LEDWarn,
+		hardware.LEDOffline,
+		hardware.LEDIdle,
+	}
+	for _, st := range states {
+		led.SetState(st)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1200 * time.Millisecond):
+		}
+		fmt.Printf("PROBE_LED state=%s status=%s\n", st.String(), strings.ReplaceAll(ro.ReadStatus(), "\n", " "))
+	}
+	return nil
 }
 
 func openPlaybackSink(cfg config.PlaybackConfig) (playback.Sink, error) {
@@ -371,10 +428,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	}
 	defer func() { _ = sink.Close() }()
 
-	var led hardware.LEDSink = hardware.NoopLEDSink{}
-	if cfg.LED.Backend == "sonos_ledmgr_readonly" {
-		led = hardware.NewSonosReadOnlyLEDSink("")
-	}
+	led := openLEDSink(cfg.LED)
 	defer func() { _ = led.Close() }()
 
 	det, err := openWakeDetector(cfg.Wake, src.BeamCount())

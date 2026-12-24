@@ -13,7 +13,7 @@ Native Linux `nodelink` voice satellite for `ha-family-agent`, designed for root
     - Outputs `0..2` (3 selected MCWF beams) feed parallel wake detectors and lock the winning beam for command capture.
     - Outputs `3..4` (AEC-only channels) feed the acoustic-group SNR estimator so aggressive noise suppression / AGC never skews multi-node elections.
   - Streams local cues, clause-by-clause TTS, and `announce_*` over a loopback HTTP/1.1 chunked WAV server into Sonos's native local `HTTPS :1443` `AudioClip` API (automatic ~20 dB music/TV ducking, ~120–178 ms onset, ~121 ms `DELETE` barge-in cancel).
-  - Observes `/proc/driver/micctl` for hardware microphone mute state; reserves an extensible `LEDSink` seam (read-only `/proc/driver/ledctl0/status` by default, never contesting `/dev/ledctl0` with `sonosledmgrd`).
+  - Observes `/proc/driver/micctl` for hardware microphone mute state and drives the front RGBW status LED (`IS31FL3195`) via runtime-loaded `/lib/libsonos_dsmf_sonos-led-manager_c.so.1` (`sonosledmgrd` DSMF RPC, never contesting `/dev/ledctl0` directly): off while idle (configurable `idle_mode: "off" | "stock"`), cyan-blue listening, purple thinking, emerald-green responding, flashing red error, slow amber offline, and restores stock dim-white cleanly on shutdown. Note: the right-side microphone white LED is hard-wired to the hardware mute GPIO.
 
 ## Building
 

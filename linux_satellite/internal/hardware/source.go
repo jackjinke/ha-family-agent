@@ -31,6 +31,7 @@ const (
 	LEDResponding
 	LEDWarn
 	LEDMuted
+	LEDOffline
 )
 
 func (s LEDState) String() string {
@@ -47,6 +48,8 @@ func (s LEDState) String() string {
 		return "warn"
 	case LEDMuted:
 		return "muted"
+	case LEDOffline:
+		return "offline"
 	default:
 		return "unknown"
 	}
