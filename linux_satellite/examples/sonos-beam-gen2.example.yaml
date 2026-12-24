@@ -56,7 +56,9 @@ audio:
   snr_offset_db: 0.0
   micctl_device: "/dev/micctl"
   micctl_proc_path: "/proc/driver/micctl"
-  auto_unmute_on_start: false
+  # Beam Gen2 boots with /dev/micctl muted and ignores the top mic touch icon when no stock
+  # voice assistant is enrolled; unmute once on startup and continue observing /proc/driver/micctl.
+  auto_unmute_on_start: true
 
 playback:
   backend: "sonos_audioclip"
