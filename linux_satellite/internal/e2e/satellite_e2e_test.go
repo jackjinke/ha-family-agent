@@ -386,7 +386,20 @@ func TestSatelliteFullTurnStreamingAudioClipAndBargeIn(t *testing.T) {
 	})
 	time.Sleep(80 * time.Millisecond)
 
-	// Barge-in while turn-2 is still streaming TTS (turn_done not sent yet).
+	// Quiet-room wake during PROCESSING (no speech since audio_end) must be rejected.
+	if client.OnWake(wake.Event{BeamIndex: 0, Probability: 254, Cutoff: 250}) {
+		t.Fatal("expected quiet-room barge-in OnWake to be rejected")
+	}
+
+	// Feed spoken wake audio during TTS playback; candidate wakes must still NOT barge in.
+	for range 6 {
+		client.FeedAudio([][]int16{speech, quiet, quiet}, speech, false)
+	}
+	if client.OnWake(wake.Event{BeamIndex: 0, Probability: 180, Cutoff: 145, Candidate: true}) {
+		t.Fatal("expected candidate barge-in OnWake to be rejected")
+	}
+
+	// Confident spoken barge-in while turn-2 is still streaming TTS (turn_done not sent yet).
 	if !client.OnWake(wake.Event{BeamIndex: 0, Probability: 254, Cutoff: 250}) {
 		t.Fatal("expected barge-in OnWake to succeed during PROCESSING")
 	}

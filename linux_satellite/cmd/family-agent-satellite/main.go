@@ -399,10 +399,32 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		"node_id", cfg.Node.NodeID, "board", cfg.Node.Board,
 		"beams", src.BeamCount(), "local_cues", sink.LocalCues())
 
+	const (
+		bargeInArmDelay   = 150 * time.Millisecond
+		idleRearmDelay    = 80 * time.Millisecond
+		candidateHoldoff  = 180 * time.Millisecond
+		postWakeResetHold = 250 * time.Millisecond
+	)
 	var (
 		wasMuted           bool
 		unmuteSettleFrames int
+		wakeArmed          bool
+		prevPhase          = nodelink.PhaseIdle
+		armAfter           time.Time
+		pendingCandidate   *wake.Event
+		candidateDue       time.Time
 	)
+	resetWake := func(delay time.Duration) {
+		det.Reset()
+		wakeArmed = false
+		pendingCandidate = nil
+		if delay > 0 {
+			armAfter = time.Now().Add(delay)
+		} else {
+			armAfter = time.Time{}
+		}
+	}
+
 	for {
 		frame, err := src.ReadFrame(ctx)
 		if err != nil {
@@ -416,7 +438,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		if frame.Muted {
 			client.FeedAudio(frame.VoiceBeams, frame.SNRPCM, true)
 			if !wasMuted {
-				det.Reset()
+				resetWake(0)
 				wasMuted = true
 			}
 			continue
@@ -424,7 +446,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		if wasMuted {
 			wasMuted = false
 			unmuteSettleFrames = 12 // ~192 ms settle after physical mic unmute
-			det.Reset()
+			resetWake(0)
 		}
 		if unmuteSettleFrames > 0 {
 			unmuteSettleFrames--
@@ -432,19 +454,71 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		}
 		client.FeedAudio(frame.VoiceBeams, frame.SNRPCM, false)
 
-		// Run wake detection while idle, claiming (for candidate->confident promotion),
-		// or during full-duplex barge-in windows (PROCESSING / ANNOUNCING).
+		now := time.Now()
 		phase := client.Phase()
-		if phase == nodelink.PhaseIdle || phase == nodelink.PhaseClaiming || client.CanBargeIn() {
-			ev, hit, err := det.ProcessBeams(frame.VoiceBeams)
-			if err != nil {
-				slog.Error("wake detector error", "error", err)
-				det.Reset()
-				continue
+		canBarge := client.CanBargeIn()
+		wakeEligible := phase == nodelink.PhaseIdle || phase == nodelink.PhaseClaiming || canBarge
+
+		if !wakeEligible {
+			if wakeArmed || pendingCandidate != nil {
+				resetWake(0)
 			}
-			if hit {
-				client.OnWake(ev)
+			prevPhase = phase
+			continue
+		}
+
+		// Reset TFLite Micro streaming state on every phase re-entry so a paused
+		// detector can never replay the tail of an earlier wake utterance.
+		if phase != prevPhase {
+			if canBarge {
+				resetWake(bargeInArmDelay)
+			} else if phase == nodelink.PhaseIdle && prevPhase != nodelink.PhaseClaiming {
+				resetWake(idleRearmDelay)
+			} else if phase != nodelink.PhaseIdle {
+				pendingCandidate = nil
 			}
+			prevPhase = phase
+		}
+
+		if pendingCandidate != nil {
+			if phase != nodelink.PhaseIdle {
+				pendingCandidate = nil
+			} else if !now.Before(candidateDue) {
+				cand := *pendingCandidate
+				pendingCandidate = nil
+				client.OnWake(cand)
+				prevPhase = client.Phase()
+			}
+		}
+
+		if !armAfter.IsZero() && now.Before(armAfter) {
+			continue
+		}
+		wakeArmed = true
+
+		ev, hit, err := det.ProcessBeams(frame.VoiceBeams)
+		if err != nil {
+			slog.Error("wake detector error", "error", err)
+			resetWake(idleRearmDelay)
+			continue
+		}
+		if !hit {
+			continue
+		}
+		if ev.Candidate {
+			if phase == nodelink.PhaseIdle && pendingCandidate == nil {
+				c := ev
+				pendingCandidate = &c
+				candidateDue = now.Add(candidateHoldoff)
+			}
+			continue
+		}
+		pendingCandidate = nil
+		if client.OnWake(ev) {
+			// Clear all beams' TFLM streaming ring buffers and PersonalWake state immediately
+			// so neither sibling beams nor residual conv activations can re-fire on the tail.
+			resetWake(postWakeResetHold)
+			prevPhase = client.Phase()
 		}
 	}
 }

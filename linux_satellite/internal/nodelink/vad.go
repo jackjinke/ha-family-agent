@@ -101,12 +101,16 @@ type AudioObserver struct {
 	recentPeak      float32
 
 	// Optional secondary AEC-only rail (used for truthful acoustic-group SNR).
-	hasSNRRail    bool
-	snrBP         VADBandpass
-	snrSquares    float64
-	snrSamples    int
-	snrNoiseFloor float32
-	snrSpeechRMS  float32
+	hasSNRRail     bool
+	snrBP          VADBandpass
+	snrSquares     float64
+	snrSamples     int
+	snrNoiseFloor  float32
+	snrSpeechRMS   float32
+	snrRecentDB    [RecentPeakWindows]float32
+	snrRecentIdx   int
+	snrRecentCount int
+	snrRecentPeak  float32
 
 	// Active capture VAD state.
 	capturing        bool
@@ -130,6 +134,7 @@ func NewAudioObserver(snrOffsetDB float64) *AudioObserver {
 		recentPeak:      -60.0,
 		snrNoiseFloor:   -60.0,
 		snrSpeechRMS:    -90.0,
+		snrRecentPeak:   -60.0,
 		capturePeakDBFS: -90.0,
 		endSilenceWin:   55,
 	}
@@ -162,6 +167,9 @@ func (o *AudioObserver) StopCapture() {
 	o.recentIdx = 0
 	o.recentCount = 0
 	o.recentPeak = o.voiceNoiseFloor
+	o.snrRecentIdx = 0
+	o.snrRecentCount = 0
+	o.snrRecentPeak = o.snrNoiseFloor
 	o.vadState = VADQuiet
 }
 
@@ -201,6 +209,7 @@ func (o *AudioObserver) ObserveSNRRail(pcm []byte) {
 			speechRate = 0.55
 		}
 		o.snrSpeechRMS += speechRate * (dbfs - o.snrSpeechRMS)
+		o.pushSNRRecentPeakLocked(dbfs)
 	}
 }
 
@@ -313,6 +322,21 @@ func (o *AudioObserver) pushRecentPeakLocked(dbfs float32) {
 	o.recentPeak = peak
 }
 
+func (o *AudioObserver) pushSNRRecentPeakLocked(dbfs float32) {
+	o.snrRecentDB[o.snrRecentIdx] = dbfs
+	o.snrRecentIdx = (o.snrRecentIdx + 1) % RecentPeakWindows
+	if o.snrRecentCount < RecentPeakWindows {
+		o.snrRecentCount++
+	}
+	peak := o.snrRecentDB[0]
+	for i := 1; i < o.snrRecentCount; i++ {
+		if o.snrRecentDB[i] > peak {
+			peak = o.snrRecentDB[i]
+		}
+	}
+	o.snrRecentPeak = peak
+}
+
 func (o *AudioObserver) HasRecentVoice(gentle bool) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -320,7 +344,22 @@ func (o *AudioObserver) HasRecentVoice(gentle bool) bool {
 	if gentle {
 		margin = 3.5
 	}
-	return o.recentPeak >= max(o.voiceNoiseFloor+margin, -58.0)
+	if o.recentPeak >= max(o.voiceNoiseFloor+margin, -58.0) {
+		return true
+	}
+	if o.hasSNRRail && o.snrRecentPeak >= max(o.snrNoiseFloor+margin, -58.0) {
+		return true
+	}
+	return false
+}
+
+func (o *AudioObserver) RecentVoiceStats() (peakDB, floorDB float32) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.hasSNRRail && (o.snrRecentPeak-o.snrNoiseFloor) > (o.recentPeak-o.voiceNoiseFloor) {
+		return o.snrRecentPeak, o.snrNoiseFloor
+	}
+	return o.recentPeak, o.voiceNoiseFloor
 }
 
 // ClaimMetrics returns (speechRMSdB, noiseFloordB) for acoustic-group arbitration,

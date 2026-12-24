@@ -12,44 +12,54 @@ import (
 	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
 )
 
-func (c *Client) playLocalCueForTurn(ctx context.Context, cueName, turnID string, gen uint64, isPlaceholder bool) {
+func (c *Client) startLocalCueLocked(ctx context.Context, cueName string, isPlaceholder bool) bool {
 	pcm, ok := c.sink.CuePCM(cueName)
 	if !ok || len(pcm) == 0 {
-		return
-	}
-	c.mu.Lock()
-	if c.phase != PhaseProcessing || c.turnID != turnID || c.activeGen != gen {
-		c.mu.Unlock()
-		return
+		return false
 	}
 	if isPlaceholder && (c.turnPlayedTTS || c.turnDone) {
-		c.mu.Unlock()
-		return
+		return false
 	}
+	if c.cueCancel != nil {
+		c.cueCancel()
+	}
+	cueCtx, cancel := context.WithCancel(ctx)
+	c.cueCancel = cancel
+	c.activeCues++
 	c.led.SetState(hardware.LEDResponding)
 	c.turnPlayed = true
 	if !isPlaceholder {
 		c.turnPlayedTTS = true
 	}
-	c.mu.Unlock()
+	turnID := c.turnID
+	gen := c.activeGen
 
-	if err := c.sink.PlayCue(ctx, cueName, c.cfg.Playback.CuePriority, 100); err != nil {
-		slog.Warn("play local cue failed", "cue", cueName, "error", err)
-	}
-	c.maybeCompleteTurnPlayback(ctx, turnID, gen)
+	go func() {
+		defer cancel()
+		if err := c.sink.PlayCue(cueCtx, cueName, c.cfg.Playback.CuePriority, 100); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("play local cue failed", "cue", cueName, "error", err)
+		}
+		c.mu.Lock()
+		stillMatch := c.phase == PhaseProcessing && c.turnID == turnID && c.activeGen == gen
+		if stillMatch && c.activeCues > 0 {
+			c.activeCues--
+		}
+		c.mu.Unlock()
+		if stillMatch {
+			c.maybeCompleteTurnPlayback(ctx, turnID, gen)
+		}
+	}()
+	return true
 }
 
 func (c *Client) handleLocalCue(ctx context.Context, msg inboundMsg) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.phase != PhaseProcessing || msg.TurnID != c.turnID || msg.Generation != c.activeGen || c.turnDone {
-		c.mu.Unlock()
 		return
 	}
 	isPlaceholder := msg.Cue != "wake_ack" && msg.Cue != "turn_error" && msg.Cue != "announce"
-	gen := c.activeGen
-	turnID := c.turnID
-	c.mu.Unlock()
-	go c.playLocalCueForTurn(ctx, msg.Cue, turnID, gen, isPlaceholder)
+	c.startLocalCueLocked(ctx, msg.Cue, isPlaceholder)
 }
 
 func (c *Client) handleAudioFrame(ctx context.Context, msg inboundMsg) {
@@ -134,7 +144,7 @@ func (c *Client) handleTurnDone(ctx context.Context, msg inboundMsg) {
 
 func (c *Client) maybeCompleteTurnPlayback(ctx context.Context, turnID string, gen uint64) {
 	c.mu.Lock()
-	if c.phase != PhaseProcessing || c.turnID != turnID || c.activeGen != gen || !c.turnDone || c.finishingPlay {
+	if c.phase != PhaseProcessing || c.turnID != turnID || c.activeGen != gen || !c.turnDone || c.finishingPlay || c.activeCues > 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -271,13 +281,10 @@ func (c *Client) handleHubError(ctx context.Context, msg inboundMsg) {
 		return
 	}
 	if c.phase == PhaseProcessing && !c.turnPlayedTTS && !c.turnDone && msg.Code != "empty_transcript" {
-		if _, ok := c.sink.CuePCM("turn_error"); ok {
+		if c.startLocalCueLocked(ctx, "turn_error", false) {
 			c.turnDone = true
 			c.wantContinue = false
-			turnID := c.turnID
-			gen := c.activeGen
 			c.mu.Unlock()
-			go c.playLocalCueForTurn(ctx, "turn_error", turnID, gen, false)
 			return
 		}
 	}
@@ -522,6 +529,11 @@ func (c *Client) cancelInFlightLocked(reason string, preserveProbe bool) {
 }
 
 func (c *Client) stopTurnStreamLocked() {
+	if c.cueCancel != nil {
+		c.cueCancel()
+		c.cueCancel = nil
+	}
+	c.activeCues = 0
 	if c.turnStream != nil {
 		st := c.turnStream
 		c.turnStream = nil

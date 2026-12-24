@@ -125,13 +125,15 @@ type Client struct {
 
 	duckedForCapture bool
 
-	turnStream    playback.Stream
-	turnPlayed    bool
-	turnPlayedTTS bool
-	turnDone      bool
-	silentDone    bool
-	wantContinue  bool
-	finishingPlay bool
+	turnStream       playback.Stream
+	activeCues       int
+	cueCancel        context.CancelFunc
+	turnPlayed       bool
+	turnPlayedTTS    bool
+	turnDone         bool
+	silentDone       bool
+	wantContinue     bool
+	finishingPlay    bool
 
 	// Outbound binary PCM16 frames queued during CAPTURING so the audio loop never blocks on WS I/O.
 	audioCh chan []byte
@@ -505,14 +507,19 @@ func (c *Client) OnWake(ev wake.Event) bool {
 		return false
 	}
 	if c.phase == PhaseProcessing || c.phase == PhaseAnnouncing {
-		if !c.cfg.Node.IsFullDuplex() {
+		// Only confident wakes may barge in (matching ESPHome full-duplex policy).
+		if !c.cfg.Node.IsFullDuplex() || ev.Candidate {
 			c.mu.Unlock()
 			return false
 		}
 	}
-	if !c.observer.HasRecentVoice(ev.GentleVAD) && !ev.Candidate {
-		// Still allow wake if audio rail has recent voice or AEC output is low-level clean speech.
-		slog.Debug("wake fired with low recent voice peak", "beam", ev.BeamIndex, "prob", ev.Probability)
+	if !c.observer.HasRecentVoice(ev.GentleVAD) {
+		peakDB, floorDB := c.observer.RecentVoiceStats()
+		c.mu.Unlock()
+		slog.Info("ignoring quiet-room wake trigger",
+			"beam", ev.BeamIndex, "prob", ev.Probability, "candidate", ev.Candidate,
+			"peak_dbfs", peakDB, "floor_dbfs", floorDB)
+		return false
 	}
 
 	promoting := c.phase == PhaseClaiming && c.claimIsCandidate && !ev.Candidate
@@ -794,12 +801,10 @@ func (c *Client) finishCapture(wakeOnly bool) {
 			localThinking = true
 		}
 	}
-	gen := c.activeGen
-	c.mu.Unlock()
-
 	if localCueName != "" {
-		go c.playLocalCueForTurn(context.Background(), localCueName, turnID, gen, !wakeOnly)
+		c.startLocalCueLocked(context.Background(), localCueName, !wakeOnly)
 	}
+	c.mu.Unlock()
 
 	payload := map[string]any{
 		"type":     "audio_end",
