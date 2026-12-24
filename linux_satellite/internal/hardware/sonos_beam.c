@@ -570,11 +570,12 @@ int sonos_beam_toggle_micctl(const char *micctl_dev, char *err_buf, size_t err_c
         snprintf(err_buf, err_cap, "open(%s): %s", path, strerror(errno));
         return -1;
     }
-    int rc = ioctl(fd, 0x40000001UL, 0);
+    unsigned char val = 0; /* 0 = unmuted (MICCTL_SET expects pointer to uint8 value) */
+    int rc = ioctl(fd, 0x40000001UL, &val);
     int saved = errno;
     close(fd);
     if (rc < 0) {
-        snprintf(err_buf, err_cap, "ioctl(%s, 0x40000001): %s", path, strerror(saved));
+        snprintf(err_buf, err_cap, "ioctl(%s, 0x40000001, &0): %s", path, strerror(saved));
         return -1;
     }
     return 0;
