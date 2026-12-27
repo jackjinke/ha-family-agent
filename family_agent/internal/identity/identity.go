@@ -42,6 +42,7 @@ type MemberRecord struct {
 	FallbackNotifyService string
 	SpeechPace            string
 	VADSilenceMS          int
+	NoMemoryProfile       bool
 	Active                bool
 	CreatedAt             time.Time
 }
@@ -107,6 +108,7 @@ func (r *StoreResolver) SeedFromConfig(ctx context.Context) error {
 				FallbackNotifyService: member.FallbackNotifyService,
 				SpeechPace:            defaults.SpeechPace,
 				VADSilenceMS:          defaults.VADSilenceMS,
+				NoMemoryProfile:       !member.HasMemoryProfile(),
 				Active:                true,
 				CreatedAt:             createdAt,
 			}); err != nil {
@@ -120,11 +122,13 @@ func (r *StoreResolver) SeedFromConfig(ctx context.Context) error {
 func (r *StoreResolver) Resolve(ctx context.Context, in IdentityInput) domain.SpeakerContext {
 	if in.HAUserID != "" {
 		var member MemberRecord
+		var memProfile int
 		err := r.db.SQL().QueryRowContext(ctx, `
-			SELECT member_id, display_name, role, speech_pace, vad_silence_ms
+			SELECT member_id, display_name, role, speech_pace, vad_silence_ms, memory_profile
 			FROM members WHERE ha_user_id = ? AND active = 1`, in.HAUserID).
-			Scan(&member.MemberID, &member.DisplayName, &member.Role, &member.SpeechPace, &member.VADSilenceMS)
+			Scan(&member.MemberID, &member.DisplayName, &member.Role, &member.SpeechPace, &member.VADSilenceMS, &memProfile)
 		if err == nil {
+			member.NoMemoryProfile = memProfile == 0
 			return r.identifiedContext(in, member)
 		}
 		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
@@ -214,18 +218,23 @@ func (r *StoreResolver) identifiedContext(in IdentityInput, member MemberRecord)
 	household := domain.ScopeTarget{Scope: domain.ScopeHousehold, OwnerID: "household"}
 	personal := domain.ScopeTarget{Scope: domain.ScopeMember, OwnerID: member.MemberID}
 	session := domain.ScopeTarget{Scope: domain.ScopeSession}
-	allowPrivate := in.Node.PrivacyLevel == domain.PrivacyPrivate
+	readScopes := []domain.ScopeTarget{room, household, session}
+	allowPrivate := false
 	writeAuthority := domain.WriteAuthority{
-		AllowPrivateWrite: allowPrivate,
-		SourceNodeID:      in.Node.NodeID,
-		SourceTurnID:      in.TurnID,
+		SourceNodeID: in.Node.NodeID,
+		SourceTurnID: in.TurnID,
 	}
-	switch member.Role {
-	case domain.RoleAdult, domain.RoleSenior:
-		writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal, household, room}
-		writeAuthority.CanSupersede = true
-	case domain.RoleChild:
-		writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal}
+	if !member.NoMemoryProfile {
+		readScopes = []domain.ScopeTarget{room, household, personal, session}
+		allowPrivate = in.Node.PrivacyLevel == domain.PrivacyPrivate
+		writeAuthority.AllowPrivateWrite = allowPrivate
+		switch member.Role {
+		case domain.RoleAdult, domain.RoleSenior:
+			writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal, household, room}
+			writeAuthority.CanSupersede = true
+		case domain.RoleChild:
+			writeAuthority.AllowedWriteScopes = []domain.ScopeTarget{personal}
+		}
 	}
 
 	defaults := r.cfg.RoleDefaults[member.Role]
@@ -237,7 +246,7 @@ func (r *StoreResolver) identifiedContext(in IdentityInput, member MemberRecord)
 		Confidence:  1,
 		Source:      "ha_user",
 		Policy: domain.Policy{
-			AllowedReadScopes:  []domain.ScopeTarget{room, household, personal, session},
+			AllowedReadScopes:  readScopes,
 			AllowPrivateMemory: allowPrivate,
 			WriteAuthority:     writeAuthority,
 			SpeechPace:         cmp.Or(member.SpeechPace, defaults.SpeechPace, in.Node.DefaultSpeechPace),
@@ -258,6 +267,7 @@ func (r *StoreResolver) UpsertMember(ctx context.Context, m MemberRecord) error 
 			fallback_notify_service = excluded.fallback_notify_service,
 			speech_pace = excluded.speech_pace,
 			vad_silence_ms = excluded.vad_silence_ms,
+			memory_profile = excluded.memory_profile,
 			active = excluded.active`, m)
 }
 
@@ -266,8 +276,8 @@ type memberExecer interface {
 }
 
 const memberValues = `(member_id, display_name, role, ha_user_id, room_presence_entity,
-	fallback_notify_service, speech_pace, vad_silence_ms, active, created_at)
-	VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?)`
+	fallback_notify_service, speech_pace, vad_silence_ms, memory_profile, active, created_at)
+	VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?)`
 
 func writeMember(ctx context.Context, db memberExecer, statement string, m MemberRecord) error {
 	if strings.TrimSpace(m.MemberID) == "" {
@@ -282,9 +292,13 @@ func writeMember(ctx context.Context, db memberExecer, statement string, m Membe
 	if m.CreatedAt.IsZero() {
 		m.CreatedAt = time.Now()
 	}
+	memProfile := 1
+	if m.NoMemoryProfile {
+		memProfile = 0
+	}
 	_, err := db.ExecContext(ctx, statement,
 		m.MemberID, m.DisplayName, m.Role, m.HAUserID, m.RoomPresenceEntity,
-		m.FallbackNotifyService, m.SpeechPace, m.VADSilenceMS, m.Active, store.FormatTime(m.CreatedAt))
+		m.FallbackNotifyService, m.SpeechPace, m.VADSilenceMS, memProfile, m.Active, store.FormatTime(m.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("write member %q: %w", m.MemberID, err)
 	}
@@ -293,15 +307,17 @@ func writeMember(ctx context.Context, db memberExecer, statement string, m Membe
 
 const selectMember = `SELECT member_id, display_name, role, COALESCE(ha_user_id, ''),
 	COALESCE(room_presence_entity, ''), COALESCE(fallback_notify_service, ''),
-	speech_pace, vad_silence_ms, active, created_at FROM members`
+	speech_pace, vad_silence_ms, memory_profile, active, created_at FROM members`
 
 func scanMember(row interface{ Scan(...any) error }) (MemberRecord, error) {
 	var m MemberRecord
+	var memProfile int
 	var createdAt string
 	if err := row.Scan(&m.MemberID, &m.DisplayName, &m.Role, &m.HAUserID, &m.RoomPresenceEntity,
-		&m.FallbackNotifyService, &m.SpeechPace, &m.VADSilenceMS, &m.Active, &createdAt); err != nil {
+		&m.FallbackNotifyService, &m.SpeechPace, &m.VADSilenceMS, &memProfile, &m.Active, &createdAt); err != nil {
 		return MemberRecord{}, err
 	}
+	m.NoMemoryProfile = memProfile == 0
 	var err error
 	m.CreatedAt, err = store.ParseTime(createdAt)
 	if err != nil {

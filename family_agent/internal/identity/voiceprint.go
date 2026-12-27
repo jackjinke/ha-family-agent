@@ -185,7 +185,7 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 		return domain.SpeakerContext{}, false
 	}
 	rows, err := r.db.SQL().QueryContext(ctx, `
-		SELECT m.member_id, m.display_name, m.role, m.speech_pace, m.vad_silence_ms,
+		SELECT m.member_id, m.display_name, m.role, m.speech_pace, m.vad_silence_ms, m.memory_profile,
 		       CASE WHEN typeof(v.embedding) = 'blob' AND length(v.embedding) = ? THEN v.embedding END
 		FROM member_voiceprints v
 		JOIN members m ON m.member_id = v.member_id
@@ -205,11 +205,13 @@ func (r *StoreResolver) resolveByVoiceprint(ctx context.Context, in IdentityInpu
 	bestByMember := make(map[string]memberScore)
 	for rows.Next() {
 		var m MemberRecord
+		var memProfile int
 		var blob []byte
-		if err := rows.Scan(&m.MemberID, &m.DisplayName, &m.Role, &m.SpeechPace, &m.VADSilenceMS, &blob); err != nil {
+		if err := rows.Scan(&m.MemberID, &m.DisplayName, &m.Role, &m.SpeechPace, &m.VADSilenceMS, &memProfile, &blob); err != nil {
 			slog.WarnContext(ctx, "voiceprint row unreadable", "error", err)
 			return domain.SpeakerContext{}, false
 		}
+		m.NoMemoryProfile = memProfile == 0
 		sim, valid := scoreVoiceprint(probe, probeNorm, blob)
 		if !valid {
 			// A damaged enrollment may be the runner-up. Do not grant authority from a partial roster.

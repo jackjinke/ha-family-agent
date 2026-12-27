@@ -299,6 +299,54 @@ done
 	}
 }
 
+func TestVoiceprintRegularMemberNoMemoryProfileKeepsStrangerIsolation(t *testing.T) {
+	h := newTestHub(t)
+	ctx := h_ctx(t)
+	h.identity.SetVoiceprintEmbedder(identity.NewSpectralEmbedder(), 0.80, 0.08)
+
+	// Upsert a regular household speaker with memory_profile: false and no HA user.
+	must(t, h.identity.UpsertMember(ctx, identity.MemberRecord{
+		MemberID:        "regular_1",
+		DisplayName:     "Regular One",
+		Role:            domain.RoleSenior,
+		NoMemoryProfile: true,
+		Active:          true,
+	}))
+	regularPCM := synthHarmonicPCM16(16000, 1200, []float64{210, 420, 630})
+	strangerPCM := synthHarmonicPCM16(16000, 1200, []float64{130, 195, 260, 1400, 2800})
+	must(t, h.identity.EnrollSample(ctx, "regular_1", regularPCM))
+
+	node, ok := h.nodes.Profile(study)
+	if !ok {
+		t.Fatal("missing test node")
+	}
+	node.PrivacyLevel = domain.PrivacyPrivate
+
+	// 1. Regular household speaker resolves as Identified with full role ToolRole,
+	//    but zero personal memory read/write authority and no private memory access.
+	regSpk := h.identity.Resolve(ctx, identity.IdentityInput{Node: node, AudioPCM16: regularPCM})
+	if regSpk.Kind != domain.IdentityIdentified || regSpk.MemberID != "regular_1" || regSpk.Policy.ToolRole != domain.RoleSenior {
+		t.Fatalf("expected identified senior regular_1, got %+v", regSpk)
+	}
+	if regSpk.Policy.AllowPrivateMemory {
+		t.Fatalf("expected AllowPrivateMemory=false for memory_profile=false member")
+	}
+	if regSpk.Policy.WriteAuthority.HasWriteScopes() {
+		t.Fatalf("expected no durable write scopes for memory_profile=false member, got %+v", regSpk.Policy.WriteAuthority)
+	}
+	for _, sc := range regSpk.Policy.AllowedReadScopes {
+		if sc.Scope == domain.ScopeMember {
+			t.Fatalf("expected no ScopeMember read scope for memory_profile=false member, got %+v", regSpk.Policy.AllowedReadScopes)
+		}
+	}
+
+	// 2. Unenrolled stranger still resolves distinctly as Unenrolled.
+	strSpk := h.identity.Resolve(ctx, identity.IdentityInput{Node: node, AudioPCM16: strangerPCM})
+	if strSpk.Kind != domain.IdentityUnenrolled || strSpk.MemberID != "" || strSpk.Policy.ToolRole != domain.RoleUnenrolled {
+		t.Fatalf("expected stranger to remain unenrolled, got %+v", strSpk)
+	}
+}
+
 func h_ctx(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

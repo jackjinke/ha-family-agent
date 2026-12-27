@@ -46,6 +46,8 @@ members:
   - member_id: "senior_2"
     display_name: "Senior Two"
     role: "senior"
+    # Optional: recognize voice for wake/home controls without a personal memory profile or HA user.
+    memory_profile: false
   - member_id: "child_1"
     display_name: "Child One"
     role: "child"

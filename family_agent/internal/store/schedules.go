@@ -10,6 +10,7 @@ func initializeSchema(tx *sql.Tx) error {
 	const (
 		phoneScheduleVersion = 1
 		dropAssistVersion    = 2
+		memoryProfileVersion = 3
 	)
 	var version int
 	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
@@ -58,6 +59,20 @@ func initializeSchema(tx *sql.Tx) error {
 			}
 		}
 		if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+			return err
+		}
+	}
+	if version < memoryProfileVersion {
+		hasCol, err := tableHasColumn(tx, "members", "memory_profile")
+		if err != nil {
+			return fmt.Errorf("inspect members table: %w", err)
+		}
+		if !hasCol {
+			if _, err := tx.Exec(`ALTER TABLE members ADD COLUMN memory_profile INTEGER NOT NULL DEFAULT 1`); err != nil {
+				return fmt.Errorf("add members.memory_profile: %w", err)
+			}
+		}
+		if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
 			return err
 		}
 	}

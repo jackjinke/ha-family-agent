@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS members (
     fallback_notify_service TEXT,        -- e.g., notify.mobile_app_* when presence unknown
     speech_pace             TEXT NOT NULL DEFAULT 'normal',
     vad_silence_ms          INTEGER NOT NULL DEFAULT 900,
+    memory_profile          INTEGER NOT NULL DEFAULT 1,
     active                  INTEGER NOT NULL DEFAULT 1,
     created_at              TEXT NOT NULL
 );

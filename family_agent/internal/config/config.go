@@ -240,6 +240,13 @@ type MemberConfig struct {
 	HAUserID              string      `yaml:"ha_user_id"`
 	RoomPresenceEntity    string      `yaml:"room_presence_entity"`
 	FallbackNotifyService string      `yaml:"fallback_notify_service"`
+	MemoryProfile         *bool       `yaml:"memory_profile,omitempty"`
+}
+
+// HasMemoryProfile reports whether this member maintains a personal memory profile
+// and durable memory write authority (defaults to true when omitted).
+func (m MemberConfig) HasMemoryProfile() bool {
+	return m.MemoryProfile == nil || *m.MemoryProfile
 }
 
 type HAPolicyConfig struct {

@@ -383,11 +383,14 @@ func TestPolicyOwnedEntityExposureAndSQLiteV2Migration(t *testing.T) {
 	defer reopened.Close()
 	var ver int
 	must(t, reopened.SQL().QueryRowContext(h.ctx, `PRAGMA user_version`).Scan(&ver))
-	if ver != 2 {
-		t.Fatalf("expected PRAGMA user_version=2, got %d", ver)
+	if ver != 3 {
+		t.Fatalf("expected PRAGMA user_version=3, got %d", ver)
 	}
 	if _, err := reopened.SQL().ExecContext(h.ctx, `SELECT assist_entity_id FROM nodes LIMIT 1`); err == nil {
 		t.Fatal("expected nodes.assist_entity_id to be dropped by v2 migration")
+	}
+	if _, err := reopened.SQL().ExecContext(h.ctx, `SELECT memory_profile FROM members LIMIT 1`); err != nil {
+		t.Fatalf("expected members.memory_profile to be present after v3 migration: %v", err)
 	}
 	var legacyID string
 	must(t, reopened.SQL().QueryRowContext(h.ctx, `SELECT node_id FROM nodes WHERE node_id = 'node_legacy'`).Scan(&legacyID))

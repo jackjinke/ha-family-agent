@@ -362,6 +362,7 @@ func (s *Server) upsertMember(w http.ResponseWriter, r *http.Request) {
 		FallbackNotifyService string      `json:"fallback_notify_service"`
 		SpeechPace            string      `json:"speech_pace"`
 		VADSilenceMS          int         `json:"vad_silence_ms"`
+		MemoryProfile         *bool       `json:"memory_profile"`
 		Active                *bool       `json:"active"`
 	}
 	if !readJSON(w, r, &req) {
@@ -374,7 +375,9 @@ func (s *Server) upsertMember(w http.ResponseWriter, r *http.Request) {
 	member := identity.MemberRecord{
 		MemberID: req.MemberID, DisplayName: req.DisplayName, Role: req.Role, HAUserID: req.HAUserID,
 		RoomPresenceEntity: req.RoomPresenceEntity, FallbackNotifyService: req.FallbackNotifyService,
-		SpeechPace: req.SpeechPace, VADSilenceMS: req.VADSilenceMS, Active: req.Active == nil || *req.Active,
+		SpeechPace: req.SpeechPace, VADSilenceMS: req.VADSilenceMS,
+		NoMemoryProfile: req.MemoryProfile != nil && !*req.MemoryProfile,
+		Active:          req.Active == nil || *req.Active,
 	}
 	if err := s.deps.Identity.UpsertMember(r.Context(), member); err != nil {
 		requestFailure(w, r, http.StatusBadRequest, "save member", err)
