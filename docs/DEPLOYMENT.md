@@ -177,6 +177,8 @@ For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a
   2. Say only your wake word and pause ~1.3 s (verify instant Flash `wake_ack` and immediate follow-up listening).
   3. Trigger a clarifying question and answer briefly right after playback finishes (verify follow-up capture latches immediately and stops cleanly after `default_vad_silence_ms`).
 
-## 8. Optional Local Pre-Push Hygiene Guard (Maintainers / Fork Owners)
+## 8. Local Pre-Push Checks (Maintainers / Fork Owners)
 
-If you maintain a public fork alongside a private household overlay, keep personal terms out of tracked scripts by creating a gitignored `.hygiene.local` file in the repository root (one extended regex per line, `#` comments ignored). `./scripts/check-public-hygiene.sh` loads `.hygiene.local` automatically and accepts `--require-local` and `--git-range <rev-range>` so a local `.git/hooks/pre-push` hook can scan both the working tree and every commit diff/message before pushing.
+GitHub runs no CI. Enable the tracked hook once per clone with `git config core.hooksPath .githooks`; it runs `./scripts/check.sh` and blocks the push if any check fails. The hook requires the `.hygiene.local` file described below.
+
+If you maintain a public fork alongside a private household overlay, keep personal terms out of tracked scripts by creating a gitignored `.hygiene.local` file in the repository root (one extended regex per line, `#` comments ignored). `./scripts/check-public-hygiene.sh` loads `.hygiene.local` automatically and accepts `--require-local` and `--git-range <rev-range>`, which the hook uses to scan both the working tree and every commit diff and message in the push.

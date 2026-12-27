@@ -20,8 +20,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install hygiene and test dependencies
-        run: python3 -m pip install --no-cache-dir pytest aiohttp pyyaml
+      - name: Install PyYAML
+        run: python3 -m pip install --no-cache-dir pyyaml
       - name: Verify add-on release version
         id: version
         run: |
@@ -41,20 +41,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"version={version}", file=output)
           PY
-      - name: Run public hygiene and packaging checks
-        run: ./scripts/check-public-hygiene.sh
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: family_agent/go.mod
-          cache-dependency-path: family_agent/go.sum
-      - name: Vet and test Go hub
-        working-directory: family_agent
-        run: |
-          go vet ./...
-          go test -race ./...
-      - name: Run HACS integration tests
-        run: pytest -v custom_components/ha_family_agent/tests/
 
   publish:
     needs: verify

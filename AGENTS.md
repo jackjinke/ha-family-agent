@@ -37,12 +37,8 @@ This repository is public and Apache-2.0 licensed. Keep every tracked file house
 - Optional local guard: maintainers can place private blocklist regexes (one ERE per line, `#` comments allowed) in a gitignored `.hygiene.local` file; `./scripts/check-public-hygiene.sh` loads it automatically and supports `--require-local` and `--git-range <rev-range>` for local `pre-push` hooks.
 ## Verification Gates
 
-Run from the repository root before completing a change. The hygiene check always applies (packaging invariants, YAML/JSON validity, optional `.hygiene.local` blocklist, zero private leakage); run the others when their component changes.
+GitHub runs no CI; do not add test workflows. All checks run locally and must pass before every push:
 
-```sh
-uv run --with pyyaml ./scripts/check-public-hygiene.sh
-(cd family_agent && go vet ./... && go test -race ./...)
-(cd firmware/linux && go vet ./... && go test -race ./...)
-uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
-(cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
-```
+- `./scripts/check.sh` runs public hygiene plus the hub, Linux node, HA integration, and wake-word toolkit tests. While iterating, run only the matching command from that script.
+- `.githooks/pre-push` runs the same script and blocks the push on failure. Enable it once per clone with `git config core.hooksPath .githooks`; never bypass it with `--no-verify`.
+- `.github/workflows/release.yml` only builds and publishes add-on images for version tags.

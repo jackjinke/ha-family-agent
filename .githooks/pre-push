@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Blocks a push unless every local check passes, including a scan of each pushed commit's
+# diff, paths, and message. Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+RANGE_ARGS=()
+
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  if [[ "$local_sha" == "$ZERO_SHA" ]]; then
+    continue
+  fi
+  if [[ "$remote_sha" != "$ZERO_SHA" ]]; then
+    RANGE_ARGS+=(--git-range "$remote_sha..$local_sha")
+  elif git merge-base --is-ancestor origin/main "$local_sha" 2>/dev/null; then
+    RANGE_ARGS+=(--git-range "origin/main..$local_sha")
+  else
+    RANGE_ARGS+=(--git-range "$local_sha")
+  fi
+done
+
+./scripts/check.sh --require-local "${RANGE_ARGS[@]}"

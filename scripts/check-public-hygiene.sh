@@ -33,7 +33,7 @@ done
 
 LOCAL_PAT_FILE=""
 cleanup() {
-  [[ -n "$LOCAL_PAT_FILE" && -f "$LOCAL_PAT_FILE" ]] && rm -f "$LOCAL_PAT_FILE"
+  if [[ -n "$LOCAL_PAT_FILE" ]]; then rm -f "$LOCAL_PAT_FILE"; fi
 }
 trap cleanup EXIT
 
