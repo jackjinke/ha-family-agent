@@ -37,8 +37,4 @@ This repository is public and Apache-2.0 licensed. Keep every tracked file house
 - Optional local guard: maintainers can place private blocklist regexes (one ERE per line, `#` comments allowed) in a gitignored `.hygiene.local` file; `./scripts/check-public-hygiene.sh` loads it automatically and supports `--require-local` and `--git-range <rev-range>` for local `pre-push` hooks.
 ## Verification Gates
 
-GitHub runs no CI; do not add test workflows. All checks run locally and must pass before every push:
-
-- `./scripts/check.sh` runs public hygiene plus the hub, Linux node, HA integration, and wake-word toolkit tests. While iterating, run only the matching command from that script.
-- `.githooks/pre-push` runs the same script and blocks the push on failure. Enable it once per clone with `git config core.hooksPath .githooks`; never bypass it with `--no-verify`.
-- `.github/workflows/release.yml` only builds and publishes add-on images for version tags.
+Run `./scripts/check.sh` from the repository root before completing a change. It covers public hygiene and the hub, Linux node, HA integration, and wake-word toolkit tests.

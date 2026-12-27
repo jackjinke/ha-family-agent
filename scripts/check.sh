@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every verification gate. GitHub runs no CI, so .githooks/pre-push calls this before each push.
+# Runs every verification gate. .githooks/pre-push calls this before each push.
 # Arguments are passed to check-public-hygiene.sh.
 set -euo pipefail
 

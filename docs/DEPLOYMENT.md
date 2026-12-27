@@ -179,6 +179,6 @@ For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a
 
 ## 8. Local Pre-Push Checks (Maintainers / Fork Owners)
 
-GitHub runs no CI. Enable the tracked hook once per clone with `git config core.hooksPath .githooks`; it runs `./scripts/check.sh` and blocks the push if any check fails. The hook requires the `.hygiene.local` file described below.
+Enable the tracked hook once per clone with `git config core.hooksPath .githooks`; it runs `./scripts/check.sh` and blocks the push if any check fails. The hook requires the `.hygiene.local` file described below.
 
 If you maintain a public fork alongside a private household overlay, keep personal terms out of tracked scripts by creating a gitignored `.hygiene.local` file in the repository root (one extended regex per line, `#` comments ignored). `./scripts/check-public-hygiene.sh` loads `.hygiene.local` automatically and accepts `--require-local` and `--git-range <rev-range>`, which the hook uses to scan both the working tree and every commit diff and message in the push.
