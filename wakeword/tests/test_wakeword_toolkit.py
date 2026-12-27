@@ -375,3 +375,98 @@ def test_v8_freezes_validation_thresholds_and_rejects_unsealed_testing(tmp_path,
         f.write("\n")
     assert run("evaluate-v8", validation, calibration, testing, "--output", tmp_path / "bad-report.json") == 2
     assert "seal" in capsys.readouterr().err
+
+
+def test_labeler_server_discovery_spans_tags_parent_padding_and_containment(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+    import wave
+
+    from wakeword_toolkit.labeler import make_labeler_server, parse_speakers_arg
+
+    def make_wav(path, seconds):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * int(16000 * seconds))
+
+    pack = tmp_path / "pack"
+    audio_root = tmp_path / "parents"
+    make_wav(pack / "clips" / "c1.wav", 2.0)
+    make_wav(audio_root / "parent.wav", 6.0)
+    outside = tmp_path / "secret.wav"
+    make_wav(outside, 1.0)
+
+    write_json(pack / "meta.json", {
+        "groups": {
+            "g1": [
+                {"id": "P01", "file": "clips/c1.wav", "asr": "sample wake", "source_file": "parent.wav", "start_s": 2.0, "end_s": 4.0},
+                {"id": "BAD", "file": "../secret.wav", "asr": "escape"},
+            ]
+        },
+        "group_labels": {"g1": "Group 1"},
+    })
+    labels_out = tmp_path / "out" / "labels.json"
+    srv = make_labeler_server(
+        pack,
+        host="127.0.0.1",
+        port=0,
+        labels_path=labels_out,
+        audio_root=audio_root,
+        speakers=parse_speakers_arg("sp1:Speaker One,sp2:Speaker Two"),
+    )
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/api/state", timeout=5) as r:
+            st = json.loads(r.read().decode("utf-8"))
+        assert len(st["items"]) == 2
+        assert st["items"][0]["has_parent"] is True
+        assert [s["id"] for s in st["speakers"]] == ["sp1", "sp2"]
+        assert any(t["id"] == "connected_cmd" for t in st["tags"])
+
+        # Parent context expansion returns 4.0s (2.0s + 1.0s left + 1.0s right) WAV slice
+        with urllib.request.urlopen(f"{base}/api/audio/P01?pad_left=1.0&pad_right=1.0", timeout=5) as r:
+            wav_bytes = r.read()
+            assert r.headers["X-Slice-Start"] == "1.0"
+            assert r.headers["X-Slice-End"] == "5.0"
+        assert len(wav_bytes) == 44 + 16000 * 2 * 4
+
+        # Path traversal outside pack root is strictly rejected
+        try:
+            urllib.request.urlopen(f"{base}/api/audio/BAD", timeout=5)
+            raise AssertionError("expected 404 for escaped path")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+
+        # Atomic save persists verdict + multiple spans + condition tags
+        payload = {
+            "P01": {
+                "verdict": "pos",
+                "speaker": "sp1",
+                "tags": ["connected_cmd", "multi_wake"],
+                "spans": [
+                    {"start_s": 0.2, "end_s": 1.1, "speaker": "sp1"},
+                    {"start_s": 1.4, "end_s": 2.3, "speaker": "sp2"},
+                ],
+            }
+        }
+        req = urllib.request.Request(
+            f"{base}/api/save",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        assert res == {"ok": True, "count": 1}
+        assert read_json(labels_out) == payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

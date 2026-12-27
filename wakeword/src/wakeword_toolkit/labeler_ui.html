@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wake-Word Audio Labeler</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --panel: #171c26;
+    --panel-2: #1f2633;
+    --border: #2b3446;
+    --fg: #e8edf5;
+    --muted: #8f9bb3;
+    --accent: #5b9bff;
+    --pos: #22c55e;
+    --pos-bg: rgba(34, 197, 94, 0.16);
+    --neg: #ef4444;
+    --neg-bg: rgba(239, 68, 68, 0.16);
+    --skip: #f59e0b;
+    --skip-bg: rgba(245, 158, 11, 0.16);
+    --span: rgba(34, 197, 94, 0.28);
+    --span-active: rgba(91, 155, 255, 0.36);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+  .pill {
+    font-size: 12px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .pill.saved { color: var(--pos); border-color: rgba(34,197,94,0.4); }
+  .progress-wrap { display: flex; align-items: center; gap: 10px; flex: 1; max-width: 380px; }
+  .bar { flex: 1; height: 8px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--pos)); width: 0%; transition: width .2s; }
+  .tabs {
+    display: flex;
+    gap: 8px;
+    padding: 8px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .tab {
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 11px;
+    cursor: pointer;
+    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab.active { background: rgba(91,155,255,0.16); color: var(--fg); border-color: var(--accent); }
+  .main { display: flex; flex: 1; min-height: 0; }
+  .sidebar {
+    width: 320px;
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    padding: 8px;
+    background: #12161f;
+  }
+  .item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    margin-bottom: 4px;
+  }
+  .item:hover { background: var(--panel); }
+  .item.active { background: var(--panel-2); border-color: var(--accent); }
+  .badge {
+    width: 22px; height: 22px;
+    border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700; flex-shrink: 0;
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+  }
+  .badge.pos { background: var(--pos-bg); color: var(--pos); border-color: var(--pos); }
+  .badge.neg { background: var(--neg-bg); color: var(--neg); border-color: var(--neg); }
+  .badge.skip { background: var(--skip-bg); color: var(--skip); border-color: var(--skip); }
+  .item-info { min-width: 0; flex: 1; }
+  .item-top { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .item-id { font-weight: 700; color: var(--fg); }
+  .item-asr { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stage {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 980px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 18px;
+  }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+  .clip-id { font-size: 20px; font-weight: 800; }
+  .asr-box {
+    font-size: 16px;
+    font-weight: 600;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    margin-top: 6px;
+  }
+  .wave-wrap {
+    position: relative;
+    height: 132px;
+    background: #0c1017;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    cursor: crosshair;
+    margin-bottom: 10px;
+    user-select: none;
+  }
+  canvas { width: 100%; height: 100%; display: block; }
+  .audio-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  audio { flex: 1; height: 34px; min-width: 220px; }
+  .btn {
+    background: var(--panel-2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 12px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.16);
+    color: var(--fg);
+  }
+  .span-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .span-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .span-chip.selected { border-color: var(--accent); background: rgba(91,155,255,0.18); }
+  .span-chip button {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font-weight: 700;
+  }
+  .span-chip button:hover { color: var(--neg); }
+  .verdict-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .vbtn {
+    padding: 13px 12px;
+    border-radius: 10px;
+    border: 2px solid var(--border);
+    background: var(--panel-2);
+    color: var(--fg);
+    cursor: pointer;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .vbtn .vtitle { font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; }
+  .vbtn .vdesc { font-size: 12px; color: var(--muted); }
+  .vbtn.pos:hover, .vbtn.pos.selected { border-color: var(--pos); background: var(--pos-bg); }
+  .vbtn.neg:hover, .vbtn.neg.selected { border-color: var(--neg); background: var(--neg-bg); }
+  .vbtn.skip:hover, .vbtn.skip.selected { border-color: var(--skip); background: var(--skip-bg); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; align-items: center; }
+  .chip-label { font-size: 12px; color: var(--muted); min-width: 72px; }
+  .chip {
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .chip.selected { border-color: var(--accent); background: rgba(91,155,255,0.2); color: var(--fg); font-weight: 600; }
+  .chip.tag-on { border-color: var(--skip); background: var(--skip-bg); color: var(--fg); font-weight: 600; }
+  .note-input {
+    width: 100%;
+    margin-top: 10px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #0c1017;
+    color: var(--fg);
+    font-size: 13px;
+  }
+  .nav-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.65; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    Wake-Word Audio Labeler
+    <span id="saveStatus" class="pill saved">Auto-save ready</span>
+  </div>
+  <div class="progress-wrap">
+    <div class="bar"><div id="barFill" class="bar-fill"></div></div>
+    <span id="progressText" class="pill">0 / 0</span>
+  </div>
+  <div style="display:flex;gap:8px;">
+    <button class="btn" onclick="jumpNextUnlabeled()">Next unlabeled <span class="kbd">U</span></button>
+    <button class="btn" onclick="exportJson()">Export JSON</button>
+  </div>
+</header>
+
+<div class="tabs" id="tabs"></div>
+
+<div class="main">
+  <div class="sidebar" id="sidebar"></div>
+  <div class="stage">
+    <div class="card">
+      <div class="meta-row">
+        <span class="clip-id" id="clipId">-</span>
+        <span class="pill" id="clipFolder">-</span>
+        <span class="pill" id="clipMeta">-</span>
+      </div>
+      <div style="font-size:12px;color:var(--muted)" id="clipFile">-</div>
+      <div class="asr-box" id="clipAsr">-</div>
+    </div>
+
+    <div class="card">
+      <div class="wave-wrap" id="waveWrap" title="Click to seek; drag horizontally to mark exact wake phrase span(s)">
+        <canvas id="waveCanvas"></canvas>
+      </div>
+      <div class="audio-controls">
+        <button class="btn" onclick="replay()">Replay <span class="kbd">Space</span></button>
+        <button class="btn" onclick="playSelectedSpan()" id="btnPlaySpan" disabled>Play span <span class="kbd">L</span></button>
+        <button class="btn" onclick="expandContext(1.5, 0)" id="btnPadL" style="display:none">← -1.5s</button>
+        <button class="btn" onclick="expandContext(0, 1.5)" id="btnPadR" style="display:none">+1.5s →</button>
+        <button class="btn" onclick="resetContext()" id="btnPadReset" style="display:none">Reset crop</button>
+        <audio id="player" controls preload="auto"></audio>
+        <label class="toggle"><input type="checkbox" id="gainBoost" checked> Boost +12dB</label>
+      </div>
+      <div class="span-bar" id="spanBar"></div>
+    </div>
+
+    <div class="card">
+      <div class="verdict-grid">
+        <button class="vbtn pos" id="btnPos" onclick="setVerdict('pos')">
+          <div class="vtitle"><span>Wake Positive</span><span class="kbd">1</span></div>
+          <div class="vdesc">Valid wake phrase (drag waveform to mark exact spans)</div>
+        </button>
+        <button class="vbtn neg" id="btnNeg" onclick="setVerdict('neg')">
+          <div class="vtitle"><span>Non-Wake Negative</span><span class="kbd">2</span></div>
+          <div class="vdesc">Speech / TV / half-phrase / false trigger</div>
+        </button>
+        <button class="vbtn skip" id="btnSkip" onclick="setVerdict('skip')">
+          <div class="vtitle"><span>Skip / Discard</span><span class="kbd">3</span></div>
+          <div class="vdesc">Truncated / too noisy / ambiguous</div>
+        </button>
+      </div>
+
+      <div class="chip-row" id="speakerRow"></div>
+      <div class="chip-row" id="tagRow"></div>
+
+      <input id="noteInput" class="note-input" placeholder="Optional note (Enter to save)" />
+    </div>
+
+    <div class="nav-row">
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="step(-1)">← Prev <span class="kbd">←</span></button>
+        <button class="btn" onclick="step(1)">Next → <span class="kbd">→</span></button>
+        <button class="btn" onclick="clearCurrent()" style="color:var(--muted)">Clear <span class="kbd">0</span></button>
+      </div>
+      <div style="display:flex;gap:12px;align-items:center;">
+        <label class="toggle"><input type="checkbox" id="autoPlay" checked> Auto-play</label>
+        <label class="toggle"><input type="checkbox" id="autoNext" checked> Auto-advance</label>
+        <label class="toggle"><input type="checkbox" id="onlyUnlabeled"> Unlabeled only</label>
+      </div>
+    </div>
+
+    <div class="hint">
+      Drag on waveform (or press <code>[</code> / <code>]</code> at playhead) to mark one or more exact wake spans; select a span chip to assign a per-span speaker or press <code>L</code> to audition only that span.
+      Shortcuts: <code>Space</code>/<code>R</code> replay · <code>1</code>/<code>2</code>/<code>3</code>/<code>0</code> verdict · <code>C/M/B/G/T/H/V</code> condition tags · <code>←/→</code> navigate · <code>U</code> next unlabeled.
+    </div>
+  </div>
+</div>
+
+<script>
+let state = { groups: [], group_labels: {}, items: [], speakers: [], tags: [], labels: {}, labels_file: "labels.json" };
+let activeFolder = "all";
+let currentId = null;
+let selectedSpanIdx = -1;
+let padLeft = 0, padRight = 0;
+let waveData = null;
+let dragging = false, dragStartX = 0, dragCurrX = 0;
+let markInSec = null;
+let spanStopAt = null;
+let audioCtx = null, mediaSrc = null, gainNode = null, rafId = null;
+
+const player = document.getElementById("player");
+const canvas = document.getElementById("waveCanvas");
+const ctx2d = canvas.getContext("2d");
+
+function setupGain() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AC();
+  mediaSrc = audioCtx.createMediaElementSource(player);
+  gainNode = audioCtx.createGain();
+  gainNode.gain.value = document.getElementById("gainBoost").checked ? 4.0 : 1.0;
+  mediaSrc.connect(gainNode);
+  gainNode.connect(audioCtx.destination);
+}
+
+document.getElementById("gainBoost").addEventListener("change", (e) => {
+  if (gainNode) gainNode.gain.value = e.target.checked ? 4.0 : 1.0;
+});
+document.getElementById("onlyUnlabeled").addEventListener("change", renderSidebar);
+document.getElementById("noteInput").addEventListener("change", saveNote);
+document.getElementById("noteInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.target.blur(); saveNote(); }
+});
+
+function curLabel() {
+  return state.labels[currentId] || {};
+}
+
+function ensureLabel() {
+  if (!state.labels[currentId]) state.labels[currentId] = {};
+  return state.labels[currentId];
+}
+
+function saveNote() {
+  if (!currentId) return;
+  const val = document.getElementById("noteInput").value.trim();
+  if (!state.labels[currentId] && !val) return;
+  ensureLabel().note = val;
+  persist();
+}
+
+function visibleItems() {
+  const onlyUn = document.getElementById("onlyUnlabeled").checked;
+  return state.items.filter(it => {
+    if (activeFolder !== "all" && it.folder !== activeFolder) return false;
+    if (onlyUn && state.labels[it.id]?.verdict) return false;
+    return true;
+  });
+}
+
+function renderTabs() {
+  const el = document.getElementById("tabs");
+  el.innerHTML = "";
+  const keys = [...state.groups, "all"];
+  for (const k of keys) {
+    const subset = k === "all" ? state.items : state.items.filter(x => x.folder === k);
+    const done = subset.filter(x => state.labels[x.id]?.verdict).length;
+    const btn = document.createElement("button");
+    btn.className = "tab" + (activeFolder === k ? " active" : "");
+    const title = k === "all" ? "All" : (state.group_labels[k] || k);
+    btn.innerHTML = `${escapeHtml(title)} <span style="opacity:.8;font-size:11px">${done}/${subset.length}</span>`;
+    btn.onclick = () => {
+      activeFolder = k;
+      renderTabs();
+      renderSidebar();
+      const vis = visibleItems();
+      if (vis.length && !vis.some(x => x.id === currentId)) selectItem(vis[0].id, false);
+    };
+    el.appendChild(btn);
+  }
+  const totDone = state.items.filter(x => state.labels[x.id]?.verdict).length;
+  document.getElementById("progressText").textContent = `${totDone} / ${state.items.length}`;
+  document.getElementById("barFill").style.width = `${state.items.length ? (100 * totDone / state.items.length) : 0}%`;
+}
+
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[m]));
+}
+
+function badgeChar(v) {
+  return v === "pos" ? "✓" : v === "neg" ? "✕" : v === "skip" ? "!" : "·";
+}
+
+function renderSidebar() {
+  const el = document.getElementById("sidebar");
+  const vis = visibleItems();
+  el.innerHTML = "";
+  for (const it of vis) {
+    const lb = state.labels[it.id] || {};
+    const div = document.createElement("div");
+    div.className = "item" + (it.id === currentId ? " active" : "");
+    const spanCount = (lb.spans || []).length;
+    const extra = [it.dur ? `${it.dur}s` : "", lb.speaker || it.spk_hint || "", spanCount ? `${spanCount}sp` : ""].filter(Boolean).join(" · ");
+    div.innerHTML = `
+      <span class="badge ${lb.verdict || ""}">${badgeChar(lb.verdict)}</span>
+      <div class="item-info">
+        <div class="item-top"><span class="item-id">${escapeHtml(it.id)}</span><span>${escapeHtml(extra)}</span></div>
+        <div class="item-asr">${escapeHtml(it.asr || it.file)}</div>
+      </div>`;
+    div.onclick = () => selectItem(it.id, document.getElementById("autoPlay").checked);
+    el.appendChild(div);
+  }
+  const activeEl = el.querySelector(".item.active");
+  if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+}
+
+function renderChips() {
+  const lb = curLabel();
+  const spans = lb.spans || [];
+  const activeSpan = (selectedSpanIdx >= 0 && selectedSpanIdx < spans.length) ? spans[selectedSpanIdx] : null;
+  const activeSpk = activeSpan ? (activeSpan.speaker || "") : (lb.speaker || "");
+
+  const spkRow = document.getElementById("speakerRow");
+  spkRow.innerHTML = `<span class="chip-label">${activeSpan ? `Span #${selectedSpanIdx + 1} spk:` : "Speaker:"}</span>`;
+  for (const s of state.speakers) {
+    const btn = document.createElement("button");
+    btn.className = "chip" + (activeSpk === s.id ? " selected" : "");
+    btn.innerHTML = `${escapeHtml(s.label)}${s.key ? ` <span class="kbd">${s.key.toUpperCase()}</span>` : ""}`;
+    btn.onclick = () => toggleSpeaker(s.id);
+    spkRow.appendChild(btn);
+  }
+
+  const tagSet = new Set(lb.tags || []);
+  const tagRow = document.getElementById("tagRow");
+  tagRow.innerHTML = `<span class="chip-label">Conditions:</span>`;
+  for (const t of state.tags) {
+    const btn = document.createElement("button");
+    btn.className = "chip" + (tagSet.has(t.id) ? " tag-on" : "");
+    btn.innerHTML = `${escapeHtml(t.label)} <span class="kbd">${t.key.toUpperCase()}</span>`;
+    btn.onclick = () => toggleTag(t.id);
+    tagRow.appendChild(btn);
+  }
+}
+
+function renderSpanBar() {
+  const bar = document.getElementById("spanBar");
+  const spans = curLabel().spans || [];
+  document.getElementById("btnPlaySpan").disabled = !(selectedSpanIdx >= 0 && selectedSpanIdx < spans.length);
+  bar.innerHTML = `<span style="font-size:12px;color:var(--muted)">Wake spans (${spans.length}):</span>`;
+  if (!spans.length) {
+    const hint = document.createElement("span");
+    hint.style.cssText = "font-size:12px;color:var(--muted)";
+    hint.textContent = "Drag on waveform or press [ and ] to mark exact wake boundaries";
+    bar.appendChild(hint);
+    return;
+  }
+  spans.forEach((sp, i) => {
+    const chip = document.createElement("span");
+    chip.className = "span-chip" + (i === selectedSpanIdx ? " selected" : "");
+    const spkText = sp.speaker ? ` · ${sp.speaker}` : "";
+    chip.innerHTML = `#${i + 1} ${sp.start_s.toFixed(2)}–${sp.end_s.toFixed(2)}s${escapeHtml(spkText)} `;
+    chip.onclick = () => { selectedSpanIdx = (selectedSpanIdx === i ? -1 : i); renderSpanBar(); renderChips(); renderWaveFrame(); };
+    const del = document.createElement("button");
+    del.textContent = "×";
+    del.title = "Delete span";
+    del.onclick = (e) => { e.stopPropagation(); deleteSpan(i); };
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+
+function addSpan(s0, e0) {
+  if (!currentId) return;
+  const a = Math.max(0, Math.min(s0, e0));
+  const b = Math.max(s0, e0);
+  if (b - a < 0.15) return;
+  const lb = ensureLabel();
+  lb.spans = lb.spans || [];
+  lb.spans.push({ start_s: Number(a.toFixed(3)), end_s: Number(b.toFixed(3)), speaker: lb.speaker || "" });
+  lb.spans.sort((x, y) => x.start_s - y.start_s);
+  selectedSpanIdx = lb.spans.findIndex(x => x.start_s === Number(a.toFixed(3)) && x.end_s === Number(b.toFixed(3)));
+  if (lb.spans.length > 1) {
+    lb.tags = Array.from(new Set([...(lb.tags || []), "multi_wake"]));
+  }
+  persist();
+  renderSpanBar();
+  renderChips();
+  renderSidebar();
+  renderWaveFrame();
+}
+
+function deleteSpan(idx) {
+  const lb = curLabel();
+  if (!lb.spans || idx < 0 || idx >= lb.spans.length) return;
+  lb.spans.splice(idx, 1);
+  if (selectedSpanIdx >= lb.spans.length) selectedSpanIdx = lb.spans.length - 1;
+  persist();
+  renderSpanBar();
+  renderChips();
+  renderSidebar();
+  renderWaveFrame();
+}
+
+function playSelectedSpan() {
+  const spans = curLabel().spans || [];
+  if (selectedSpanIdx < 0 || selectedSpanIdx >= spans.length) return;
+  const sp = spans[selectedSpanIdx];
+  setupGain();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  spanStopAt = sp.end_s;
+  player.currentTime = sp.start_s;
+  player.play().catch(() => {});
+}
+
+async function drawWaveform(url) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(300, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(90, Math.floor(rect.height * dpr));
+  try {
+    const resp = await fetch(url);
+    const buf = await resp.arrayBuffer();
+    const samples = new Int16Array(buf, 44);
+    const bins = Math.min(600, Math.floor(canvas.width / 2));
+    const step = Math.max(1, Math.floor(samples.length / bins));
+    const peaks = new Float32Array(bins);
+    let maxP = 0.01;
+    for (let i = 0; i < bins; i++) {
+      let m = 0;
+      const start = i * step;
+      const end = Math.min(samples.length, start + step);
+      for (let j = start; j < end; j++) {
+        const a = Math.abs(samples[j]) / 32768;
+        if (a > m) m = a;
+      }
+      peaks[i] = m;
+      if (m > maxP) maxP = m;
+    }
+    waveData = { peaks, maxP, dur: samples.length / 16000 };
+    renderWaveFrame();
+  } catch {
+    waveData = null;
+  }
+}
+
+function renderWaveFrame() {
+  const w = canvas.width, h = canvas.height;
+  ctx2d.clearRect(0, 0, w, h);
+  if (!waveData) return;
+  const { peaks, maxP } = waveData;
+  const dur = (player.duration && isFinite(player.duration)) ? player.duration : waveData.dur;
+  const mid = h / 2;
+  const bw = w / peaks.length;
+  const prog = dur > 0 ? (player.currentTime / dur) : 0;
+
+  // Draw saved spans
+  const spans = curLabel().spans || [];
+  spans.forEach((sp, i) => {
+    const x0 = (sp.start_s / dur) * w;
+    const x1 = (sp.end_s / dur) * w;
+    ctx2d.fillStyle = i === selectedSpanIdx ? "rgba(91,155,255,0.34)" : "rgba(34,197,94,0.24)";
+    ctx2d.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    ctx2d.fillStyle = i === selectedSpanIdx ? "#5b9bff" : "#22c55e";
+    ctx2d.fillRect(x0, 0, 2, h);
+    ctx2d.fillRect(x1 - 2, 0, 2, h);
+  });
+
+  // Draw live drag preview
+  if (dragging) {
+    const x0 = Math.min(dragStartX, dragCurrX) * w;
+    const x1 = Math.max(dragStartX, dragCurrX) * w;
+    ctx2d.fillStyle = "rgba(245,158,11,0.30)";
+    ctx2d.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+  }
+
+  // Draw waveform bars
+  for (let i = 0; i < peaks.length; i++) {
+    const frac = i / peaks.length;
+    const amp = Math.max(2, (peaks[i] / maxP) * (h * 0.42));
+    ctx2d.fillStyle = frac <= prog ? "#5b9bff" : "#3a4760";
+    ctx2d.fillRect(i * bw, mid - amp, Math.max(1.5, bw - 1), amp * 2);
+  }
+
+  // Playhead
+  if (prog > 0 && prog < 1) {
+    ctx2d.fillStyle = "#22c55e";
+    ctx2d.fillRect(prog * w, 0, 2, h);
+  }
+}
+
+const waveWrap = document.getElementById("waveWrap");
+waveWrap.addEventListener("mousedown", (e) => {
+  const rect = waveWrap.getBoundingClientRect();
+  dragging = true;
+  dragStartX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  dragCurrX = dragStartX;
+  renderWaveFrame();
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragging) return;
+  const rect = waveWrap.getBoundingClientRect();
+  dragCurrX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  renderWaveFrame();
+});
+window.addEventListener("mouseup", () => {
+  if (!dragging) return;
+  dragging = false;
+  const dur = (player.duration && isFinite(player.duration)) ? player.duration : (waveData?.dur || 0);
+  if (dur > 0) {
+    if (Math.abs(dragCurrX - dragStartX) < 0.015) {
+      spanStopAt = null;
+      player.currentTime = dragStartX * dur;
+      player.play().catch(() => {});
+    } else {
+      addSpan(dragStartX * dur, dragCurrX * dur);
+    }
+  }
+  renderWaveFrame();
+});
+
+player.addEventListener("play", () => {
+  setupGain();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  const loop = () => {
+    if (spanStopAt !== null && player.currentTime >= spanStopAt) {
+      player.pause();
+      spanStopAt = null;
+    }
+    renderWaveFrame();
+    if (!player.paused && !player.ended) rafId = requestAnimationFrame(loop);
+  };
+  cancelAnimationFrame(rafId);
+  rafId = requestAnimationFrame(loop);
+});
+player.addEventListener("pause", renderWaveFrame);
+player.addEventListener("ended", () => { spanStopAt = null; renderWaveFrame(); });
+player.addEventListener("timeupdate", renderWaveFrame);
+
+function audioUrl(id) {
+  const q = (padLeft > 0 || padRight > 0) ? `?pad_left=${padLeft}&pad_right=${padRight}` : "";
+  return `/api/audio/${encodeURIComponent(id)}${q}`;
+}
+
+function expandContext(dl, dr) {
+  padLeft = Math.min(10, padLeft + dl);
+  padRight = Math.min(10, padRight + dr);
+  if (!currentId) return;
+  const lb = ensureLabel();
+  lb.pad_left = padLeft;
+  lb.pad_right = padRight;
+  persist();
+  const url = audioUrl(currentId);
+  player.src = url;
+  drawWaveform(url);
+  player.play().catch(() => {});
+}
+
+function resetContext() {
+  padLeft = 0; padRight = 0;
+  if (!currentId) return;
+  const url = audioUrl(currentId);
+  player.src = url;
+  drawWaveform(url);
+}
+
+function selectItem(id, playNow = true) {
+  const it = state.items.find(x => x.id === id);
+  if (!it) return;
+  currentId = id;
+  selectedSpanIdx = -1;
+  markInSec = null;
+  spanStopAt = null;
+  const lb = curLabel();
+  padLeft = lb.pad_left || 0;
+  padRight = lb.pad_right || 0;
+
+  document.getElementById("clipId").textContent = it.id;
+  document.getElementById("clipFolder").textContent = state.group_labels[it.folder] || it.folder;
+  const metaParts = [it.day, it.node, it.spk_hint ? `hint:${it.spk_hint}` : "", it.w4 != null ? `w4=${it.w4}` : "", it.dur ? `${it.dur}s` : ""].filter(Boolean);
+  document.getElementById("clipMeta").textContent = metaParts.join(" · ");
+  document.getElementById("clipFile").textContent = it.file;
+  document.getElementById("clipAsr").textContent = it.asr || "(no ASR transcript)";
+
+  const showPad = Boolean(it.has_parent);
+  document.getElementById("btnPadL").style.display = showPad ? "" : "none";
+  document.getElementById("btnPadR").style.display = showPad ? "" : "none";
+  document.getElementById("btnPadReset").style.display = showPad ? "" : "none";
+
+  document.getElementById("btnPos").classList.toggle("selected", lb.verdict === "pos");
+  document.getElementById("btnNeg").classList.toggle("selected", lb.verdict === "neg");
+  document.getElementById("btnSkip").classList.toggle("selected", lb.verdict === "skip");
+  document.getElementById("noteInput").value = lb.note || "";
+
+  renderChips();
+  renderSpanBar();
+  renderSidebar();
+
+  const url = audioUrl(id);
+  player.src = url;
+  drawWaveform(url);
+  if (playNow) player.play().catch(() => {});
+}
+
+function replay() {
+  if (!currentId) return;
+  spanStopAt = null;
+  setupGain();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  player.currentTime = 0;
+  player.play().catch(() => {});
+}
+
+function step(delta) {
+  const vis = visibleItems();
+  if (!vis.length) return;
+  const idx = vis.findIndex(x => x.id === currentId);
+  const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(vis.length - 1, idx + delta));
+  selectItem(vis[nextIdx].id, document.getElementById("autoPlay").checked);
+}
+
+function jumpNextUnlabeled() {
+  const pool = state.items.filter(x => activeFolder === "all" || x.folder === activeFolder);
+  const curPos = pool.findIndex(x => x.id === currentId);
+  for (let off = 1; off <= pool.length; off++) {
+    const cand = pool[(curPos + off + pool.length) % pool.length];
+    if (!state.labels[cand.id]?.verdict) {
+      selectItem(cand.id, document.getElementById("autoPlay").checked);
+      return;
+    }
+  }
+  const anyUn = state.items.find(x => !state.labels[x.id]?.verdict);
+  if (anyUn) {
+    activeFolder = anyUn.folder;
+    renderTabs();
+    selectItem(anyUn.id, document.getElementById("autoPlay").checked);
+  }
+}
+
+function setVerdict(v) {
+  if (!currentId) return;
+  const lb = ensureLabel();
+  lb.verdict = v;
+  lb.ts = new Date().toISOString();
+  persist();
+  renderTabs();
+  selectItem(currentId, false);
+  if (document.getElementById("autoNext").checked) {
+    setTimeout(() => {
+      const vis = visibleItems();
+      const idx = vis.findIndex(x => x.id === currentId);
+      if (idx >= 0 && idx + 1 < vis.length) {
+        selectItem(vis[idx + 1].id, document.getElementById("autoPlay").checked);
+      } else if (document.getElementById("onlyUnlabeled").checked && vis.length > 0) {
+        selectItem(vis[0].id, document.getElementById("autoPlay").checked);
+      }
+    }, 100);
+  }
+}
+
+function clearCurrent() {
+  if (!currentId) return;
+  delete state.labels[currentId];
+  selectedSpanIdx = -1;
+  persist();
+  renderTabs();
+  selectItem(currentId, false);
+}
+
+function toggleSpeaker(spk) {
+  if (!currentId) return;
+  const lb = ensureLabel();
+  if (selectedSpanIdx >= 0 && lb.spans && selectedSpanIdx < lb.spans.length) {
+    lb.spans[selectedSpanIdx].speaker = lb.spans[selectedSpanIdx].speaker === spk ? "" : spk;
+  } else {
+    lb.speaker = lb.speaker === spk ? "" : spk;
+  }
+  persist();
+  renderChips();
+  renderSpanBar();
+  renderSidebar();
+}
+
+function toggleTag(tagId) {
+  if (!currentId) return;
+  const lb = ensureLabel();
+  const s = new Set(lb.tags || []);
+  if (s.has(tagId)) s.delete(tagId); else s.add(tagId);
+  lb.tags = Array.from(s);
+  persist();
+  renderChips();
+}
+
+async function persist() {
+  const st = document.getElementById("saveStatus");
+  st.textContent = "Saving…";
+  st.classList.remove("saved");
+  try {
+    const r = await fetch("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.labels)
+    });
+    if (r.ok) {
+      st.textContent = `Saved ${state.labels_file} (${Object.keys(state.labels).length})`;
+      st.classList.add("saved");
+    }
+  } catch {
+    st.textContent = "Save failed (server offline)";
+  }
+}
+
+function exportJson() {
+  const blob = new Blob([JSON.stringify(state.labels, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = state.labels_file || "labels.json";
+  a.click();
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  const k = e.key.toLowerCase();
+  if (e.code === "Space" || k === "r") { e.preventDefault(); replay(); }
+  else if (k === "1") { e.preventDefault(); setVerdict("pos"); }
+  else if (k === "2") { e.preventDefault(); setVerdict("neg"); }
+  else if (k === "3") { e.preventDefault(); setVerdict("skip"); }
+  else if (k === "0") { e.preventDefault(); clearCurrent(); }
+  else if (k === "l") { e.preventDefault(); playSelectedSpan(); }
+  else if (e.key === "[") { e.preventDefault(); markInSec = player.currentTime; }
+  else if (e.key === "]" && markInSec !== null) { e.preventDefault(); addSpan(markInSec, player.currentTime); markInSec = null; }
+  else if (e.key === "Backspace" && selectedSpanIdx >= 0) { e.preventDefault(); deleteSpan(selectedSpanIdx); }
+  else if (e.key === "ArrowLeft" || k === "k") { e.preventDefault(); step(-1); }
+  else if (e.key === "ArrowRight" || k === "j") { e.preventDefault(); step(1); }
+  else if (k === "u") { e.preventDefault(); jumpNextUnlabeled(); }
+  else {
+    const sp = state.speakers.find(s => s.key === k);
+    if (sp) { e.preventDefault(); toggleSpeaker(sp.id); return; }
+    const tg = state.tags.find(t => t.key === k);
+    if (tg) { e.preventDefault(); toggleTag(tg.id); return; }
+  }
+});
+
+async function init() {
+  const resp = await fetch("/api/state");
+  state = await resp.json();
+  activeFolder = state.groups[0] || "all";
+  renderTabs();
+  renderSidebar();
+  const firstUn = state.items.find(x => x.folder === activeFolder && !state.labels[x.id]?.verdict) || state.items[0];
+  if (firstUn) selectItem(firstUn.id, false);
+}
+
+init();
+</script>
+</body>
+</html>

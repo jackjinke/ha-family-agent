@@ -9,6 +9,7 @@ from pathlib import Path
 from .artifacts import write_artifact
 from .calibration import calibrate, evaluate, load_calibration
 from .hil import score_hil
+from .labeler import add_labeler_command
 from .manifest import export_manifest
 from .multihead_train import add_training_command
 from .recipe import load_recipe
@@ -42,6 +43,7 @@ def _parser() -> argparse.ArgumentParser:
             output_help="new deployment directory")
     add_training_command(commands)
     add_stream_commands(commands)
+    add_labeler_command(commands)
     return parser
 
 

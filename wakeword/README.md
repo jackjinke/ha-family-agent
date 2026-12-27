@@ -91,4 +91,16 @@ Capture JSON fields:
 
 Each window needs successful playback, at least **80%** valid microphone cadence slots (duplicate packets do not increase coverage), valid gain/cutoff and wake telemetry, and no oversized gap, including at the start and end. The benchmark enforces persona and confusable gates. The soak must also meet the minimum *covered* duration and the one-sided exact Poisson 95% false-alarms/hour upper bound. With zero alarms the bound is `−ln(0.05) / covered hours`, not zero. An invalid ambient window invalidates the run's rate estimate; keep the capture and report to diagnose the failure. The interval assumes an approximately stationary Poisson count process; correlated wakes can weaken that interpretation.
 
+## Interactive waveform audio labeler / 交互式波形音频打标器
+
+Use `wakeword-toolkit label` to audit and clean raw wake/near-miss clips before training or recalibration. It serves a zero-dependency local web UI with drag-to-mark multi-span wake boundaries, per-span speaker assignment, one-key condition tags (`connected_cmd`, `multi_wake`, `embedded`, `bg_speech`, `truncated`, `single_half`, `far_quiet`), optional parent-recording context expansion (`-1.5s / +1.5s`) for edge-truncated clips, and instant atomic auto-save to `labels.json`:
+
+```sh
+# Works on any folder of WAV files or a review pack containing meta.json:
+uv run wakeword-toolkit label /path/to/review-pack --port 8765 \
+  --speakers "adult_1:Adult 1,adult_2:Adult 2,child_1:Child,guest:Guest"
+```
+
+When `meta.json` items include `source_file`, `start_s`, and `end_s`, pass `--audio-root /path/to/raw-recordings` to enable on-the-fly context expansion directly in the browser without re-exporting audio files.
+
 Run the offline suite with `uv run --with pytest --with pyyaml pytest -v`. No hardware or private recordings are used by the suite.
