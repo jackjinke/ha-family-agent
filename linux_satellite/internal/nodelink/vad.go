@@ -36,20 +36,24 @@ const (
 
 // CommandVAD matches firmware/components/proximity_wake/command_vad.h.
 type CommandVAD struct {
-	OnsetMargin    float32
-	OnsetMinimum   float32
-	KeepMargin     float32
-	KeepMinimum    float32
-	WakePause      uint32
-	WakePauseMax   uint32
-	MinEndSilence  uint32
+	OnsetMargin      float32
+	KeepMargin       float32
+	MinFloorClamp    float32 // Guards digital-zero noise gates (e.g. libsveafe) without a high dBFS plateau.
+	PeakDropDB       float32 // Drop below active speaker peak treated as background tail.
+	PeakFloorCap     float32 // Never raise peak-relative floor above this dBFS.
+	OnsetWindows     uint32
+	KeepRunWindows   uint32
+	MinSpeechWindows uint32
+	WakePause        uint32
+	WakePauseMax     uint32
+	MinEndSilence    uint32
 }
 
 func CommandVADPolicy(gentle bool) CommandVAD {
 	if gentle {
-		return CommandVAD{2.5, -64.0, 1.5, -67.0, 50, 65, 80}
+		return CommandVAD{3.0, 2.0, -80.0, 24.0, -46.0, 3, 2, 6, 50, 65, 75}
 	}
-	return CommandVAD{4.5, -59.5, 3.5, -62.0, 35, 48, 0}
+	return CommandVAD{4.5, 3.5, -80.0, 21.0, -46.0, 3, 3, 6, 35, 48, 0}
 }
 
 func (p CommandVAD) EndWindows(requestedMS uint32) uint32 {
@@ -61,6 +65,38 @@ func (p CommandVAD) EndWindows(requestedMS uint32) uint32 {
 		return p.MinEndSilence
 	}
 	return req
+}
+
+func (p CommandVAD) EffectiveEndWindows(baseEnd, captureWin, speechWin uint32) uint32 {
+	req := baseEnd
+	if captureWin >= 525 { // >= 10.5 s
+		capWin := uint32(38)
+		if p.MinEndSilence > 0 {
+			capWin = 48
+		}
+		if capWin < req {
+			req = capWin
+		}
+	} else if captureWin >= 375 { // >= 7.5 s
+		capWin := uint32(48)
+		if p.MinEndSilence > 0 {
+			capWin = 58
+		}
+		if capWin < req {
+			req = capWin
+		}
+	}
+	if speechWin < p.MinSpeechWindows && baseEnd+30 > req {
+		return baseEnd + 30
+	}
+	return req
+}
+
+func FollowUpStartWindows(waitMS uint32) uint32 {
+	if waitMS >= 1500 && waitMS <= 15000 {
+		return (waitMS + 19) / 20
+	}
+	return StartSilenceWindowsFollowUp
 }
 
 // VADBandpass is a 1st-order 200 Hz - 3 kHz bandpass at 16 kHz for energy estimation only.
@@ -117,8 +153,10 @@ type AudioObserver struct {
 	isFollowUp       bool
 	gentleVAD        bool
 	endSilenceWin    uint32
+	startSilenceWin  uint32
 	captureWindows   uint32
 	onsetWindows     uint32
+	speechWindows    uint32
 	quietWindows     uint32
 	keepRun          uint32
 	heardSpeech      bool
@@ -137,20 +175,23 @@ func NewAudioObserver(snrOffsetDB float64) *AudioObserver {
 		snrRecentPeak:   -60.0,
 		capturePeakDBFS: -90.0,
 		endSilenceWin:   55,
+		startSilenceWin: StartSilenceWindowsFollowUp,
 	}
 }
 
-func (o *AudioObserver) StartCapture(isFollowUp, gentle bool, requestedVADMS uint32) {
+func (o *AudioObserver) StartCapture(isFollowUp, gentle bool, requestedVADMS, followUpWaitMS uint32) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.capturing = true
 	o.isFollowUp = isFollowUp
 	o.gentleVAD = gentle
 	o.endSilenceWin = CommandVADPolicy(gentle).EndWindows(requestedVADMS)
+	o.startSilenceWin = FollowUpStartWindows(followUpWaitMS)
 	o.voiceSquares = 0
 	o.voiceSamples = 0
 	o.captureWindows = 0
 	o.onsetWindows = 0
+	o.speechWindows = 0
 	o.quietWindows = 0
 	o.keepRun = 0
 	o.heardSpeech = false
@@ -253,19 +294,26 @@ func (o *AudioObserver) ObserveVoice(pcm []byte, allowWakeOnly bool) VADState {
 			o.capturePeakDBFS = dbfs
 		}
 		guard := uint32(WakeTailGuardWindows)
-		onsetNeeded := uint32(SpeechOnsetWindows)
 		if o.isFollowUp {
 			guard = 0
-			onsetNeeded = FollowUpOnsetWindows
 		}
 		policy := CommandVADPolicy(o.gentleVAD)
-		onsetThreshold := max(o.voiceNoiseFloor+policy.OnsetMargin, policy.OnsetMinimum)
-		keepThreshold := max(o.voiceNoiseFloor+policy.KeepMargin, policy.KeepMinimum)
+		clampedFloor := max(o.voiceNoiseFloor, policy.MinFloorClamp)
+		onsetThreshold := max(clampedFloor+policy.OnsetMargin, policy.MinFloorClamp+6.0)
+		keepThreshold := max(clampedFloor+policy.KeepMargin, policy.MinFloorClamp+4.0)
+		if o.heardSpeech {
+			peakRel := min(o.capturePeakDBFS-policy.PeakDropDB, policy.PeakFloorCap)
+			keepThreshold = max(keepThreshold, peakRel)
+			if dbfs < keepThreshold-2.0 && dbfs > policy.MinFloorClamp {
+				o.voiceNoiseFloor += 0.006 * (dbfs - o.voiceNoiseFloor)
+			}
+		}
 		if !o.heardSpeech {
 			if o.captureWindows > guard && dbfs >= onsetThreshold {
 				o.onsetWindows++
-				if o.onsetWindows >= onsetNeeded {
+				if o.onsetWindows >= policy.OnsetWindows {
 					o.heardSpeech = true
+					o.speechWindows = o.onsetWindows
 					o.quietWindows = 0
 					o.keepRun = 0
 				}
@@ -274,9 +322,12 @@ func (o *AudioObserver) ObserveVoice(pcm []byte, allowWakeOnly bool) VADState {
 			}
 		} else {
 			if dbfs >= keepThreshold {
+				o.speechWindows++
 				o.keepRun++
-				if o.keepRun >= 2 {
+				if o.keepRun >= policy.KeepRunWindows {
 					o.quietWindows = 0
+				} else {
+					o.quietWindows++
 				}
 			} else {
 				o.keepRun = 0
@@ -284,10 +335,11 @@ func (o *AudioObserver) ObserveVoice(pcm []byte, allowWakeOnly bool) VADState {
 			}
 		}
 
+		effEnd := policy.EffectiveEndWindows(o.endSilenceWin, o.captureWindows, o.speechWindows)
 		vad := VADQuiet
 		if o.heardSpeech {
 			vad = VADSpeech
-			if o.quietWindows >= o.endSilenceWin || o.captureWindows >= MaxCaptureWindows {
+			if o.quietWindows >= effEnd || o.captureWindows >= MaxCaptureWindows {
 				vad = VADEnd
 			}
 		} else {
@@ -295,7 +347,7 @@ func (o *AudioObserver) ObserveVoice(pcm []byte, allowWakeOnly bool) VADState {
 			if allowWakeOnly && !o.isFollowUp && o.captureWindows >= policy.WakePause &&
 				(!hovering || o.captureWindows >= policy.WakePauseMax) {
 				vad = VADWakeOnly
-			} else if o.isFollowUp && o.captureWindows >= StartSilenceWindowsFollowUp {
+			} else if o.isFollowUp && o.captureWindows >= o.startSilenceWin {
 				vad = VADNoSpeech
 			}
 		}
@@ -344,10 +396,12 @@ func (o *AudioObserver) HasRecentVoice(gentle bool) bool {
 	if gentle {
 		margin = 3.5
 	}
-	if o.recentPeak >= max(o.voiceNoiseFloor+margin, -58.0) {
+	vFloor := max(o.voiceNoiseFloor, -80.0)
+	if o.recentPeak >= max(vFloor+margin, -74.0) {
 		return true
 	}
-	if o.hasSNRRail && o.snrRecentPeak >= max(o.snrNoiseFloor+margin, -58.0) {
+	sFloor := max(o.snrNoiseFloor, -80.0)
+	if o.hasSNRRail && o.snrRecentPeak >= max(sFloor+margin, -74.0) {
 		return true
 	}
 	return false

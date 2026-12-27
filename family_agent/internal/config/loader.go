@@ -228,8 +228,13 @@ func (c HubConfig) validate() error {
 			return fmt.Errorf("wake_verify.accepted_patterns[%d]: %w", i, err)
 		}
 	}
+	if c.FollowUp.SoftWaitMS != 0 && (c.FollowUp.SoftWaitMS < 1500 || c.FollowUp.SoftWaitMS > 15000) {
+		return fmt.Errorf("follow_up.soft_wait_ms must be 0 or between 1500 and 15000, got %d", c.FollowUp.SoftWaitMS)
+	}
 	return nonNegative(
 		numericField{"wake_verify.timeout_ms", c.WakeVerify.TimeoutMS},
+		numericField{"endpoint.soft_silence_ms", c.Endpoint.SoftSilenceMS},
+		numericField{"endpoint.hard_silence_ms", c.Endpoint.HardSilenceMS},
 		numericField{"llm.max_tool_rounds", c.LLM.MaxToolRounds},
 		numericField{"llm.timeout_seconds", c.LLM.TimeoutSeconds},
 		numericField{"speech.placeholder.grace_ms", c.Speech.Placeholder.GraceMS},
@@ -315,6 +320,12 @@ func (n NodeConfig) validate() error {
 	}
 	if err := nonNegative(numericField{"default_vad_silence_ms", n.DefaultVADSilenceMS}); err != nil {
 		return err
+	}
+	if n.SoftFollowUpWaitMS != nil {
+		w := *n.SoftFollowUpWaitMS
+		if w != 0 && (w < 1500 || w > 15000) {
+			return fmt.Errorf("soft_follow_up_wait_ms must be 0 or between 1500 and 15000, got %d", w)
+		}
 	}
 	if n.QuietHours.VolumePct < 0 || n.QuietHours.VolumePct > 100 {
 		return fmt.Errorf("quiet_hours.volume_pct must be between 0 and 100, got %d", n.QuietHours.VolumePct)

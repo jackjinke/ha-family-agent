@@ -366,6 +366,51 @@ func (e *CommandONNXEmbedder) Transcribe(ctx context.Context, pcm16k []byte, exp
 	return resp.Text, nil
 }
 
+// EndpointResult holds Silero VAD timing and optional incremental ASR from the --daemon helper.
+type EndpointResult struct {
+	SpeechDetected    bool   `json:"speech_detected"`
+	SpeechMS          int    `json:"speech_ms"`
+	LastSpeechEndMS   int    `json:"last_speech_end_ms"`
+	TrailingSilenceMS int    `json:"trailing_silence_ms"`
+	DurationMS        int    `json:"duration_ms"`
+	Text              string `json:"text"`
+}
+
+// CheckEndpoint queries the persistent --daemon helper's Silero VAD v5 (and optionally
+// runs SenseVoice ASR inline when trailing silence >= transcribeIfSilenceMS).
+func (e *CommandONNXEmbedder) CheckEndpoint(ctx context.Context, pcm16k []byte, transcribeIfSilenceMS int) (EndpointResult, error) {
+	if !e.daemonMode || e.command == "" {
+		return EndpointResult{}, errors.New("ONNX helper endpoint requires --daemon mode")
+	}
+	if len(pcm16k) < spectralSampleRate*2*3/10 || len(pcm16k)%2 != 0 {
+		return EndpointResult{}, errors.New("endpoint audio too short or misaligned")
+	}
+	payload, err := json.Marshal(struct {
+		Op                    string `json:"op"`
+		PCM16                 []byte `json:"pcm16_b64"`
+		SampleRate            int    `json:"sample_rate"`
+		TranscribeIfSilenceMS int    `json:"transcribe_if_silence_ms,omitempty"`
+	}{"endpoint", pcm16k, spectralSampleRate, transcribeIfSilenceMS})
+	if err != nil {
+		return EndpointResult{}, err
+	}
+	raw, err := e.callDaemon(ctx, payload)
+	if err != nil {
+		return EndpointResult{}, fmt.Errorf("ONNX endpoint helper: %w", err)
+	}
+	var resp struct {
+		EndpointResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return EndpointResult{}, errors.New("invalid ONNX endpoint response")
+	}
+	if resp.Error != "" {
+		return EndpointResult{}, fmt.Errorf("ONNX endpoint helper: %s", resp.Error)
+	}
+	return resp.EndpointResult, nil
+}
+
 type voiceprintOutput struct{ buffer bytes.Buffer }
 
 func (out *voiceprintOutput) Write(p []byte) (int, error) {

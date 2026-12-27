@@ -149,6 +149,7 @@ func (c *nodeConn) runTurn(
 	gen uint64,
 	convID string,
 	isFollowUp bool,
+	isSoftFollowUp bool,
 	localThinkingPlayed bool,
 	pcm []byte,
 	language string,
@@ -247,6 +248,7 @@ func (c *nodeConn) runTurn(
 		TurnID:               turnID,
 		HubConversationID:    convID,
 		ContinuationVerified: isFollowUp,
+		SoftFollowUp:         isSoftFollowUp,
 		LeaseID:              leaseID,
 		Node:                 c.profile,
 		Speaker:              speaker,
@@ -258,9 +260,11 @@ func (c *nodeConn) runTurn(
 
 	events := c.server.deps.Brain.RunTurn(ctx, in)
 	var (
-		wantContinue bool
-		finalConvID  = convID
-		responseText strings.Builder
+		wantContinue   bool
+		softFollowUp   bool
+		followUpWaitMS int
+		finalConvID    = convID
+		responseText   strings.Builder
 	)
 
 	type audioJob struct {
@@ -436,6 +440,8 @@ func (c *nodeConn) runTurn(
 			}
 		case brain.EventContinueConversation:
 			wantContinue = ev.Continue
+			softFollowUp = ev.SoftFollowUp
+			followUpWaitMS = ev.FollowUpWaitMS
 		case brain.EventGenerationDone:
 			if ev.Audit != nil && ev.Audit.HubConversationID != "" {
 				finalConvID = ev.Audit.HubConversationID
@@ -517,10 +523,14 @@ func (c *nodeConn) runTurn(
 	c.pendingAckGen = gen
 	c.pendingAckConvID = finalConvID
 	c.pendingContinue = wantContinue && finalConvID != ""
+	c.pendingSoftFollow = c.pendingContinue && softFollowUp
 	if c.pendingContinue {
+		c.pendingFollowWaitMS = followUpWaitMS
 		c.speaker.prior = &identity.VoicePrincipal{Kind: speaker.Kind, MemberID: speaker.MemberID}
 		c.speaker.wake = wakeSpeaker
 		c.speaker.vadMS = speaker.Policy.VADSilenceMS
+	} else {
+		c.pendingFollowWaitMS = 0
 	}
 	c.pendingAckWakeOnly = false
 	if t := c.capture; t != nil {
@@ -534,14 +544,23 @@ func (c *nodeConn) runTurn(
 	c.armedGen = 0
 	c.startLeaseExpiryWatchLocked(turnID, leaseID, gen, ttl)
 	c.mu.Unlock()
-	if err := c.writeJSON(map[string]any{
+	donePayload := map[string]any{
 		"type":                  "turn_done",
 		"turn_id":               turnID,
 		"hub_conversation_id":   finalConvID,
 		"generation":            gen,
 		"continue_conversation": wantContinue && finalConvID != "",
 		"response_text":         responseText.String(),
-	}); err != nil {
+	}
+	if wantContinue && finalConvID != "" {
+		if followUpWaitMS > 0 {
+			donePayload["follow_up_wait_ms"] = followUpWaitMS
+		}
+		if softFollowUp {
+			donePayload["soft_follow_up"] = true
+		}
+	}
+	if err := c.writeJSON(donePayload); err != nil {
 		c.failPendingAckOnWriteError(turnID, leaseID)
 	}
 }

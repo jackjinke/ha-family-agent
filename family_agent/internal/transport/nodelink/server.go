@@ -25,12 +25,15 @@ const (
 )
 
 type Deps struct {
-	Collector    *Collector
-	Nodes        node.Manager
-	Identity     identity.Resolver
-	WakeVerifier WakeVerifier
-	Brain        brain.Engine
-	Speech       speech.Provider
+	Collector             *Collector
+	Nodes                 node.Manager
+	Identity              identity.Resolver
+	WakeVerifier          WakeVerifier
+	Endpointer            EndpointDetector
+	EndpointSoftSilenceMS int
+	EndpointHardSilenceMS int
+	Brain                 brain.Engine
+	Speech                speech.Provider
 	Language     string
 	NodeTokens   map[string]string // Per-node Bearer tokens keyed by node_id.
 	RequireMTLS  bool              // When true, only verified mTLS client certs are accepted.

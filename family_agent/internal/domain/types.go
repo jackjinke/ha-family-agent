@@ -142,6 +142,7 @@ type NodeProfile struct {
 	PrivacyLevel                 PrivacyLevel
 	DefaultSpeechPace            string
 	DefaultVADSilenceMS          int
+	SoftFollowUpWaitMS           int // -1 = inherit hub default, 0 = disabled, >0 = ms window after normal turns.
 	QuietHours                   QuietWindow
 	OccupancyEntity              string // Anonymous room occupancy; never identifies a member.
 	AmbientMediaEntities         []string

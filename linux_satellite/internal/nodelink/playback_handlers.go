@@ -253,7 +253,7 @@ func (c *Client) handleFollowUpAck(msg inboundMsg) {
 	if !c.renewLeaseLocked(c.followUpSentAt, msg.TTLMS) {
 		return
 	}
-	c.startCaptureLocked(context.Background(), msg.TurnID, true, msg.VADSilenceMS, false)
+	c.startCaptureLocked(context.Background(), msg.TurnID, true, msg.VADSilenceMS, msg.FollowUpWaitMS, false)
 }
 
 func (c *Client) handleHeartbeatAck(msg inboundMsg) {

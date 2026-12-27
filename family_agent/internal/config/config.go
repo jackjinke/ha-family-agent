@@ -28,7 +28,19 @@ type HubConfig struct {
 	LANServer     LANServerConfig     `yaml:"lan_server"`
 	Voiceprint    VoiceprintConfig    `yaml:"voiceprint"`
 	WakeVerify    WakeVerifyConfig    `yaml:"wake_verify"`
+	Endpoint      EndpointConfig      `yaml:"endpoint"`
+	FollowUp      FollowUpConfig      `yaml:"follow_up"`
 	Collector     CollectorConfig     `yaml:"collector"`
+}
+
+type EndpointConfig struct {
+	Enabled       *bool `yaml:"enabled"`
+	SoftSilenceMS int   `yaml:"soft_silence_ms"`
+	HardSilenceMS int   `yaml:"hard_silence_ms"`
+}
+
+type FollowUpConfig struct {
+	SoftWaitMS int `yaml:"soft_wait_ms"`
 }
 
 type CollectorConfig struct {
@@ -163,6 +175,7 @@ type NodeConfig struct {
 	PrivacyLevel                 domain.PrivacyLevel `yaml:"privacy_level"`
 	DefaultSpeechPace            string              `yaml:"default_speech_pace"`
 	DefaultVADSilenceMS          int                 `yaml:"default_vad_silence_ms"`
+	SoftFollowUpWaitMS           *int                `yaml:"soft_follow_up_wait_ms"`
 	QuietHours                   QuietWindowConfig   `yaml:"quiet_hours"`
 	OccupancyEntity              string              `yaml:"occupancy_entity"`
 	AmbientMediaEntities         []string            `yaml:"ambient_media_entities"`
@@ -190,6 +203,13 @@ type QuietWindowConfig struct {
 	VolumePct int    `yaml:"volume_pct"`
 }
 
+func softFollowUpValue(v *int) int {
+	if v == nil {
+		return -1
+	}
+	return *v
+}
+
 func (n NodeConfig) ToDomain() domain.NodeProfile {
 	return domain.NodeProfile{
 		NodeID:              n.NodeID,
@@ -202,6 +222,7 @@ func (n NodeConfig) ToDomain() domain.NodeProfile {
 		PrivacyLevel:        n.PrivacyLevel,
 		DefaultSpeechPace:   n.DefaultSpeechPace,
 		DefaultVADSilenceMS: n.DefaultVADSilenceMS,
+		SoftFollowUpWaitMS:  softFollowUpValue(n.SoftFollowUpWaitMS),
 		QuietHours: domain.QuietWindow{
 			Start: n.QuietHours.Start, End: n.QuietHours.End, VolumePct: n.QuietHours.VolumePct,
 		},

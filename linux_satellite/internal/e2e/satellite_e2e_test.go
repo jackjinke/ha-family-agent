@@ -494,3 +494,34 @@ func TestAnnounceVolumeScalingAndALSAConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestRelativeVADPeakDropAndFollowUpWait(t *testing.T) {
+	// Simulate a quiet-mic device (like Sonos Beam: digital-zero -85 dBFS floor, soft -52 dBFS speech)
+	// AND verify peak-relative drop ends capture promptly even when room tail sits at -56 dBFS.
+	obs := nodelink.NewAudioObserver(0)
+	zeroFrame := make([]byte, nodelink.WindowBytes)
+	for range 80 {
+		obs.ObserveVoice(zeroFrame, true)
+	}
+	// Soft speech (~ -48 dBFS) must trigger HasRecentVoice even well below old -58 dBFS cutoff.
+	softSpeech := int16SliceToBytes(synthSineInt16(nodelink.WindowSamples, 600, 180))
+	for range 5 {
+		obs.ObserveVoice(softSpeech, true)
+	}
+	if !obs.HasRecentVoice(false) {
+		t.Fatal("expected soft -48 dBFS speech over quiet floor to pass HasRecentVoice")
+	}
+
+	// Custom follow_up_wait_ms=2000 (100 windows) must yield VADNoSpeech right at ~2.0s instead of 7.5s.
+	obs.StartCapture(true, false, 1100, 2000)
+	endedAt := 0
+	for w := 1; w <= 150; w++ {
+		if obs.ObserveVoice(zeroFrame, true) == nodelink.VADNoSpeech {
+			endedAt = w
+			break
+		}
+	}
+	if endedAt != 100 {
+		t.Fatalf("expected follow_up_wait_ms=2000 to emit VADNoSpeech at window 100, got %d", endedAt)
+	}
+}

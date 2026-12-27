@@ -181,17 +181,27 @@ func run(ctx context.Context, optionsPath, configDir, listenAddr string) (err er
 	}()
 
 	nodeToken := optionSecret(opts.NodeToken, cmp.Or(hub.LANServer.NodeTokenEnv, "FAMILY_AGENT_NODE_TOKEN"))
+	var endpointer nodelink.EndpointDetector
+	endpointEnabled := hub.Endpoint.Enabled == nil || *hub.Endpoint.Enabled
+	if endpointEnabled && slices.Contains(hub.Voiceprint.Args, "--vad-model") && slices.Contains(hub.Voiceprint.Args, "--daemon") {
+		if ep, ok := emb.(nodelink.EndpointDetector); ok {
+			endpointer = ep
+		}
+	}
 	nodeTokens := resolveNodeTokens(hub.LANServer, cfg.Nodes.Nodes, nodeToken)
 	nlServer := nodelink.NewServer(nodelink.Deps{
-		Collector:    collector,
-		Nodes:        nodeMgr,
-		Identity:     idResolver,
-		WakeVerifier: wakeVerifier,
-		Brain:        turnEngine,
-		Speech:       sp,
-		Language:     hub.Household.Language,
-		NodeTokens:   nodeTokens,
-		RequireMTLS:  hub.LANServer.RequireMTLS,
+		Collector:             collector,
+		Nodes:                 nodeMgr,
+		Identity:              idResolver,
+		WakeVerifier:          wakeVerifier,
+		Endpointer:            endpointer,
+		EndpointSoftSilenceMS: hub.Endpoint.SoftSilenceMS,
+		EndpointHardSilenceMS: hub.Endpoint.HardSilenceMS,
+		Brain:                 turnEngine,
+		Speech:                sp,
+		Language:              hub.Household.Language,
+		NodeTokens:            nodeTokens,
+		RequireMTLS:           hub.LANServer.RequireMTLS,
 	})
 	schedEngine.SetAnnouncer(nlServer)
 

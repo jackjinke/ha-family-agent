@@ -53,6 +53,8 @@ type inboundMsg struct {
 	TTLMS                uint32 `json:"ttl_ms"`
 	TurnID               string `json:"turn_id"`
 	VADSilenceMS         uint32 `json:"vad_silence_ms"`
+	FollowUpWaitMS       uint32 `json:"follow_up_wait_ms"`
+	SoftFollowUp         bool   `json:"soft_follow_up"`
 	WakeProbe            bool   `json:"wake_probe"`
 	Verified             bool   `json:"verified"`
 	Reason               string `json:"reason"`
@@ -650,6 +652,8 @@ func (c *Client) handleMessage(ctx context.Context, msg inboundMsg) {
 		c.handleHeartbeatAck(msg)
 	case "follow_up_ack":
 		c.handleFollowUpAck(msg)
+	case "stop_capture":
+		c.handleStopCapture(msg)
 	case "audio_frame":
 		c.handleAudioFrame(ctx, msg)
 	case "local_cue":
@@ -712,11 +716,22 @@ func (c *Client) handleWakeGrant(ctx context.Context, msg inboundMsg) {
 		c.mu.Unlock()
 		return
 	}
-	c.startCaptureLocked(ctx, msg.TurnID, false, msg.VADSilenceMS, msg.WakeProbe)
+	c.startCaptureLocked(ctx, msg.TurnID, false, msg.VADSilenceMS, 0, msg.WakeProbe)
 	c.mu.Unlock()
 }
 
-func (c *Client) startCaptureLocked(ctx context.Context, turnID string, isFollowUp bool, vadSilenceMS uint32, askProbe bool) {
+func (c *Client) handleStopCapture(msg inboundMsg) {
+	c.mu.Lock()
+	match := c.phase == PhaseCapturing && c.turnID == msg.TurnID && (msg.Generation == 0 || msg.Generation == c.activeGen)
+	c.mu.Unlock()
+	if !match {
+		return
+	}
+	slog.Info("hub endpoint stop_capture", "turn_id", msg.TurnID, "reason", msg.Reason)
+	c.finishCapture(false)
+}
+
+func (c *Client) startCaptureLocked(ctx context.Context, turnID string, isFollowUp bool, vadSilenceMS, followUpWaitMS uint32, askProbe bool) {
 	c.turnID = turnID
 	c.phase = PhaseCapturing
 	c.captureStartedAt = time.Now()
@@ -735,7 +750,7 @@ func (c *Client) startCaptureLocked(ctx context.Context, turnID string, isFollow
 	}
 
 	gentle := !isFollowUp && c.gentleVADForClaim
-	c.observer.StartCapture(isFollowUp, gentle, vadSilenceMS)
+	c.observer.StartCapture(isFollowUp, gentle, vadSilenceMS, followUpWaitMS)
 
 	// Send pre-wake probe for speaker voiceprint check if requested by hub.
 	if askProbe && !c.claimSentProbe && !isFollowUp && !c.muted && time.Since(c.claimSentAt) <= decisionTimeout {

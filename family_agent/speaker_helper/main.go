@@ -53,12 +53,24 @@ type cliConfig struct {
 	asrSHA     string
 	asrLang    string
 	asrThreads int
+	vadModel   string
+	vadSHA     string
 }
 
 type helperRequest struct {
-	Op         string `json:"op,omitempty"`
-	PCM16      []byte `json:"pcm16_b64"`
-	SampleRate int    `json:"sample_rate"`
+	Op                    string `json:"op,omitempty"`
+	PCM16                 []byte `json:"pcm16_b64"`
+	SampleRate            int    `json:"sample_rate"`
+	TranscribeIfSilenceMS int    `json:"transcribe_if_silence_ms,omitempty"`
+}
+
+type endpointResult struct {
+	SpeechDetected    bool   `json:"speech_detected"`
+	SpeechMS          int    `json:"speech_ms"`
+	LastSpeechEndMS   int    `json:"last_speech_end_ms"`
+	TrailingSilenceMS int    `json:"trailing_silence_ms"`
+	DurationMS        int    `json:"duration_ms"`
+	Text              string `json:"text,omitempty"`
 }
 
 type helperEngine struct {
@@ -69,6 +81,8 @@ type helperEngine struct {
 	recognizer  *C.SherpaOnnxOfflineRecognizer
 	asrVersion  string
 	asrFile     *os.File
+	vad         *C.SherpaOnnxVoiceActivityDetector
+	vadFile     *os.File
 }
 
 func main() {
@@ -119,6 +133,18 @@ func parseArgs(args []string) (cliConfig, error) {
 				return cfg, errors.New("--asr-threads must be between 1 and 8")
 			}
 			cfg.asrThreads = n
+		case "--vad-model":
+			i++
+			if i >= len(args) {
+				return cfg, errors.New("--vad-model requires a path")
+			}
+			cfg.vadModel = args[i]
+		case "--vad-sha256":
+			i++
+			if i >= len(args) {
+				return cfg, errors.New("--vad-sha256 requires a digest")
+			}
+			cfg.vadSHA = args[i]
 		default:
 			if strings.HasPrefix(args[i], "--") {
 				return cfg, fmt.Errorf("unknown flag %q", args[i])
@@ -136,6 +162,13 @@ func parseArgs(args []string) (cliConfig, error) {
 	}
 	if hasASR && !cfg.daemon {
 		return cfg, errors.New("--asr-* flags require --daemon")
+	}
+	hasVAD := cfg.vadModel != "" || cfg.vadSHA != ""
+	if hasVAD && (cfg.vadModel == "" || cfg.vadSHA == "") {
+		return cfg, errors.New("--vad-model and --vad-sha256 must be provided together")
+	}
+	if hasVAD && !cfg.daemon {
+		return cfg, errors.New("--vad-* flags require --daemon")
 	}
 	return cfg, nil
 }
@@ -225,7 +258,8 @@ func runDaemon(eng *helperEngine) error {
 				OK           bool   `json:"ok"`
 				ModelVersion string `json:"model_version"`
 				ASRReady     bool   `json:"asr_ready"`
-			}{true, eng.spkVersion, eng.recognizer != nil}); err != nil {
+				VADReady     bool   `json:"vad_ready"`
+			}{true, eng.spkVersion, eng.recognizer != nil, eng.vad != nil}); err != nil {
 				return err
 			}
 			if err := writer.Flush(); err != nil {
@@ -280,6 +314,26 @@ func runDaemon(eng *helperEngine) error {
 				Text         string `json:"text"`
 				ModelVersion string `json:"model_version"`
 			}{text, eng.asrVersion}); err != nil {
+				return err
+			}
+			if err := writer.Flush(); err != nil {
+				return err
+			}
+		case "endpoint":
+			if eng.vad == nil {
+				if err := writeErr("VAD model is not configured"); err != nil {
+					return err
+				}
+				continue
+			}
+			res, err := eng.checkEndpoint(req)
+			if err != nil {
+				if err := writeErr(err.Error()); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := enc.Encode(res); err != nil {
 				return err
 			}
 			if err := writer.Flush(); err != nil {
@@ -358,11 +412,44 @@ func newEngine(cfg cliConfig) (*helperEngine, error) {
 			return nil, errors.New("cannot initialize local ASR model")
 		}
 	}
+	if cfg.vadModel != "" {
+		vadFile, _, err := checkedModel(cfg.vadModel, cfg.vadSHA)
+		if err != nil {
+			return nil, fmt.Errorf("vad model: %w", err)
+		}
+		eng.vadFile = vadFile
+		vadName := C.CString("/proc/self/fd/" + strconv.FormatUint(uint64(vadFile.Fd()), 10))
+		defer C.free(unsafe.Pointer(vadName))
+
+		var vCfg C.SherpaOnnxVadModelConfig
+		vCfg.silero_vad.model = vadName
+		vCfg.silero_vad.threshold = 0.38
+		vCfg.silero_vad.min_silence_duration = 0.25
+		vCfg.silero_vad.min_speech_duration = 0.25
+		vCfg.silero_vad.window_size = 512
+		vCfg.silero_vad.max_speech_duration = 15.0
+		vCfg.sample_rate = sampleRate
+		vCfg.num_threads = 1
+		vCfg.provider = cpu
+		vCfg.debug = 0
+		eng.vad = C.SherpaOnnxCreateVoiceActivityDetector(&vCfg, 30.0)
+		if eng.vad == nil {
+			return nil, errors.New("cannot initialize local VAD model")
+		}
+	}
 	ok = true
 	return eng, nil
 }
 
 func (e *helperEngine) close() {
+	if e.vad != nil {
+		C.SherpaOnnxDestroyVoiceActivityDetector(e.vad)
+		e.vad = nil
+	}
+	if e.vadFile != nil {
+		_ = e.vadFile.Close()
+		e.vadFile = nil
+	}
 	if e.recognizer != nil {
 		C.SherpaOnnxDestroyOfflineRecognizer(e.recognizer)
 		e.recognizer = nil
@@ -427,6 +514,93 @@ func (e *helperEngine) transcribe(samples []float32) (string, error) {
 		return "", nil
 	}
 	return strings.TrimSpace(C.GoString(res.text)), nil
+}
+
+// checkEndpoint runs hardware-agnostic causal AGC + Silero VAD v5 across raw
+// 16 kHz PCM16, and optionally runs local SenseVoice ASR in the same round-trip
+// when trailing silence crosses transcribe_if_silence_ms.
+func (e *helperEngine) checkEndpoint(req helperRequest) (endpointResult, error) {
+	if req.SampleRate != sampleRate || len(req.PCM16)%2 != 0 || len(req.PCM16) < minTranscribeSamples*2 || len(req.PCM16) > maxTranscribeSamples*2 {
+		return endpointResult{}, errors.New("expected 0.3–15 seconds of 16 kHz mono PCM16")
+	}
+	const win = 512 // 32 ms at 16 kHz (Silero VAD v5 native window)
+	n := len(req.PCM16) / 2
+	nChunks := n / win
+	if nChunks == 0 {
+		return endpointResult{DurationMS: n * 1000 / sampleRate}, nil
+	}
+
+	C.SherpaOnnxVoiceActivityDetectorReset(e.vad)
+	envPeak := 0.015
+	mainSpeechPeakDB := -90.0
+	speechFrames := 0
+	lastSpeechEndMS := 0
+	var chunk [win]float32
+
+	for ci := range nChunks {
+		base := ci * win
+		var sumSq, cPeak float64
+		for j := range win {
+			v := float64(int16(binary.LittleEndian.Uint16(req.PCM16[(base+j)*2:]))) / 32768.0
+			chunk[j] = float32(v)
+			sumSq += v * v
+			if a := math.Abs(v); a > cPeak {
+				cPeak = a
+			}
+		}
+		rms := math.Sqrt(sumSq/win + 1e-10)
+		db := 20.0 * math.Log10(rms+1e-10)
+		if cPeak > envPeak {
+			envPeak = 0.35*cPeak + 0.65*envPeak
+		} else {
+			envPeak = math.Max(0.012, 0.996*envPeak)
+		}
+		gain := math.Min(0.35/math.Max(envPeak, 0.012), 18.0)
+		atten := 1.0
+		// Gently suppress very quiet far-background noise (>24 dB below active speaker).
+		if speechFrames >= 12 && db < mainSpeechPeakDB-24.0 {
+			atten = 0.25
+		}
+		scale := gain * atten
+		for j := range win {
+			s := float64(chunk[j]) * scale
+			if s > 1.0 {
+				s = 1.0
+			} else if s < -1.0 {
+				s = -1.0
+			}
+			chunk[j] = float32(s)
+		}
+		C.SherpaOnnxVoiceActivityDetectorAcceptWaveform(e.vad, (*C.float)(unsafe.Pointer(&chunk[0])), win)
+		if C.SherpaOnnxVoiceActivityDetectorDetected(e.vad) != 0 {
+			speechFrames++
+			if db > mainSpeechPeakDB {
+				mainSpeechPeakDB = db
+			}
+			lastSpeechEndMS = (ci + 1) * 32
+		}
+	}
+
+	durMS := nChunks * 32
+	speechMS := speechFrames * 32
+	res := endpointResult{
+		SpeechDetected:  speechFrames > 0,
+		SpeechMS:        speechMS,
+		LastSpeechEndMS: lastSpeechEndMS,
+		DurationMS:      durMS,
+	}
+	if res.SpeechDetected && durMS > lastSpeechEndMS {
+		res.TrailingSilenceMS = durMS - lastSpeechEndMS
+	}
+	if req.TranscribeIfSilenceMS > 0 && res.SpeechDetected && res.SpeechMS >= 550 &&
+		res.TrailingSilenceMS >= req.TranscribeIfSilenceMS && e.recognizer != nil {
+		if samples, err := pcmForTranscribe(req); err == nil {
+			if txt, err := e.transcribe(samples); err == nil {
+				res.Text = txt
+			}
+		}
+	}
+	return res, nil
 }
 
 func validateAndSignal(req helperRequest) ([]float32, error) {

@@ -381,8 +381,15 @@ func computeStateDeltas(prev, curr map[string]string) string {
 	return strings.Join(changes, "; ")
 }
 
-func buildUserMessage(transcript string, at time.Time, tz *time.Location, data PromptTemplateData, stateTmpl *template.Template, prevSigs map[string]string, prevExtra string) (message string, extraState string) {
+func buildUserMessage(transcript string, at time.Time, tz *time.Location, data PromptTemplateData, stateTmpl *template.Template, prevSigs map[string]string, prevExtra string, softFollowUp bool) (message string, extraState string) {
 	header := formatStructuredHeader(at, tz, data.Household.Language, data.CurrentArea)
+	if softFollowUp {
+		if strings.HasPrefix(strings.ToLower(data.Household.Language), "zh") {
+			header += " [自然续听:若仅为应答如嗯/好的/谢谢或无关旁白请直接回复[[SILENT]]]"
+		} else {
+			header += " [soft follow-up: reply [[SILENT]] if this is merely an acknowledgment or unrelated background speech]"
+		}
+	}
 	if stateTmpl != nil && data.Snapshot != nil {
 		if rendered, err := renderTemplateWithSnapshot(stateTmpl, data); err == nil {
 			extraState = rendered
@@ -452,6 +459,21 @@ func wantsFollowUp(assistantText string) bool {
 	text = strings.ToLower(strings.TrimSpace(text))
 	for _, prefix := range [...]string{"please tell me ", "let me know ", "could you tell me ", "请告诉我", "可以告诉我", "告诉我你"} {
 		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTerminalTurn detects universal farewell/dismissal closures where holding
+// the mic open for a post-action soft follow-up would be intrusive.
+func isTerminalTurn(transcript, assistantText string) bool {
+	combined := strings.ToLower(strings.TrimSpace(transcript) + "\n" + strings.TrimSpace(assistantText))
+	for _, cue := range [...]string{
+		"晚安", "再见", "拜拜", "退下", "没你事", "别吵了", "不用了", "没事了", "闭嘴",
+		"good night", "goodnight", "goodbye", "bye", "never mind", "nevermind", "dismiss",
+	} {
+		if strings.Contains(combined, cue) {
 			return true
 		}
 	}

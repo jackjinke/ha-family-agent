@@ -91,8 +91,8 @@ class ProximityWake : public Component {
     // Check an 800 ms window peak so TFLite MixConv + sliding-window lag (~350-700 ms)
     // does not miss the wake syllable when a hardware NS stage slams silence quickly.
     const float peak = this->published_recent_peak_.load(std::memory_order_relaxed);
-    const float floor = this->published_noise_.load(std::memory_order_relaxed);
-    return peak >= (gentle_vad ? std::max(floor + 3.5f, -58.0f) : std::max(floor + 4.5f, -58.0f));
+    const float floor = std::max(this->published_noise_.load(std::memory_order_relaxed), -80.0f);
+    return peak >= (gentle_vad ? std::max(floor + 3.5f, -74.0f) : std::max(floor + 4.5f, -74.0f));
   }
 
 
@@ -120,8 +120,9 @@ class ProximityWake : public Component {
   void finish_announce_(const char *status);
   bool check_announce_timeout_(uint32_t now);
   void finish_playback_result_(const char *status);
-  void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe = false);
-  void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe);
+  void start_capture_(const char *turn_id, bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe = false,
+                      uint32_t follow_up_wait_ms = 0);
+  void arm_capture_(bool is_follow_up, uint32_t vad_silence_ms, bool wake_probe, uint32_t follow_up_wait_ms);
   uint32_t stop_capture_();
   void finish_capture_(bool wake_only);
   void observe_audio_(const uint8_t *data, size_t size, uint32_t capture, bool allow_wake_only = true);
@@ -205,10 +206,12 @@ class ProximityWake : public Component {
   std::atomic<bool> capture_is_follow_up_{false};
   std::atomic<bool> capture_gentle_vad_{false};
   std::atomic<unsigned> end_silence_windows_{55};
+  std::atomic<unsigned> start_silence_windows_{375};
   uint32_t next_capture_{0};
   uint32_t observed_capture_{0};
   unsigned capture_windows_{0};
   unsigned onset_windows_{0};
+  unsigned speech_windows_{0};
   unsigned quiet_windows_{0};
   unsigned keep_run_{0};
   bool heard_speech_{false};

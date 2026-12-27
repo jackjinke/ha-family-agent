@@ -59,31 +59,37 @@ type nodeConn struct {
 	closed        bool
 	board         string
 	localCues     map[string]bool
-	claimCancel   context.CancelFunc
-	turnCancel    context.CancelFunc
-	hbCancel      context.CancelFunc
-	expiryCancel  context.CancelFunc
-	activeLeaseID string
-	activeGen     uint64
-	activeTurnID  string
-	activeConvID  string
-	activeFollow  bool
-	awaitingAudio bool
-	audioOverflow bool
-	audioBuf      []byte
-	capture       *interaction // protected by mu until transferred to the collector
-	speaker       speakerCheck
+	claimCancel      context.CancelFunc
+	turnCancel       context.CancelFunc
+	hbCancel         context.CancelFunc
+	expiryCancel     context.CancelFunc
+	endpointCancel   context.CancelFunc
+	activeLeaseID    string
+	activeGen        uint64
+	activeTurnID     string
+	activeConvID     string
+	activeFollow     bool
+	activeSoftFollow bool
+	awaitingAudio    bool
+	audioOverflow    bool
+	audioBuf         []byte
+	capture          *interaction // protected by mu until transferred to the collector
+	speaker          speakerCheck
 
 	pendingAckTurnID    string
 	pendingAckLeaseID   string
 	pendingAckGen       uint64
 	pendingAckConvID    string
 	pendingContinue     bool
+	pendingSoftFollow   bool
+	pendingFollowWaitMS int
 	pendingAckWakeOnly  bool
 	armedTurnID         string
 	armedConvID         string
 	armedLeaseID        string
 	armedGen            uint64
+	armedSoftFollow     bool
+	armedFollowWaitMS   int
 	priorFollowUpTurnID string
 	activeAnnounceID    string
 	announceAckCh       chan announceResult
@@ -461,11 +467,14 @@ func (c *nodeConn) handleWakeClaim(parentCtx context.Context, msg inboundMessage
 		c.activeTurnID = turnID
 		c.activeConvID = ""
 		c.activeFollow = false
+		c.activeSoftFollow = false
 		c.awaitingAudio = true
 		c.capture = c.server.deps.Collector.begin(c.profile, turnID, "", c.board)
 		c.audioOverflow = false
 		c.audioBuf = c.audioBuf[:0]
 		c.priorFollowUpTurnID = ""
+		vadMS := cmp.Or(c.profile.DefaultVADSilenceMS, 1100)
+		c.startEndpointWatcherLocked(parentCtx, turnID, res.Generation, vadMS, false)
 		c.mu.Unlock()
 
 		if preloader, ok := c.server.deps.Brain.(interface{ PreloadHomeSnapshot(context.Context) }); ok {
@@ -553,6 +562,8 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 	c.activeTurnID = turnID
 	c.activeConvID = convID
 	c.activeFollow = true
+	c.activeSoftFollow = c.armedSoftFollow
+	followWaitMS := c.armedFollowWaitMS
 	c.awaitingAudio = true
 	c.audioOverflow = false
 	c.audioBuf = c.audioBuf[:0]
@@ -561,16 +572,20 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 	c.priorFollowUpTurnID = c.armedTurnID
 	c.capture = c.server.deps.Collector.begin(c.profile, turnID, c.armedTurnID, c.board)
 	vadMS := cmp.Or(c.speaker.vadMS, c.profile.DefaultVADSilenceMS, 1100)
+	gentle := vadMS >= 1400
 	c.armedTurnID = ""
 	c.armedConvID = ""
 	c.armedLeaseID = ""
 	c.armedGen = 0
+	c.armedSoftFollow = false
+	c.armedFollowWaitMS = 0
+	c.startEndpointWatcherLocked(context.Background(), turnID, gen, vadMS, gentle)
 	c.mu.Unlock()
 
 	if preloader, ok := c.server.deps.Brain.(interface{ PreloadHomeSnapshot(context.Context) }); ok {
 		preloader.PreloadHomeSnapshot(context.Background())
 	}
-	_ = c.writeJSON(map[string]any{
+	ackPayload := map[string]any{
 		"type":                "follow_up_ack",
 		"turn_id":             turnID,
 		"hub_conversation_id": convID,
@@ -578,7 +593,14 @@ func (c *nodeConn) handleFollowUpStart(_ context.Context, msg inboundMessage) {
 		"generation":          gen,
 		"ttl_ms":              ttl.Milliseconds(),
 		"vad_silence_ms":      vadMS,
-	})
+	}
+	if followWaitMS > 0 {
+		ackPayload["follow_up_wait_ms"] = followWaitMS
+	}
+	if c.activeSoftFollow {
+		ackPayload["soft_follow_up"] = true
+	}
+	_ = c.writeJSON(ackPayload)
 }
 
 func (c *nodeConn) appendAudio(chunk []byte) {
@@ -612,6 +634,7 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 	gen := c.activeGen
 	convID := c.activeConvID
 	isFollowUp := c.activeFollow
+	isSoftFollowUp := c.activeSoftFollow
 	overflow := c.audioOverflow
 	// Transfer ownership: a later command must not overwrite the ASR or collector buffer.
 	pcm := c.audioBuf
@@ -623,7 +646,9 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 			t.Skipped = "wake_only"
 		}
 	}
+	c.stopEndpointWatcherLocked()
 	c.awaitingAudio = false
+	c.activeSoftFollow = false
 	c.audioOverflow = false
 	c.priorFollowUpTurnID = ""
 
@@ -648,7 +673,7 @@ func (c *nodeConn) handleAudioEnd(parentCtx context.Context, msg inboundMessage)
 		go c.runWakeAckTurn(turnCtx, cancelTurn, turnID, leaseID, gen, msg.LocalAckPlayed, msg.SilentAck)
 		return
 	}
-	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, msg.LocalThinkingPlayed, pcm, lang)
+	go c.runTurn(turnCtx, cancelTurn, turnID, leaseID, gen, convID, isFollowUp, isSoftFollowUp, msg.LocalThinkingPlayed, pcm, lang)
 }
 
 func (c *nodeConn) isCurrentTurn(turnID string, gen uint64) bool {
@@ -758,6 +783,8 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	gen := c.pendingAckGen
 	convID := c.pendingAckConvID
 	wakeOnly := c.pendingAckWakeOnly
+	softFollow := c.pendingSoftFollow
+	followWaitMS := c.pendingFollowWaitMS
 	wantKeep := c.pendingContinue && convID != "" && status == brain.PlaybackConfirmedCompleted
 	capture := c.takeCaptureLocked()
 	if !wantKeep {
@@ -770,6 +797,8 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 	c.pendingAckGen = 0
 	c.pendingAckConvID = ""
 	c.pendingContinue = false
+	c.pendingSoftFollow = false
+	c.pendingFollowWaitMS = 0
 	c.pendingAckWakeOnly = false
 	c.stopHeartbeatLocked()
 	c.stopExpiryWatchLocked()
@@ -795,6 +824,8 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 		c.armedConvID = convID
 		c.armedLeaseID = leaseID
 		c.armedGen = gen
+		c.armedSoftFollow = softFollow
+		c.armedFollowWaitMS = followWaitMS
 		c.activeLeaseID = leaseID
 		c.activeGen = gen
 	} else {
@@ -803,6 +834,8 @@ func (c *nodeConn) handlePlaybackAck(msg inboundMessage) {
 		c.armedConvID = ""
 		c.armedLeaseID = ""
 		c.armedGen = 0
+		c.armedSoftFollow = false
+		c.armedFollowWaitMS = 0
 		if c.activeLeaseID == leaseID {
 			c.activeLeaseID = ""
 			c.activeGen = 0
@@ -969,22 +1002,28 @@ func (c *nodeConn) cancelInFlightWithCooldown(releaseLease, applyCooldown bool) 
 	c.turnCancel = nil
 	c.stopHeartbeatLocked()
 	c.stopExpiryWatchLocked()
+	c.stopEndpointWatcherLocked()
 	c.awaitingAudio = false
 	c.audioOverflow = false
 	c.audioBuf = c.audioBuf[:0]
 	c.activeTurnID = ""
 	c.activeConvID = ""
 	c.activeFollow = false
+	c.activeSoftFollow = false
 	c.pendingAckTurnID = ""
 	c.pendingAckLeaseID = ""
 	c.pendingAckGen = 0
 	c.pendingAckConvID = ""
 	c.pendingContinue = false
+	c.pendingSoftFollow = false
+	c.pendingFollowWaitMS = 0
 	c.pendingAckWakeOnly = false
 	c.armedTurnID = ""
 	c.armedConvID = ""
 	c.armedLeaseID = ""
 	c.armedGen = 0
+	c.armedSoftFollow = false
+	c.armedFollowWaitMS = 0
 	c.priorFollowUpTurnID = ""
 	c.resolveAnnounceLocked("cancelled", errors.New("announcement cancelled by active turn"))
 	if releaseLease {

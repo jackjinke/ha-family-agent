@@ -72,6 +72,8 @@ type TurnEvent struct {
 	Kind                           TurnEventKind
 	PlaceholderKey, Text, ToolName string
 	Continue                       bool
+	SoftFollowUp                   bool
+	FollowUpWaitMS                 int
 	Audit                          *TurnAudit
 	Err                            error
 }
@@ -79,6 +81,7 @@ type TurnEvent struct {
 type TurnInput struct {
 	TurnID, HubConversationID, HAConversationID, HAUserID string
 	ContinuationVerified                                  bool
+	SoftFollowUp                                          bool
 	TurnIndex                                             int
 	LeaseID                                               string
 	Node                                                  domain.NodeProfile
@@ -141,6 +144,7 @@ type TurnEngine struct {
 	llmClient        llm.Client
 	sp               speech.Provider
 	household        config.HouseholdConfig
+	softFollowUpMS   int
 	promptTmpl       *template.Template
 	stateTmpl        *template.Template
 	tz               *time.Location
@@ -169,8 +173,9 @@ func NewTurnEngine(db *store.DB, mem memory.Store, reg tools.Registry, llmClient
 	}
 	return &TurnEngine{
 		db: db, mem: mem, reg: reg, llmClient: llmClient, sp: sp,
-		household:  cfg.Household,
-		promptTmpl: loadOptionalTemplate(cfg.Household.PromptTemplateFile),
+		household:      cfg.Household,
+		softFollowUpMS: cfg.FollowUp.SoftWaitMS,
+		promptTmpl:     loadOptionalTemplate(cfg.Household.PromptTemplateFile),
 		stateTmpl:  loadOptionalTemplate(cfg.Household.StateTemplateFile),
 		tz:         cmp.Or(tz, time.UTC),
 		model:      cfg.LLM.Model, reasoningEffort: strings.TrimSpace(cfg.LLM.ReasoningEffort),
@@ -483,9 +488,28 @@ func (r *turnRun) run(ctx context.Context) {
 
 	// Arm before publishing: the receiver may start a new turn as soon as
 	// it sees the continuation event.
-	wantContinue := succeeded && ctx.Err() == nil && !r.silent && r.canFollowUp() && wantsFollowUp(assistant)
+	hardFollowUp := succeeded && ctx.Err() == nil && !r.silent && r.canFollowUp() && wantsFollowUp(assistant)
+	softWaitMS := r.softFollowUpWaitMS()
+	softFollowUp := false
+	followUpWaitMS := 0
+	if !hardFollowUp && succeeded && ctx.Err() == nil && !r.silent && r.canFollowUp() &&
+		in.TransportMode == transportNodeLink && in.Speaker.Source != identity.VoiceConflict &&
+		softWaitMS > 0 && !isTerminalTurn(in.Transcript, assistant) {
+		softFollowUp = true
+		followUpWaitMS = softWaitMS
+	}
+	wantContinue := hardFollowUp || softFollowUp
 	wantContinue = e.finishFollowUp(r, wantContinue, finishedAt.Add(r.followUpTTL))
-	if succeeded && r.emit(ctx, TurnEvent{Kind: EventContinueConversation, Continue: wantContinue}) != nil && wantContinue {
+	if !wantContinue {
+		softFollowUp = false
+		followUpWaitMS = 0
+	}
+	if succeeded && r.emit(ctx, TurnEvent{
+		Kind:           EventContinueConversation,
+		Continue:       wantContinue,
+		SoftFollowUp:   softFollowUp,
+		FollowUpWaitMS: followUpWaitMS,
+	}) != nil && wantContinue {
 		e.disarmFollowUp(in)
 	}
 	r.endEvents(ctx, err)
@@ -567,6 +591,13 @@ func (r *turnRun) canFollowUp() bool {
 		(in.TransportMode == transportNodeLink || in.TransportMode == transportHubAPI && in.HAUserID != "")
 }
 
+func (r *turnRun) softFollowUpWaitMS() int {
+	if r.in.Node.SoftFollowUpWaitMS >= 0 {
+		return r.in.Node.SoftFollowUpWaitMS
+	}
+	return r.engine.softFollowUpMS
+}
+
 func (r *turnRun) generate(ctx context.Context) error {
 	e := r.engine
 	var snap *homebus.HomeSnapshot
@@ -621,7 +652,7 @@ func (r *turnRun) generate(ctx context.Context) error {
 		e.mu.Unlock()
 	}
 
-	userMsg, extraState := buildUserMessage(in.Transcript, in.ReceivedAt, e.tz, data, e.stateTmpl, prevSigs, prevExtra)
+	userMsg, extraState := buildUserMessage(in.Transcript, in.ReceivedAt, e.tz, data, e.stateTmpl, prevSigs, prevExtra, in.SoftFollowUp)
 	if snap != nil && in.HubConversationID != "" {
 		currSigs := snap.ControllableSignatures(nil)
 		now := r.now()
