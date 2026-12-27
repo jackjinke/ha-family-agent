@@ -1,6 +1,6 @@
 # HA Family Agent — Agent Guide
 
-`ha-family-agent` is a public, Apache-2.0 open-source monorepo housing four pillars: a Go Home Assistant Add-on (`family_agent/`), a thin HACS custom integration (`custom_components/ha_family_agent/`), generic ESPHome voice-node firmware (`firmware/`), and a recipe-driven wake-word training/HIL toolkit (`wakeword/`).
+`ha-family-agent` is a public, Apache-2.0 open-source monorepo housing four components: a Go Home Assistant Add-on (`family_agent/`), a thin HACS custom integration (`custom_components/ha_family_agent/`), generic voice-node firmware for ESP32-S3 (ESPHome, `firmware/`) and Linux (`linux_satellite/`), and a recipe-driven wake-word training/HIL toolkit (`wakeword/`).
 
 ## Context Pointers
 
@@ -14,7 +14,7 @@
 Update affected user-facing documentation and neutral examples **in the same commit** whenever behavior, schemas, or deployment steps change:
 - Hub config, templates, MCP endpoints, or Add-on options → [`family_agent/examples/`](./family_agent/examples/), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
 - Firmware options, `nodelink` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/README.md`](./firmware/README.md), [`firmware/examples/node.example.yaml`](./firmware/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
-- Pillar capabilities or onboarding overview → both [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md).
+- Component capabilities or onboarding overview → both [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md).
 - Module seams, SQLite schema, security invariants, or new domain terms → [`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), or a new ADR in [`docs/adr/`](./docs/adr/).
 ## Architectural Invariants
 
@@ -37,7 +37,12 @@ This repository is public and Apache-2.0 licensed. Keep every tracked file house
 - Optional local guard: maintainers can place private blocklist regexes (one ERE per line, `#` comments allowed) in a gitignored `.hygiene.local` file; `./scripts/check-public-hygiene.sh` loads it automatically and supports `--require-local` and `--git-range <rev-range>` for local `pre-push` hooks.
 ## Verification Gates
 
-Run all applicable checks before completing a change:
-- Always run `./scripts/check-public-hygiene.sh` (requires `PyYAML`; verifies packaging invariants, YAML/JSON validity, optional `.hygiene.local` blocklist, and zero private leakage).
-- When `family_agent/` Go code exists and changes: run `go test ./...` and `go vet ./...` from `family_agent/` (exercising offline E2E tests across all four seams).
-- When `custom_components/ha_family_agent/` or `wakeword/` changes: run their respective isolated test suites (`pytest` / `uv run pytest`).
+Run from the repository root before completing a change. The hygiene check always applies (packaging invariants, YAML/JSON validity, optional `.hygiene.local` blocklist, zero private leakage); run the others when their component changes.
+
+```sh
+uv run --with pyyaml ./scripts/check-public-hygiene.sh
+(cd family_agent && go vet ./... && go test -race ./...)
+(cd linux_satellite && go vet ./... && go test -race ./...)
+uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
+(cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
+```
