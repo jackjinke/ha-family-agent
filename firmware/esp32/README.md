@@ -158,7 +158,7 @@ Keep both files, recordings, logs, generated C++ and firmware images out of **al
 Offline checks with synthetic inputs (no household data):
 
 ```bash
-c++ -std=c++17 -O2 firmware/tests/personal_wake_trace.cpp -o /tmp/personal-wake-trace && /tmp/personal-wake-trace
+c++ -std=c++17 -O2 firmware/esp32/tests/personal_wake_trace.cpp -o /tmp/personal-wake-trace && /tmp/personal-wake-trace
 ```
 
 ## Optional V8 wake model

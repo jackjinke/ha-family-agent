@@ -45,6 +45,21 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/family-agent-amd64 ./cmd/family-agent
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/family-agent-arm64 ./cmd/family-agent
 
+  linux-node-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: firmware/linux/go.mod
+          cache-dependency-path: firmware/linux/go.sum
+      - name: Vet and test Linux node firmware
+        working-directory: firmware/linux
+        run: |
+          go vet ./...
+          go test -race ./...
+
   hacs-python:
     runs-on: ubuntu-latest
     steps:

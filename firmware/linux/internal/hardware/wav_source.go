@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/playback"
 )
 
 // WAVSource replays a 16 kHz mono PCM16 WAV file in fixed-size frames (for offline E2E tests).

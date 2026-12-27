@@ -1,19 +1,19 @@
 # HA Family Agent — Agent Guide
 
-`ha-family-agent` is a public, Apache-2.0 open-source monorepo housing four components: a Go Home Assistant Add-on (`family_agent/`), a thin HACS custom integration (`custom_components/ha_family_agent/`), generic voice-node firmware for ESP32-S3 (ESPHome, `firmware/`) and Linux (`linux_satellite/`), and a recipe-driven wake-word training/HIL toolkit (`wakeword/`).
+`ha-family-agent` is a public, Apache-2.0 open-source monorepo housing four components: a Go Home Assistant Add-on (`family_agent/`), a thin HACS custom integration (`custom_components/ha_family_agent/`), generic voice-node firmware for ESP32-S3 (ESPHome, `firmware/esp32/`) and Linux (`firmware/linux/`), and a recipe-driven wake-word training/HIL toolkit (`wakeword/`).
 
 ## Context Pointers
 
 - **Domain naming** (types, SQLite tables, config schemas, docs): read [`GLOSSARY.md`](./GLOSSARY.md) before naming new concepts or renaming existing ones.
 - **Architecture & contracts** (Go module interfaces, seams, SQLite DDL, Responses API turn loop, `haguard` policy evaluation, collector format): read [`DESIGN.md`](./DESIGN.md) before modifying interfaces, storage, protocols, or security rules.
 - **Settled trade-offs** (Go Add-on + Python bridge split, single-repo packaging layout, stateless Responses API): read [`docs/adr/`](./docs/adr/) before proposing structural alternatives.
-- **Deployment & neutral examples** (HAOS Add-on setup, HACS integration, mTLS PKI, ESPHome firmware cues/OTA, placeholder conventions): read [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`firmware/README.md`](./firmware/README.md) before changing setup flows or configuration schemas.
+- **Deployment & neutral examples** (HAOS Add-on setup, HACS integration, mTLS PKI, ESPHome firmware cues/OTA, placeholder conventions): read [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`firmware/esp32/README.md`](./firmware/esp32/README.md) before changing setup flows or configuration schemas.
 
 ## Documentation Sync
 
 Update affected user-facing documentation and neutral examples **in the same commit** whenever behavior, schemas, or deployment steps change:
 - Hub config, templates, MCP endpoints, or Add-on options → [`family_agent/examples/`](./family_agent/examples/), [`family_agent/DOCS.md`](./family_agent/DOCS.md), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
-- Firmware options, `nodelink` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/README.md`](./firmware/README.md), [`firmware/examples/node.example.yaml`](./firmware/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
+- Firmware options, `nodelink` protocol, VAD/follow-up timing, `local_cue` / `cues:`, or OTA flow → [`firmware/esp32/README.md`](./firmware/esp32/README.md), [`firmware/esp32/examples/node.example.yaml`](./firmware/esp32/examples/node.example.yaml), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md).
 - Component capabilities or onboarding overview → both [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md).
 - Module seams, SQLite schema, security invariants, or new domain terms → [`DESIGN.md`](./DESIGN.md), [`GLOSSARY.md`](./GLOSSARY.md), or a new ADR in [`docs/adr/`](./docs/adr/).
 ## Architectural Invariants
@@ -42,7 +42,7 @@ Run from the repository root before completing a change. The hygiene check alway
 ```sh
 uv run --with pyyaml ./scripts/check-public-hygiene.sh
 (cd family_agent && go vet ./... && go test -race ./...)
-(cd linux_satellite && go vet ./... && go test -race ./...)
+(cd firmware/linux && go vet ./... && go test -race ./...)
 uv run --with pytest --with aiohttp --with pyyaml pytest -v custom_components/ha_family_agent/tests/
 (cd wakeword && PYTHONPATH=src uv run --with pytest --with pyyaml pytest -v tests/)
 ```

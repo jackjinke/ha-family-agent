@@ -14,13 +14,13 @@ __pycache__/
 
 # ESPHome build caches & generated firmware
 .esphome/
-firmware/build/
-firmware/output/
+firmware/esp32/build/
+firmware/esp32/output/
 
 # Linux satellite native build caches & outputs
-linux_satellite/build/.tflm-build/
-linux_satellite/build/out/
-linux_satellite/internal/wake/native/lib/
+firmware/linux/build/.tflm-build/
+firmware/linux/build/out/
+firmware/linux/internal/wake/native/lib/
 *.a
 # SQLite runtime state and sidecars
 *.db

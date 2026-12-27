@@ -45,4 +45,4 @@ For Stage 2 `wake_verify`, `confident` wake claims are sent lightweight without 
 
 ESP32-S3 satellites use ESPHome's built-in Noise-encrypted OTA (`ota: platform: esphome`, `encryption:`) with optional zero-eFuse RSA-3072 `signed_ota_verification` and `safe_mode` rollback.
 
-For Linux `nodelink` satellites (such as rooted Sonos Beam Gen2 devices running `linux_satellite/` from `/jffs` → `/dev` without an ungated boot hook), an optional `bootstrap:` block on the node in `nodes.yaml` lets the hub trigger a pinned-host-key, restricted `authorized_keys` `command=` SSH launcher automatically whenever the satellite disconnects or reboots.
+For Linux `nodelink` satellites (such as rooted Sonos Beam Gen2 devices running `firmware/linux/` from `/jffs` → `/dev` without an ungated boot hook), an optional `bootstrap:` block on the node in `nodes.yaml` lets the hub trigger a pinned-host-key, restricted `authorized_keys` `command=` SSH launcher automatically whenever the satellite disconnects or reboots.

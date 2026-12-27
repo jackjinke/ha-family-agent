@@ -33,7 +33,7 @@ flowchart LR
 |---|---|---|
 | [**Hub**](./family_agent/) | Conversations, memory, schedules, device control, and the admin UI | Home Assistant OS add-on |
 | [**HA integration**](./custom_components/ha_family_agent/) | Connects signed-in HA users to the hub and manages MCP tools | Home Assistant Core |
-| **Node firmware**<br>[ESP32-S3](./firmware/) · [Linux](./linux_satellite/) | Turns a device into a voice node.<br>ESP32-S3: Waveshare ESP32-S3-AUDIO-Board, Home Assistant Voice PE, Seeed ReSpeaker XVF3800<br>Linux: standard hosts and rooted speakers such as Sonos Beam Gen2 | ESP32-S3 or Linux |
+| **Node firmware**<br>[ESP32-S3](./firmware/esp32/) · [Linux](./firmware/linux/) | Turns a device into a voice node.<br>ESP32-S3: Waveshare ESP32-S3-AUDIO-Board, Home Assistant Voice PE, Seeed ReSpeaker XVF3800<br>Linux: standard hosts and rooted speakers such as Sonos Beam Gen2 | ESP32-S3 or Linux |
 | [**Wake-word toolkit**](./wakeword/) | Trains, calibrates, and evaluates custom wake words | Linux workstation |
 
 ## Getting Started
@@ -49,7 +49,7 @@ The [deployment guide](./docs/DEPLOYMENT.md) covers each step in detail. Keep yo
 
 - [Deployment guide](./docs/DEPLOYMENT.md): full setup, from certificates to final checks
 - [Hub configuration](./family_agent/DOCS.md): add-on options and member profiles
-- Node firmware: [ESP32-S3](./firmware/README.md), [Linux](./linux_satellite/README.md)
+- Node firmware: [ESP32-S3](./firmware/esp32/README.md), [Linux](./firmware/linux/README.md)
 - [Wake-word toolkit](./wakeword/README.md): training and evaluation
 - [Design](./DESIGN.md), [decision records](./docs/adr/), [glossary](./GLOSSARY.md): architecture and terminology
 - [Contributor guide](./AGENTS.md): project rules and test commands

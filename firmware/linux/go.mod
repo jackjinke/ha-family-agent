@@ -1,4 +1,4 @@
-module github.com/jackjinke/ha-family-agent/linux_satellite
+module github.com/jackjinke/ha-family-agent/firmware/linux
 
 go 1.26.0
 

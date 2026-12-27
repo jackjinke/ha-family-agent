@@ -19,7 +19,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/config"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/config"
 )
 
 // DefaultSonosBeamALSAConfig unlocks concurrent capture of UL2 8-ch playback reference

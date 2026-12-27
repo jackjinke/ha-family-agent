@@ -11,7 +11,7 @@ Every example file in this repository uses **neutral placeholder values**—neve
 | Placeholder in Repo | Where It Appears | Replace With |
 |---|---|---|
 | `Example Home` | `family_agent/examples/hub.example.yaml` | Your household display name |
-| `Hey Agent` / `hey_agent` | `firmware/boards/{waveshare-esp32-s3-audio,home-assistant-voice-pe,respeaker-xvf3800}.yaml`, `firmware/examples/node.example.yaml`, `wakeword/recipe.example.yaml` | Your wake phrase label and local microWakeWord model path |
+| `Hey Agent` / `hey_agent` | `firmware/esp32/boards/{waveshare-esp32-s3-audio,home-assistant-voice-pe,respeaker-xvf3800}.yaml`, `firmware/esp32/examples/node.example.yaml`, `wakeword/recipe.example.yaml` | Your wake phrase label and local microWakeWord model path |
 | `api.example.invalid`, `speech.example.invalid`, `example.invalid` | `hub.example.yaml`, `node.example.yaml` | Your Responses API LLM endpoint, speech endpoint, and optional collector URL |
 | `192.0.2.10` / `192.0.2.20` (RFC 5737) | `hub.example.yaml`, `node.example.yaml`, `recipe.example.yaml` | Your HAOS LAN IP / optional MCP host IP |
 | `living_room`, `primary_bedroom`, `study`, `kids_room` | `nodes.example.yaml`, `ha-policy.example.yaml` | Your Home Assistant area IDs (fallback when HA device area is unassigned) |
@@ -134,9 +134,9 @@ Each submitted command produces `_command.wav` (skipped if `> 2 MiB`, check `com
 
 ## 5. Flash ESP32-S3 Satellite Firmware (`nodelink`)
 
-See [`firmware/README.md`](../firmware/README.md) for board wiring, encrypted OTA, and Flash cue details. Quick steps:
+See [`firmware/esp32/README.md`](../firmware/esp32/README.md) for board wiring, encrypted OTA, and Flash cue details. Quick steps:
 
-1. Copy `firmware/examples/node.example.yaml` into a private ESPHome folder and point `!include` / `firmware_components_path` to a pinned checkout of this repo.
+1. Copy `firmware/esp32/examples/node.example.yaml` into a private ESPHome folder and point `!include` / `firmware_components_path` to a pinned checkout of this repo.
 2. Set `device_name`, `node_id`, `hub_url`, `wake_phrase_label`, `wake_model_path`, and `secrets.yaml` (`wifi_ssid`, `wifi_password`, `api_encryption_key`, optional `hub_token`).
 3. **Built-in Flash audio cues (`local_cue`)**:
    - The `proximity_wake` component automatically compiles two soft, zero-RAM non-verbal earcons into ESP32 Flash `.rodata`: `thinking` (gentle two-note drop played at `thinking_grace_ms`) and a fallback `wake_ack` chime.
@@ -151,9 +151,9 @@ uv run --with "esphome>=2026.12.0" esphome run /path/to/private/node.yaml
 
 ---
 
-## 5b. Deploy a Linux / Sonos Beam Gen2 Satellite (`linux_satellite/`, optional)
+## 5b. Deploy a Linux / Sonos Beam Gen2 Satellite (`firmware/linux/`, optional)
 
-See [`linux_satellite/README.md`](../linux_satellite/README.md) for cross-compilation (`build/build-arm64.sh` targeting glibc 2.35) and JFFS-only deployment without modifying stock dm-verity rootfs or `anacapad`. Pair with the optional `bootstrap:` block in `nodes.yaml` (using a pinned `ssh_host_key_sha256` fingerprint and restricted `authorized_keys` `command=` key) so the Go hub automatically recovers the satellite after reboots.
+See [`firmware/linux/README.md`](../firmware/linux/README.md) for cross-compilation (`build/build-arm64.sh` targeting glibc 2.35) and JFFS-only deployment without modifying stock dm-verity rootfs or `anacapad`. Pair with the optional `bootstrap:` block in `nodes.yaml` (using a pinned `ssh_host_key_sha256` fingerprint and restricted `authorized_keys` `command=` key) so the Go hub automatically recovers the satellite after reboots.
 
 ---
 
@@ -163,9 +163,9 @@ Follow [`wakeword/README.md`](../wakeword/README.md) starting from `wakeword/rec
 
 ---
 
-For a `nodelink` node with a local scalar model, you can set `personal_wake_path: models/personal.local.json` in the private overlay. Use the [calibrated bank format](../firmware/README.md#personal-wake-matching-optional). One scalar model remains active; this does not authenticate anyone or enable recording. Validate the configuration and compile locally. Before changing the running node, check signed-image rollback and test mute, wake, playback, rearm and latency on hardware. Clearing the option and rebuilding restores stock wake behavior. Protect every image and build directory as private voice-derived data.
+For a `nodelink` node with a local scalar model, you can set `personal_wake_path: models/personal.local.json` in the private overlay. Use the [calibrated bank format](../firmware/esp32/README.md#personal-wake-matching-optional). One scalar model remains active; this does not authenticate anyone or enable recording. Validate the configuration and compile locally. Before changing the running node, check signed-image rollback and test mute, wake, playback, rearm and latency on hardware. Clearing the option and rebuilding restores stock wake behavior. Protect every image and build directory as private voice-derived data.
 
-For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a private `wake_v8_model_path` alongside the scalar manifest. Only the scalar detector can initiate a conversation in this mode. Compare held-out speech by speaker group, continuous ambient incidents and near misses, and measure on-device latency, audio loss and heap headroom before moving to `active`. Do not reuse scalar thresholds, treat a child-head detection as enrollment or assume a successful build proves real-time performance. See [firmware options](../firmware/README.md#optional-v8-wake-model).
+For an experimental multi-head detector, start with `wake_v8_mode: shadow` and a private `wake_v8_model_path` alongside the scalar manifest. Only the scalar detector can initiate a conversation in this mode. Compare held-out speech by speaker group, continuous ambient incidents and near misses, and measure on-device latency, audio loss and heap headroom before moving to `active`. Do not reuse scalar thresholds, treat a child-head detection as enrollment or assume a successful build proves real-time performance. See [firmware options](../firmware/esp32/README.md#optional-v8-wake-model).
 
 ## 7. Post-Deployment Verification Checklist
 

@@ -19,7 +19,7 @@ const (
 var personalWidths = [...]int{30, 36, 42, 48}
 
 // PersonalWake matches approved pronunciation templates on microWakeWord's 40-bin 10 ms
-// quantized features (bit-compatible with firmware/components/wake_heads/personal_wake.h).
+// quantized features (bit-compatible with firmware/esp32/components/wake_heads/personal_wake.h).
 type PersonalWake struct {
 	bank      []byte
 	count     int

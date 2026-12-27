@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/config"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/hardware"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/nodelink"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/wake"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/config"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/hardware"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/nodelink"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/playback"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/wake"
 )
 
 func synthSineInt16(n int, freq float64, amp int16) []int16 {

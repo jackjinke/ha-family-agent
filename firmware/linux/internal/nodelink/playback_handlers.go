@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/hardware"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/hardware"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/playback"
 )
 
 func (c *Client) startLocalCueLocked(ctx context.Context, cueName string, isPlaceholder bool) bool {

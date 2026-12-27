@@ -5,7 +5,7 @@ package hardware
 import (
 	"errors"
 
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/config"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/config"
 )
 
 func NewSonosBeamSource(config.AudioConfig) (AudioSource, error) {

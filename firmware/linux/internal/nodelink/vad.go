@@ -34,7 +34,7 @@ const (
 	VADOverflow
 )
 
-// CommandVAD matches firmware/components/proximity_wake/command_vad.h.
+// CommandVAD matches firmware/esp32/components/proximity_wake/command_vad.h.
 type CommandVAD struct {
 	OnsetMargin      float32
 	KeepMargin       float32

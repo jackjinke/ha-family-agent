@@ -33,7 +33,7 @@ flowchart LR
 |---|---|---|
 | [**Hub**](./family_agent/) | 对话、记忆、日程、设备控制和管理页面 | Home Assistant OS 加载项 |
 | [**HA 集成**](./custom_components/ha_family_agent/) | 把已登录的 HA 用户接入 Hub，并管理 MCP 工具 | Home Assistant Core |
-| **节点固件**<br>[ESP32-S3](./firmware/) · [Linux](./linux_satellite/) | 把设备变成语音节点。<br>ESP32-S3：Waveshare ESP32-S3-AUDIO-Board、Home Assistant Voice PE、Seeed ReSpeaker XVF3800<br>Linux：普通主机和已 root 的音箱（如 Sonos Beam Gen2） | ESP32-S3 或 Linux |
+| **节点固件**<br>[ESP32-S3](./firmware/esp32/) · [Linux](./firmware/linux/) | 把设备变成语音节点。<br>ESP32-S3：Waveshare ESP32-S3-AUDIO-Board、Home Assistant Voice PE、Seeed ReSpeaker XVF3800<br>Linux：普通主机和已 root 的音箱（如 Sonos Beam Gen2） | ESP32-S3 或 Linux |
 | [**唤醒词工具箱**](./wakeword/) | 训练、校准和评测自定义唤醒词 | Linux 工作站 |
 
 ## 快速开始
@@ -49,7 +49,7 @@ flowchart LR
 
 - [部署指南](./docs/DEPLOYMENT.md)：从证书到最终检查的完整流程
 - [Hub 配置](./family_agent/DOCS.md)：加载项选项和成员档案
-- 节点固件：[ESP32-S3](./firmware/README.md)、[Linux](./linux_satellite/README.md)
+- 节点固件：[ESP32-S3](./firmware/esp32/README.md)、[Linux](./firmware/linux/README.md)
 - [唤醒词工具箱](./wakeword/README.md)：训练与评测
 - [架构设计](./DESIGN.md)、[决策记录](./docs/adr/)、[词汇表](./GLOSSARY.md)：架构与术语
 - [贡献者指南](./AGENTS.md)：项目规则和测试命令

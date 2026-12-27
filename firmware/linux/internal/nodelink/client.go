@@ -16,10 +16,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/config"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/hardware"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/playback"
-	"github.com/jackjinke/ha-family-agent/linux_satellite/internal/wake"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/config"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/hardware"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/playback"
+	"github.com/jackjinke/ha-family-agent/firmware/linux/internal/wake"
 )
 
 const (
