@@ -1,10 +1,12 @@
+<p align="center"><img src="./custom_components/ha_family_agent/brand/icon@2x.png" width="144" alt="HA Family Agent 图标"></p>
+
 # HA Family Agent
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
 [English](./README.md) | 简体中文
 
-**HA Family Agent** 是一个面向 **Home Assistant** 的开源、轻量级 **Go** 家庭语音 AI 中心及配套硬件/唤醒词工具箱。它将分布在全屋多个房间的 ESP32-S3 语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
+**HA Family Agent** 是一套面向 **Home Assistant** 的开源**家庭语音 AI 助手完整方案**，包含轻量级 Go Hub、极薄 HA 集成、ESP32-S3 节点固件、Linux 卫星端与唤醒词训练工具箱。它将分布在全屋多个房间的语音节点组织成协同工作的 **家庭（Household）** 智能体网络——在保留 Home Assistant 确定性设备控制与安全守卫的同时，提供多房间就近唤醒、多成员隐私隔离、分层记忆、主动定时提醒/通告，以及低延迟流式语音交互能力。
 
 > **项目当前状态**：四大支柱均已完成实现并通过离线全链路验证：Go 核心中心（`go test -race ./...` 与 `CGO_ENABLED=0` 双架构交叉编译）、零依赖极薄 HACS 集成（`pytest`）、支持内置加密 OTA 与 `nodelink` 的 Waveshare ESP32-S3 通用固件包（`esphome config`），以及 Recipe 驱动的 `wakeword/` 工具箱（`pytest`）。
 

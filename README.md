@@ -1,10 +1,12 @@
+<p align="center"><img src="./custom_components/ha_family_agent/brand/icon@2x.png" width="144" alt="HA Family Agent icon"></p>
+
 # HA Family Agent
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
 English | [简体中文](./README.zh-CN.md)
 
-**HA Family Agent** is an open-source, lightweight **Go** voice-agent hub and hardware/training toolkit for **Home Assistant**. It turns multiple ESP32-S3 voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
+**HA Family Agent** is an open-source, end-to-end **household voice AI assistant** for **Home Assistant**: a lightweight Go hub, a thin HA integration, ESP32-S3 node firmware, a Linux satellite, and a wake-word training toolkit. It turns multiple voice nodes across a home into a coordinated **Household** AI assistant—combining Home Assistant's deterministic device control and safety guards with multi-room proximity wake, multi-member privacy isolation, scoped memory, proactive schedules/announcements, and low-latency streaming dialogue.
 
 > **Project Status**: Implemented and verified with offline end-to-end tests across all four pillars: Go Hub (`go test -race ./...` and dual-arch `CGO_ENABLED=0` builds), thin HACS Integration (`pytest`), generic Waveshare ESP32-S3 ESPHome Firmware with encrypted OTA & `nodelink` (`esphome config`), and recipe-driven `wakeword/` Toolkit (`pytest`).
 
